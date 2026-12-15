@@ -57,6 +57,11 @@ impl Composer {
         Self {draft:Draft {text:body.into(),selection:Selection::collapsed(body.len())},..Self::default()}
     }
     pub(crate) fn body_text(&self)->&str { &self.draft.text }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn clear_saved(&mut self,revision:u64)->bool{
+        if self.revision!=revision||self.draft.text.is_empty()||!self.advance(){return false;}
+        self.draft=Draft::default();self.undo.clear();self.redo.clear();self.invalidate();true
+    }
     pub fn exposure(&self,item:StudioItem)->Exposure { self.toolset.mode(item) }
     pub fn toolset_status(&self,locale:Locale)->String { self.toolset.status(locale) }
     pub fn context_policy(&self)->CompactPolicy {self.context_plan.policy}
