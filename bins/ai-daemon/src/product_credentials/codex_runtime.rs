@@ -223,12 +223,14 @@ pub struct StartupPlan<'r> {
 }
 pub enum StartupThread<'r> {
     New {
-        review: wire_v2::threads::Review,
+        review: Box<dyn FnOnce(&process::managed::OpeningIdentity)
+            -> Result<wire_v2::threads::Review, admission::Error> + 'r>,
         map: Box<dyn FnOnce(&process::managed::UnboundThread)
             -> Result<pg::lifecycle::dispatch::NativeLink, admission::Error> + 'r>,
     },
     Restored {
-        review: wire_v2::threads::Review,
+        review: Box<dyn FnOnce(&process::managed::OpeningIdentity)
+            -> Result<wire_v2::threads::Review, admission::Error> + 'r>,
         verify_history: Box<dyn FnOnce(&wire_v2::history::Snapshot, &Segment)
             -> Result<bool, admission::Error> + 'r>,
     },
@@ -292,12 +294,25 @@ impl ProductReserved {
                 return Err(StartupFailure::Attach(error));
             }
         };
-        let opened = match thread {
-            StartupThread::New { review, map } =>
-                active.open_and_publish_first(owner, review, decoder, terminal, map).await,
-            StartupThread::Restored { review, verify_history } =>
-                active.resume_restored_thread(owner, review, decoder, terminal, verify_history).await.map(|_| ()),
-        };
+        // The lease, native connection and observed account are produced
+        // by actual bootstrap. Build the independent thread review from
+        // that exact live opening instead of guessing those values in a
+        // pre-launch plan. The lower layer revalidates it before any RPC.
+        let opened = async {
+            active.gate(owner).await.map_err(|_| admission::Error::Review)?;
+            match thread {
+                StartupThread::New { review, map } => {
+                    let opening = active.run.review_first_opening(clock(), decoder)?;
+                    let reviewed = review(&opening)?;
+                    active.open_and_publish_first(owner, reviewed, decoder, terminal, map).await
+                }
+                StartupThread::Restored { review, verify_history } => {
+                    let opening = active.run.review_restored_opening(clock(), decoder)?;
+                    let reviewed = review(&opening)?;
+                    active.resume_restored_thread(owner, reviewed, decoder, terminal, verify_history).await.map(|_| ())
+                }
+            }
+        }.await;
         if let Err(error) = opened {
             let _ = owner.suspend().await;
             return Err(StartupFailure::Opening { owner: active, error });
