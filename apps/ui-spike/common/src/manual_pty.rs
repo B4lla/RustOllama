@@ -15,10 +15,20 @@ impl Config{pub(crate) fn mapped(&self)->bool{self.mapped}}
 struct Prepared{spec:ManualPtySpec,executable:PathBuf,cwd:PathBuf}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
 pub enum Command{Review,Refresh,Launch,Send,Interrupt,Resize,Close,Acknowledge,Reset}
+impl Command{pub(crate) fn requires_scope(self)->bool{matches!(self,Self::Review|Self::Launch|Self::Send|Self::Resize)}}
 enum Review{Idle,Preparing{rx:Receiver<Result<Prepared,()>>,discard:bool},Ready(Prepared),Rejected,Consumed}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum InputState{Idle,Pending,Applied,Failed,Discarded,Unconfirmed}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+struct ScopedAction{
+    command:Command,draft:String,cancel:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx:Receiver<Result<std::time::Instant,()>>,
+}
 pub(crate) struct View{
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    scope_action:Option<ScopedAction>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    scope_rejected:bool,
     config:Option<Config>,project_template:Option<Config>,project_scope:Option<String>,review:Review,revision:u64,
     worker:Option<Worker>,monitor:Option<Monitor>,phase:Option<Phase>,
     attempted:bool,closing:bool,acknowledged:bool,lost:bool,
@@ -26,7 +36,7 @@ pub(crate) struct View{
     cursor:u64,first:u64,through:u64,gap:u64,output:Vec<String>,observed:bool,read_failed:bool,
 }
 impl Default for View{
-    fn default()->Self{Self{config:None,project_template:None,project_scope:None,review:Review::Idle,revision:0,worker:None,monitor:None,phase:None,
+    fn default()->Self{Self{#[cfg(all(target_os="linux",feature="offline-db"))] scope_action:None,#[cfg(all(target_os="linux",feature="offline-db"))] scope_rejected:false,config:None,project_template:None,project_scope:None,review:Review::Idle,revision:0,worker:None,monitor:None,phase:None,
         attempted:false,closing:false,acknowledged:false,lost:false,receipt:None,input:InputState::Idle,draft:String::new(),
         cursor:0,first:0,through:0,gap:0,output:Vec::new(),observed:false,read_failed:false}}
 }
@@ -80,13 +90,26 @@ fn uncertain(p:Option<Phase>)->bool{match p{
     Some(Phase::Finished(_))=>true,_=>false}}
 impl View{
     pub(crate) fn configure(&mut self,c:Config){if c.mapped{self.project_template=Some(c);}else{self.config=Some(c);}}
+    pub(crate) fn is_mapped(&self)->bool{self.project_scope.is_some()}
+    pub(crate) fn scope_pending(&self)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {self.scope_action.is_some()}
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {false}
+    }
+    fn cancel_scope_action(&mut self)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {self.scope_action.as_ref().is_some_and(|p|!p.cancel.swap(true,std::sync::atomic::Ordering::AcqRel))}
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {false}
+    }
     pub(crate) fn blocks_project_mutation(&self)->bool{
-        self.project_template.is_some()&&(matches!(self.review,Review::Preparing{..})||
+        self.project_template.is_some()&&(self.scope_pending()||matches!(self.review,Review::Preparing{..})||
             (self.attempted&&(!self.finished()||self.lost||uncertain(self.phase))))
     }
     pub(crate) fn revoke_project(&mut self)->bool{
         if self.project_scope.is_none(){return false;}
-        let mut changed=!self.draft.is_empty();self.draft.clear();
+        let mut changed=self.cancel_scope_action()||!self.draft.is_empty();self.draft.clear();
         if !self.attempted{match &mut self.review{
             Review::Preparing{discard,..}=>{changed|=!*discard;*discard=true;},
             Review::Idle=>{},
@@ -130,7 +153,7 @@ impl View{
     fn advance(&mut self)->bool{if let Some(n)=self.revision.checked_add(1){self.revision=n;true}else{false}}
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
         if from!=Panel::Terminal||to==from{return;}
-        self.draft.clear();
+        self.cancel_scope_action();self.draft.clear();
         // Drain the single in-flight hash before another review; no thread
         // accumulation or stale confirmation after leaving the panel.
         if !self.attempted{match &mut self.review{Review::Preparing{discard,..}=>*discard=true,_=>self.review=Review::Idle}}
@@ -138,6 +161,7 @@ impl View{
     }
     fn enabled(&self,c:Command)->bool{
         if self.config.is_none()||self.revision==u64::MAX{return false;}
+        if self.scope_pending(){return match c{Command::Refresh=>true,Command::Close=>true,Command::Interrupt=>self.active()&&self.receipt.is_none(),_=>false};}
         match c{
             Command::Review=>!self.attempted&&matches!(self.review,Review::Idle|Review::Rejected),
             Command::Refresh=>matches!(self.review,Review::Preparing{..})||self.monitor.is_some(),
@@ -158,7 +182,7 @@ impl View{
          (Command::Close,"pty-close",Text::PtyClose),(Command::Acknowledge,"pty-ack",Text::PtyAcknowledge),(Command::Reset,"pty-reset",Text::PtyReset)]
             .into_iter().map(|(c,id,label)|ControlSpec{id,label,action:self.action(c),selected:false}).collect()
     }
-    pub(crate) fn draft(&self,p:Panel)->Option<&str>{(self.visible(p)&&self.active()&&self.receipt.is_none()).then_some(self.draft.as_str())}
+    pub(crate) fn draft(&self,p:Panel)->Option<&str>{(self.visible(p)&&self.active()&&self.receipt.is_none()&&!self.scope_pending()).then_some(self.draft.as_str())}
     pub(crate) fn key(&mut self,p:Panel,key:Key<'_>)->bool{
         if self.draft(p).is_none()||self.revision==u64::MAX{return false;}
         // No paste, IME, special-key forwarding or automatic submission.
@@ -214,9 +238,45 @@ impl View{
             _=>return};
         match result{Ok(r)=>{self.receipt=Some(r);self.input=InputState::Pending;},Err(_)=>self.input=InputState::Failed}
     }
-    fn close(&mut self){self.draft.clear();if let Some(w)=&self.worker{match w.close(){Ok(())=>self.closing=true,Err(_)=>self.lost=true}}}
+    fn close(&mut self){self.cancel_scope_action();self.draft.clear();if let Some(w)=&self.worker{match w.close(){Ok(())=>self.closing=true,Err(_)=>self.lost=true}}}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn apply_scoped(&mut self,p:Panel,revision:u64,c:Command,scope:crate::db_review::OperationScope)->bool{
+        use std::sync::{Arc,atomic::AtomicBool};
+        if !self.is_mapped()||!c.requires_scope()||!self.visible(p)||self.action(c)!=Some(Action::ManualPty{revision,command:c}){return false;}
+        let Some(config)=self.config.as_ref()else{return false;};
+        let root=config.cwd.clone();
+        let draft=self.draft.clone();
+        if !self.advance(){return false;}
+        self.scope_rejected=false;
+        let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);let(tx,rx)=mpsc::sync_channel(1);
+        let work=std::thread::Builder::new().name("rust-ai-pty-scope".into()).spawn(move||{
+            let result=scope.verify(&root,None,true,&flag).map(|_|std::time::Instant::now()).map_err(|_|());
+            let _=tx.send(result);
+        });
+        if work.is_err(){self.scope_rejected=true;return true;}
+        self.scope_action=Some(ScopedAction{command:c,draft,cancel,rx});true
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn poll_scope_action(&mut self,p:Panel,scope_current:bool)->bool{
+        use std::sync::atomic::Ordering;
+        let Some(pending)=self.scope_action.as_ref()else{return false;};
+        let result=match pending.rx.try_recv(){Err(TryRecvError::Empty)=>return false,Ok(r)=>r,Err(TryRecvError::Disconnected)=>Err(())};
+        let Some(pending)=self.scope_action.take()else{return false;};
+        let allowed=scope_current&&p==Panel::Terminal&&!pending.cancel.load(Ordering::Acquire)
+            &&result.is_ok_and(|at|at.elapsed()<Duration::from_secs(5))
+            &&self.draft==pending.draft&&self.enabled(pending.command);
+        if !self.advance(){return false;}
+        if allowed{self.scope_rejected=false;self.execute(pending.command);}
+        else{self.scope_rejected=true;}
+        true
+    }
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->bool{
+        if self.is_mapped()&&c.requires_scope(){return false;}
         if !self.visible(p)||self.action(c)!=Some(Action::ManualPty{revision,command:c})||!self.advance(){return false;}
+        if matches!(c,Command::Close|Command::Interrupt|Command::Acknowledge){self.cancel_scope_action();}
+        self.execute(c);true
+    }
+    fn execute(&mut self,c:Command){
         match c{Command::Review=>self.begin_review(),Command::Refresh=>self.refresh(),Command::Launch=>self.launch(),
             Command::Send|Command::Interrupt|Command::Resize=>self.issue(c),Command::Close=>self.close(),
             Command::Acknowledge=>{self.close();self.acknowledged=true;},
@@ -224,10 +284,11 @@ impl View{
                 let mut next=Self::default();next.revision=self.revision;next.config=self.config.clone();
                 next.project_template=self.project_template.clone();next.project_scope=self.project_scope.clone();*self=next;
             }}
-        true
     }
     /// Explicit GPUI window-close veto; force termination remains outside it.
     pub(crate) fn allow_window_close(&mut self)->bool{
+        self.cancel_scope_action();
+        if self.scope_pending(){return false;}
         if !self.attempted{return true;}
         if let Some(m)=&self.monitor{match m.phase(){Ok(p)=>self.phase=Some(p),Err(_)=>self.lost=true}}
         if self.finished(){return !uncertain(self.phase)||self.acknowledged;}
@@ -249,6 +310,14 @@ impl View{
             rows.push(format!("{}: {scope}",tr(l,"Mapped project","Proyecto asociado")));
             rows.push(tr(l,"Initial cwd only; the process may leave it. Close and poll the session before switching projects or modifying Git.",
                 "Solo cwd inicial; el proceso puede salir de él. Cierra y consulta la sesión antes de cambiar de proyecto o modificar Git.").into());
+        }
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            if let Some(pending)=&self.scope_action{
+                rows.push(if pending.cancel.load(std::sync::atomic::Ordering::Acquire){
+                    tr(l,"Cancelled scope check draining; no terminal effect.","Comprobación cancelada en curso; sin efecto en terminal.")
+                }else{tr(l,"Checking exact project scope before terminal action; no effect yet.","Comprobando ámbito exacto antes de la acción de terminal; aún sin efecto.")}.into());
+            }else if self.scope_rejected{rows.push(tr(l,"Terminal action rejected or cancelled before dispatch; no automatic retry.","Acción de terminal rechazada o cancelada antes de ejecutarse; sin reintento automático.").into());}
         }
         match &self.review{
             Review::Idle=>rows.push(tr(l,"Ready for read-only review.","Preparado para revisión sin ejecución.").into()),
@@ -322,6 +391,25 @@ mod tests{
         let old=v.revision;assert!(v.apply(Panel::Terminal,old,Command::Reset));
         assert!(!v.attempted);assert!(v.action(Command::Review).is_some());
         assert!(!v.apply(Panel::Terminal,old,Command::Launch));Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn scoped_terminal_rejects_direct_review_and_cancelled_completion()->io::Result<()>{
+        use std::sync::{Arc,atomic::AtomicBool};
+        let mut c=config()?;c.mapped=true;
+        let mut v=View::default();v.configure(c);
+        assert!(v.map_project(std::env::current_dir()?,"w/p".into(),true));
+        let rev=v.revision;assert!(!v.apply(Panel::Terminal,rev,Command::Review));
+        let(tx,rx)=mpsc::sync_channel(1);
+        v.scope_action=Some(ScopedAction{command:Command::Review,draft:String::new(),cancel:Arc::new(AtomicBool::new(false)),rx});
+        assert!(v.blocks_project_mutation());assert!(!v.allow_window_close());
+        tx.send(Ok(std::time::Instant::now())).map_err(|_|io::Error::other("scope channel"))?;
+        assert!(v.poll_scope_action(Panel::Terminal,true));assert!(v.scope_rejected);assert!(matches!(v.review,Review::Idle));
+        assert!(!v.scope_pending());assert!(!v.attempted);assert!(v.worker.is_none());
+        let(tx,rx)=mpsc::sync_channel(1);
+        v.scope_action=Some(ScopedAction{command:Command::Review,draft:String::new(),cancel:Arc::new(AtomicBool::new(false)),rx});
+        v.navigate(Panel::Terminal,Panel::Library);
+        tx.send(Ok(std::time::Instant::now())).map_err(|_|io::Error::other("scope channel"))?;
+        assert!(v.poll_scope_action(Panel::Library,true));assert!(v.scope_rejected);assert!(matches!(v.review,Review::Idle));Ok(())
     }
     #[test]fn no_input_without_active_session()->io::Result<()>{let mut v=View::default();v.configure(config()?);assert!(!v.key(Panel::Terminal,Key::Insert("test")));assert!(v.draft.is_empty());assert!(v.action(Command::Send).is_none());Ok(())}
 }
