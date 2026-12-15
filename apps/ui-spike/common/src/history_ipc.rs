@@ -120,7 +120,14 @@ impl Config{
         })?;
         catalog_capture::check(cancel)?;
         if reply.code!=Code::Ok as i32{return Err(Failure::Invalid);}
-        Ok(Snapshot{reply})
+        Ok(Snapshot{reply,verified_sequence:None})
+    }
+    pub(crate) fn run_receipt(&self,receipt:ReceiptRead,cancel:&AtomicBool)->Result<Snapshot,Failure>{
+        if receipt.chat!=self.chat.as_str(){return Err(Failure::Invalid);}
+        let mut snapshot=self.run(receipt.sequence.checked_sub(1).ok_or(Failure::Invalid)?,cancel)?;
+        receipt.verify(&snapshot)?;
+        snapshot.verified_sequence=Some(receipt.sequence);
+        Ok(snapshot)
     }
 }
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
@@ -150,7 +157,17 @@ pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsStri
     config.pending_chats()?;
     Ok((args,Some(config)))
 }
-pub(crate) struct Snapshot{reply:Reply}
+pub(crate) struct ReceiptRead{chat:String,id:String,body:String,sequence:u64}
+impl ReceiptRead{
+    fn verify(&self,snapshot:&Snapshot)->Result<(),Failure>{
+        if snapshot.reply.chat!=self.chat||self.sequence.checked_sub(1)!=Some(snapshot.reply.after)
+            ||!snapshot.reply.entries.first().is_some_and(|m|m.sequence==self.sequence&&m.id==self.id&&m.role=="user"&&m.body==self.body){
+            return Err(Failure::Invalid);
+        }
+        Ok(())
+    }
+}
+pub(crate) struct Snapshot{reply:Reply,verified_sequence:Option<u64>}
 impl Snapshot{
     pub(crate) fn matches(&self,config:&Config)->bool{self.reply.chat==config.chat.as_str()}
     pub(crate) fn next(&self,config:&Config)->Option<u64>{
@@ -159,6 +176,9 @@ impl Snapshot{
     pub(crate) fn lines(&self,l:Locale)->Vec<String>{
         let tr=|en,es|if l==Locale::Es{es}else{en};
         let mut rows=vec![format!("{}: {} · {}: {}",tr("Daemon conversation","Conversación del daemon"),self.reply.chat,tr("After sequence","Después de secuencia"),self.reply.after)];
+        if let Some(seq)=self.verified_sequence{
+            rows.push(format!("{}: #{seq}",tr("Exact saved message verified by daemon readback","Mensaje guardado exacto verificado mediante lectura del daemon")));
+        }
         for m in &self.reply.entries{
             rows.push(format!("#{} · {} · {} · {} ms",m.sequence,m.id,m.role,m.created_ms));
             let mut text=String::new();let mut truncated=false;
@@ -183,13 +203,26 @@ mod tests{
         let mut bad=args;bad.extend(["--durable-outbox".into(),dir.path().as_os_str().to_owned()]);
         assert!(split_startup_args(bad).is_err());Ok(())
     }
+    #[test]fn receipt_readback_requires_exact_scope_sequence_id_role_and_body(){
+        let receipt=ReceiptRead{chat:"a".into(),id:"stable".into(),body:"hello".into(),sequence:9};
+        let reply=Reply{chat:"a".into(),after:8,entries:vec![history::Entry{sequence:9,id:"stable".into(),role:"user".into(),body:"hello".into(),created_ms:1}],..Default::default()};
+        let mut snapshot=Snapshot{reply,verified_sequence:None};
+        assert!(receipt.verify(&snapshot).is_ok());
+        snapshot.reply.entries[0].body="different".into();assert!(receipt.verify(&snapshot).is_err());
+        snapshot.reply.entries[0].body="hello".into();snapshot.reply.entries[0].role="assistant".into();assert!(receipt.verify(&snapshot).is_err());
+        snapshot.reply.entries[0].role="user".into();snapshot.reply.entries[0].id="other".into();assert!(receipt.verify(&snapshot).is_err());
+        snapshot.reply.entries[0].id="stable".into();snapshot.reply.entries[0].sequence=10;assert!(receipt.verify(&snapshot).is_err());
+        snapshot.reply.entries[0].sequence=9;snapshot.reply.chat="b".into();assert!(receipt.verify(&snapshot).is_err());
+        snapshot.reply.chat="a".into();snapshot.reply.after=0;assert!(receipt.verify(&snapshot).is_err());
+        snapshot.reply.after=8;snapshot.reply.entries.clear();assert!(receipt.verify(&snapshot).is_err());
+    }
     #[test]fn history_client_escapes_payload_and_fences_cursor()->io::Result<()>{
         let dir=tempfile::tempdir()?;
         let (_,Some(config))=split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"chat".into()])?else{panic!("missing config")};
         let req=config.request(4);assert_eq!(req.operation,Operation::ReadPage as i32);assert_eq!(req.chat,"chat");assert!(req.body.is_empty());
         let reply=Reply{version:history::VERSION,operation:req.operation,code:Code::Ok as i32,chat:"chat".into(),after:4,next:Some(8),
             entries:vec![history::Entry{sequence:5,id:"m".into(),role:"user".into(),body:"a\n\u{202e}".into(),created_ms:1}],..Default::default()};
-        let snapshot=Snapshot{reply};assert_eq!(snapshot.next(&config),Some(8));
+        let snapshot=Snapshot{reply,verified_sequence:None};assert_eq!(snapshot.next(&config),Some(8));
         assert!(snapshot.lines(Locale::En).iter().all(|l|!l.contains('\u{202e}')));
         assert!(snapshot.lines(Locale::En).iter().any(|l|l.contains("\\n")));
         let other=Config{directory:dir.path().into(),chat:ConversationId::parse("other").map_err(|_|io::Error::other("id"))?,chats:vec![],journal:None};
@@ -246,6 +279,10 @@ impl Outbox{
     pub(crate) fn uncertain(&self)->bool{matches!(self.phase,Phase::Uncertain(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(..))}
     pub(crate) fn saved(&self)->bool{matches!(self.phase,Phase::Saved(..))}
+    pub(crate) fn receipt_read(&self)->Option<ReceiptRead>{
+        let Phase::Saved(f,sequence)=&self.phase else{return None;};
+        Some(ReceiptRead{chat:f.request.chat.clone(),id:f.request.message_id.clone(),body:f.request.body.clone(),sequence:*sequence})
+    }
     pub(crate) fn discard_review(&mut self)->bool{
         if !self.reviewing(){return false;}self.phase=Phase::Idle;self.journal_error=false;true
     }
