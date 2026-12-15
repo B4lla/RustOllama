@@ -1,16 +1,22 @@
 //! Explicit Linux offline database observation. No writes or IPC.
 use crate::{Locale,Panel,catalog_capture::{self,Failure}};
-use ai_domain::{ConversationId,WorkspaceId};
+use ai_domain::{ConversationId,WorkspaceId,ProjectId};
 use ai_persistence::{OfflineRequest,OfflineSnapshot,PreferenceScope,ResolvedPreference,Setting,Theme,Language,StoreError};
 use std::{ffi::OsString,io,path::{Path,PathBuf},sync::atomic::AtomicBool};
 #[derive(Clone)]
-pub(crate) struct Config{directory:PathBuf,workspace:WorkspaceId,chat:ConversationId,after:u64}
+pub(crate) struct Config{directory:PathBuf,workspace:WorkspaceId,chat:ConversationId,after:u64,project:Option<ProjectId>}
 impl Config{
     pub(crate) fn path(&self)->&PathBuf{&self.directory}
+    pub(crate) fn workspace(&self)->&WorkspaceId{&self.workspace}
+    pub(crate) fn project(&self)->Option<&ProjectId>{self.project.as_ref()}
+    pub(crate) fn select_chat(&mut self,chat:ConversationId){self.chat=chat;self.after=0;}
+    pub(crate) fn select_workspace(&mut self,workspace:WorkspaceId){self.workspace=workspace;self.project=None;}
+    pub(crate) fn select_project(&mut self,project:ProjectId){self.project=Some(project);}
+    pub(crate) fn clear_project(&mut self){self.project=None;}
     pub(crate) fn request(&self,p:Panel)->Option<OfflineRequest>{match p{
         Panel::Chat=>Some(OfflineRequest::Chat{chat:self.chat.clone(),after:self.after}),
         Panel::Library=>Some(OfflineRequest::Library{workspace:self.workspace.clone()}),
-        Panel::Settings=>Some(OfflineRequest::Preferences{scope:PreferenceScope::Workspace(self.workspace.clone())}),
+        Panel::Settings=>Some(OfflineRequest::Preferences{scope:self.project.clone().map(PreferenceScope::Project).unwrap_or_else(||PreferenceScope::Workspace(self.workspace.clone()))}),
         _=>None
     }}
 }
@@ -29,7 +35,7 @@ pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsStri
     let chat=ConversationId::parse(c.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
     let after=a.to_str().filter(|s|!s.is_empty()&&s.len()<=19&&s.bytes().all(|b|b.is_ascii_digit()))
         .and_then(|s|s.parse::<i64>().ok()).and_then(|n|u64::try_from(n).ok()).ok_or_else(invalid)?;
-    Ok((args,Some(Config{directory,workspace,chat,after})))
+    Ok((args,Some(Config{directory,workspace,chat,after,project:None})))
 }
 fn error(e:StoreError)->Failure{match e{
     StoreError::Busy=>Failure::Busy,StoreError::UnsafePath=>Failure::UnsafeFile,
@@ -87,6 +93,21 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
             for p in projects{rows.push(format!("{} · {}",p.id.as_str(),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
             rows.push(tr(l,"Up to 16 per list; no creation, binding or retirement.","Hasta 16 por lista; sin creación, vinculación ni retiro.").into());
         }
+        OfflineSnapshot::ConversationCatalog{after,records}=>{
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Conversation catalog","Catálogo de conversaciones"),records.len(),
+                tr(l,"After ID","Después de ID"),after.as_ref().map(|id|id.as_str()).unwrap_or("—")));
+            for (i,c) in records.iter().enumerate(){rows.push(format!("{}. {} · {} ms",i+1,c.id.as_str(),c.created_ms));}
+        }
+        OfflineSnapshot::WorkspaceCatalog{after,records}=>{
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Workspace catalog","Catálogo de espacios"),records.len(),
+                tr(l,"After ID","Después de ID"),after.as_ref().map(|id|id.as_str()).unwrap_or("—")));
+            for (i,w) in records.iter().enumerate(){rows.push(format!("{}. {} · {}",i+1,w.id.as_str(),if w.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
+        }
+        OfflineSnapshot::ProjectCatalog{workspace,after,records}=>{
+            rows.push(format!("{}: {} ({}) · {}: {}",tr(l,"Project catalog","Catálogo de proyectos"),workspace.as_str(),records.len(),
+                tr(l,"After ID","Después de ID"),after.as_ref().map(|id|id.as_str()).unwrap_or("—")));
+            for (i,p) in records.iter().enumerate(){rows.push(format!("{}. {} · {}",i+1,p.id.as_str(),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
+        }
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));
             rows.push(format!("{}: {}",tr(l,"Theme","Tema"),preference(theme,l)));
@@ -110,6 +131,22 @@ mod tests{
         assert!(c.request(Panel::Providers).is_none());
         let mut bad=args;bad[5]="9223372036854775808".into();assert!(split_startup_args(bad).is_err());
         assert!(!dir.path().join("instance.lock").exists());Ok(())
+    }
+    #[test]fn selected_scope_and_chat_cursor_are_independent()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"7".into()];
+        let (_,Some(mut c))=split_startup_args(args)?else{panic!("missing configuration");};
+        let invalid=||io::Error::new(io::ErrorKind::InvalidData,"test id");
+        let p=ProjectId::parse("p").map_err(|_|invalid())?;
+        c.select_project(p.clone());
+        assert!(matches!(c.request(Panel::Settings),Some(OfflineRequest::Preferences{scope:PreferenceScope::Project(id)}) if id==p));
+        let chat=ConversationId::parse("other").map_err(|_|invalid())?;
+        c.select_chat(chat.clone());
+        assert!(matches!(c.request(Panel::Chat),Some(OfflineRequest::Chat{chat:id,after:0}) if id==chat));
+        let w=WorkspaceId::parse("new").map_err(|_|invalid())?;
+        c.select_workspace(w.clone());
+        assert!(matches!(c.request(Panel::Settings),Some(OfflineRequest::Preferences{scope:PreferenceScope::Workspace(id)}) if id==w));
+        assert!(c.project().is_none());Ok(())
     }
     #[test]fn preview_is_bounded_and_escaped(){
         let (p,short)=preview("a\n\u{202e}\u{1b}");
