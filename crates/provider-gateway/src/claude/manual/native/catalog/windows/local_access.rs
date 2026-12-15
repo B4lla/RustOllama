@@ -115,15 +115,25 @@ impl VolumeBarrier{
 /// maintenance. Neither can approve a provider launch or fence release.
 /// This avoids accidentally running Claude Code with an elevated token.
 pub struct LocalAccess{
-    principal:Principal,root:PathBuf,volume:Option<VolumeBarrier>,foreground:bool,
+    principal:Principal,root:PathBuf,volume:Option<VolumeBarrier>,foreground:bool,native_only:bool,
     claude:Option<VerifiedBinary>,cmd:Option<VerifiedBinary>,powershell:Option<VerifiedBinary>,
 }
 impl LocalAccess{
     pub fn inspect(root:&Path)->Result<Self,Error>{
+        Self::inspect_scope(root,false)
+    }
+    fn inspect_scope(root:&Path,native_only:bool)->Result<Self,Error>{
         let root=canonical(root,false)?;
         let principal=Principal::current()?;
-        acl::check_store(&principal,&root)?;
-        Ok(Self{principal,root,volume:None,foreground:false,claude:None,cmd:None,powershell:None})
+        if native_only{acl::check_native_store(&principal,&root)?;}else{acl::check_store(&principal,&root)?;}
+        Ok(Self{principal,root,volume:None,foreground:false,native_only,claude:None,cmd:None,powershell:None})
+    }
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    pub(super) fn native_inspect(root:&Path,foreground:bool)->Result<Self,Error>{
+        if foreground{require_normal_console()?;}
+        let mut access=Self::inspect_scope(root,true)?;
+        access.foreground=foreground;
+        Ok(access)
     }
     pub fn maintenance(root:&Path)->Result<Self,Error>{
         let mut access=Self::inspect(root)?;
@@ -210,7 +220,8 @@ impl Access for LocalAccess{
     }
     fn store(&mut self,root:&Path,owner:&OwnerId)->Result<(),Error>{
         if root!=self.root||owner!=self.principal.owner(){return Err(Error::Identity);}
-        self.principal.recheck()?;acl::check_store(&self.principal,root)
+        self.principal.recheck()?;
+        if self.native_only{acl::check_native_store(&self.principal,root)}else{acl::check_store(&self.principal,root)}
     }
     fn private_directory(&mut self,path:&Path,owner:&OwnerId)->Result<(),Error>{
         if owner!=self.principal.owner(){return Err(Error::Identity);}
@@ -235,6 +246,7 @@ impl Access for LocalAccess{
         self.principal.recheck()
     }
     fn flush_store(&mut self,root:&Path)->Result<(),Error>{
+        if self.native_only{return Err(Error::Identity);}
         let owner=self.principal.owner().clone();
         self.store(root,&owner)?;
         self.volume.as_ref().ok_or(Error::Uncertain)?.flush(root)?;

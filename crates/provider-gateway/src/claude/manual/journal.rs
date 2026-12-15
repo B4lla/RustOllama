@@ -411,3 +411,24 @@ impl<'a> CustodyJournal<'a> {
         self.journal.record_group_removed(self.review)
     }
 }
+
+#[cfg(all(test,windows,feature="claude-windows-tracked-external-lab",feature="claude-windows-local-access-lab"))]
+#[allow(clippy::unwrap_used)]
+mod native_lock_tests{
+    use super::*;
+    #[test]
+    fn native_only_requires_existing_lock_and_contends_with_normal_journal(){
+        let dir=tempfile::tempdir().unwrap();
+        let root=fs::canonicalize(dir.path()).unwrap();
+        assert!(Journal::open_existing(&root).is_err());
+        assert!(!root.join("claude-manual.lock").exists());
+        let ordinary=Journal::open(&root).unwrap();
+        assert!(matches!(Journal::open_existing(&root),Err(Error::Busy)));
+        drop(ordinary);
+        let native=Journal::open_existing(&root).unwrap();
+        assert!(matches!(Journal::open(&root),Err(Error::Busy)));
+        assert!(!native.pending().unwrap());
+        drop(native);
+        assert!(Journal::open(&root).is_ok());
+    }
+}

@@ -97,16 +97,21 @@ fn account(owner:&OwnerId,id:AccountId)->Result<AccountKey,Error>{
     Ok(AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Identity)?,account:id})
 }
 fn store<A:Access>(access:&mut A,root:&Path,owner:&OwnerId)->Result<(),Error>{
+    store_scoped(access,root,owner,false)
+}
+fn store_scoped<A:Access>(access:&mut A,root:&Path,owner:&OwnerId,native_only:bool)->Result<(),Error>{
+    #[cfg(not(feature="claude-windows-acl-lab"))]
+    if native_only{return Err(Error::Identity);}
     if access.owner()?!=*owner{return Err(Error::Identity);}
     #[cfg(feature="claude-windows-principal-lab")]
     let before=principal::Principal::current()?;
     #[cfg(feature="claude-windows-principal-lab")]
     if before.owner()!=owner{return Err(Error::Identity);}
     #[cfg(feature="claude-windows-acl-lab")]
-    acl::check_store(&before,root)?;
+    if native_only{acl::check_native_store(&before,root)?;}else{acl::check_store(&before,root)?;}
     access.store(root,owner)?;
     #[cfg(feature="claude-windows-acl-lab")]
-    acl::check_store(&before,root)?;
+    if native_only{acl::check_native_store(&before,root)?;}else{acl::check_store(&before,root)?;}
     if access.owner()?!=*owner{return Err(Error::Identity);}
     #[cfg(feature="claude-windows-principal-lab")]
     before.recheck()?;
@@ -180,7 +185,7 @@ fn windows_powershell(system_root:&Path)->Result<(PathBuf,PathBuf),Error>{
     if !within(&executable,&dir){return Err(Error::Path);}
     Ok((dir,executable))
 }
-pub struct WindowsCatalog<A:Access>{catalog:Catalog,access:A,
+pub struct WindowsCatalog<A:Access>{catalog:Catalog,access:A,native_only:bool,
     #[cfg(feature="claude-windows-principal-lab")]
     principal:principal::Principal,
 }
@@ -188,23 +193,24 @@ impl<A:Access> WindowsCatalog<A>{
     /// Caller retains the application's exclusive instance lease, in
     /// addition to the Journal held here. Access authenticates the real SID.
     pub fn open(root:&Path,access:A)->Result<Self,Error>{
-        Self::open_with(root,access,|root|Journal::open(root))
+        Self::open_with(root,access,false,Journal::open)
     }
-    fn open_with(root:&Path,mut access:A,open:impl FnOnce(&Path)->Result<Journal,super::journal::Error>)->Result<Self,Error>{
+    fn open_with(root:&Path,mut access:A,native_only:bool,
+        open:impl FnOnce(&Path)->Result<Journal,super::journal::Error>)->Result<Self,Error>{
         let root=canonical(root,false)?;
         let owner=access.owner()?;
-        store(&mut access,&root,&owner)?;
+        store_scoped(&mut access,&root,&owner,native_only)?;
         let catalog=Catalog::open(open(&root).map_err(|e|match e{
             super::journal::Error::Busy=>Error::Busy,
             super::journal::Error::Path=>Error::Path,
             _=>Error::Uncertain,
         })?,owner)?;
-        store(&mut access,&root,&catalog.owner)?;
+        store_scoped(&mut access,&root,&catalog.owner,native_only)?;
         #[cfg(feature="claude-windows-principal-lab")]
         let principal=principal::Principal::current()?;
         #[cfg(feature="claude-windows-principal-lab")]
         if principal.owner()!=&catalog.owner{return Err(Error::Identity);}
-        Ok(Self{catalog,access,
+        Ok(Self{catalog,access,native_only,
             #[cfg(feature="claude-windows-principal-lab")]
             principal,
         })
@@ -217,7 +223,7 @@ impl<A:Access> WindowsCatalog<A>{
     fn check(&mut self)->Result<(),Error>{
         #[cfg(feature="claude-windows-principal-lab")]
         self.principal.recheck()?;
-        store(&mut self.access,self.catalog.journal.root(),&self.catalog.owner)?;
+        store_scoped(&mut self.access,self.catalog.journal.root(),&self.catalog.owner,self.native_only)?;
         self.catalog.ready()
     }
     fn profile(&mut self,id:AccountId)->Result<Profile,Error>{
@@ -250,6 +256,7 @@ impl<A:Access> WindowsCatalog<A>{
     /// Import existing private directories; provisioning and ACL assignment
     /// belong to the authenticated native host, not generic mkdir.
     pub fn register(&mut self,id:AccountId,home:&Path,config:&Path,temp:&Path)->Result<(),Error>{
+        if self.native_only{return Err(Error::Identity);}
         self.check()?;
         let p=Profile::new(account(&self.catalog.owner,id)?,home,config,temp)?;
         private(&mut self.access,&p,&self.catalog.owner)?;
@@ -264,6 +271,7 @@ impl<A:Access> WindowsCatalog<A>{
     /// creation consent before calling this method.
     #[cfg(feature="claude-windows-acl-lab")]
     pub fn create(&mut self,id:AccountId)->Result<(),Error>{
+        if self.native_only{return Err(Error::Identity);}
         self.check()?;
         let key=account(&self.catalog.owner,id)?;
         if self.catalog.accounts()?.contains(&key){return Err(Error::Identity);}
@@ -311,6 +319,7 @@ impl<A:Access> WindowsCatalog<A>{
     }
     /// Forget registration only. Missing native paths do not prevent removal.
     pub fn remove(&mut self,id:AccountId)->Result<(),Error>{
+        if self.native_only{return Err(Error::Identity);}
         self.check()?;
         self.catalog.remove(&account(&self.catalog.owner,id)?)?;
         if let Err(e)=self.access.flush_store(self.catalog.journal.root()){self.catalog.fault=true;return Err(e);}
@@ -379,6 +388,7 @@ impl<A:Access> WindowsCatalog<A>{
         Ok(())
     }
     fn begin_external(&mut self,review:&Review,confirmed:&str)->Result<ExternalReview,Error>{
+        if self.native_only{return Err(Error::Identity);}
         self.confirm_external(review,confirmed)?;
         self.catalog.write_external_fence()?;
         let root=self.catalog.journal.root();
@@ -398,7 +408,7 @@ impl<A:Access> WindowsCatalog<A>{
         self.access.installation(&review.exe,&system_root,git_bash.as_deref())?;
         if canonical(&review.workspace,false)?!=review.workspace||
             binary_sha256(&review.exe)?!=review.sha256{return Err(Error::Uncertain);}
-        store(&mut self.access,root,&self.catalog.owner)?;
+        store_scoped(&mut self.access,root,&self.catalog.owner,self.native_only)?;
         if &external_review(&self.catalog.journal,&self.catalog.owner)?!=fence{return Err(Error::Uncertain);}
         #[cfg(feature="claude-windows-principal-lab")]
         self.principal.recheck()?;
@@ -459,6 +469,7 @@ impl<A:Access> WindowsCatalog<A>{
 #[cfg(feature="claude-windows-local-access-lab")]
 impl WindowsCatalog<local_access::LocalAccess>{
     pub fn provision_fixed_fence(&mut self)->Result<(),Error>{
+        if self.native_only{return Err(Error::Identity);}
         self.check()?;
         let root=self.catalog.journal.root().to_owned();
         self.access.flush_store(&root)?;
@@ -511,12 +522,12 @@ pub struct LocalCatalog{
 #[cfg(all(feature="claude-windows-local-access-lab",feature="claude-windows-tracked-external-lab"))]
 impl LocalCatalog{
     pub fn inspect(root:&Path)->Result<Self,Error>{
-        let access=local_access::LocalAccess::inspect(root)?;
-        Ok(Self{catalog:WindowsCatalog::open_with(root,access,Journal::open_existing)?})
+        let access=local_access::LocalAccess::native_inspect(root,false)?;
+        Ok(Self{catalog:WindowsCatalog::open_with(root,access,true,Journal::open_existing)?})
     }
     pub fn foreground(root:&Path)->Result<Self,Error>{
-        let access=local_access::LocalAccess::foreground(root)?;
-        let mut catalog=WindowsCatalog::open_with(root,access,Journal::open_existing)?;
+        let access=local_access::LocalAccess::native_inspect(root,true)?;
+        let mut catalog=WindowsCatalog::open_with(root,access,true,Journal::open_existing)?;
         if !catalog.fixed_fence_ready()?{return Err(Error::Missing);}
         Ok(Self{catalog})
     }
@@ -558,6 +569,7 @@ impl<A:Access+Send+'static> WindowsCatalog<A>{
     pub fn select_managed<B:super::Authority>(mut self,key:&AccountKey,scope:&crate::Scope,
         authority:B,clock:impl FnMut()->Result<u64,Error>)
         ->Result<(super::Selection<B>,ManagedInventory),Error>{
+        if self.native_only{return Err(Error::Identity);}
         self.check()?;
         if key.owner!=self.catalog.owner||scope.owner!=self.catalog.owner{return Err(Error::Identity);}
         self.profile(key.account.clone())?;
@@ -614,7 +626,7 @@ impl<A:Access> WindowsRecovery<A>{
         let principal=principal::Principal::current()?;
         #[cfg(feature="claude-windows-principal-lab")]
         if principal.owner()!=&catalog.owner{return Err(Error::Identity);}
-        Ok(WindowsCatalog{catalog,access:self.access,
+        Ok(WindowsCatalog{catalog,access:self.access,native_only:false,
             #[cfg(feature="claude-windows-principal-lab")]
             principal,
         })

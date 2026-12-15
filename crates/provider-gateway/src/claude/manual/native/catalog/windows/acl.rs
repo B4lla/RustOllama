@@ -115,13 +115,15 @@ pub(super) fn create_private_directory(principal:&Principal,parent:&Path,name:&s
     check_handle(principal,&handle,true,false)?;
     Ok(path)
 }
-pub(super) fn check_store(principal:&Principal,root:&Path)->Result<(),Error>{
+const NATIVE_FILES:&[&str]=&["claude-manual.lock","claude-manual.pending","claude-manual.lifecycle",
+    "claude-profiles-v1.json","claude-profiles-v1.pending","claude-external-run-v1.pending","claude-external-state-v2"];
+const PRODUCT_FILES:&[&str]=&["instance.lock","state.sqlite3","state.sqlite3-wal","state.sqlite3-shm","state.sqlite3-journal"];
+
+fn check_files(principal:&Principal,root:&Path,names:&[&str])->Result<(),Error>{
     check_path(principal,root,true,true)?;
-    // Only the known local control metadata. Never read credentials,
-    // enumerate home contents, or follow a reparse point.
-    for name in ["claude-manual.lock","claude-manual.pending","claude-manual.lifecycle",
-        "claude-profiles-v1.json","claude-profiles-v1.pending","claude-external-run-v1.pending","claude-external-state-v2",
-        "instance.lock","state.sqlite3","state.sqlite3-wal","state.sqlite3-shm","state.sqlite3-journal"]{
+    // Never read credentials, enumerate home contents or follow reparse
+    // points. The caller selects only a compile-time control-file list.
+    for name in names{
         let path=root.join(name);
         match fs::symlink_metadata(&path){
             Ok(m) if m.is_file()&&m.file_attributes()&REPARSE==0=>check_path(principal,&path,false,false)?,
@@ -131,6 +133,13 @@ pub(super) fn check_store(principal:&Principal,root:&Path)->Result<(),Error>{
         }
     }
     check_path(principal,root,true,true)
+}
+pub(super) fn check_native_store(principal:&Principal,root:&Path)->Result<(),Error>{
+    check_files(principal,root,NATIVE_FILES)
+}
+pub(super) fn check_store(principal:&Principal,root:&Path)->Result<(),Error>{
+    check_native_store(principal,root)?;
+    check_files(principal,root,PRODUCT_FILES)
 }
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
