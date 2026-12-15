@@ -202,3 +202,59 @@ impl ProductCredentials{
         result
     }
 }
+
+impl ProductCredentials {
+    /// Consume the exact freshly sealed discovery, constructing the shared
+    /// one-use Stage/Route pair for LocalOAuthAuthority. No new secret read,
+    /// no caller-supplied credential locator or tool exposure map.
+    pub async fn prepare_connector_mount<A>(&mut self,installation_scope:&PreferenceScope,
+        session:&SessionId,connected:Connected,network_policy:Policy,remote_policy:RemotePolicy,
+        network_authority:A,deadline:u64)
+        ->Result<crate::connector_dispatch_backend::resident::oauth_authority::RemoteAccount<A>>
+    where A:ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Authority+'static{
+        use crate::connector_dispatch_backend::resident::oauth_authority::{RemoteAccount,ReviewedAccount,credential_ref};
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
+        let at=now(1,deadline)?;
+        if deadline-at>60_000{return Err(Error::Denied);}
+        let Connected{key,catalog_key,record,target,discovery,catalog}=connected;
+        let b=record.binding();
+        let expiry=record.expires_ms().min(discovery.snapshot().expires_ms());
+        if deadline>expiry||key!=catalog_key.account||b.connector!=key.installation
+            ||b.account!=key.account||b.account_epoch!=key.epoch||b.scope!=target.scope
+            ||b.manifest!=target.binding.manifest_sha256||b.policy_revision!=target.binding.policy_revision
+            ||record.authorization()!=target.authorization||record.resource()!=target.endpoint
+            ||catalog.session().binding!=target.binding||catalog.session().protocol_revision!=discovery.version(){
+            return Err(Error::Denied);
+        }
+        let env=match target.binding.environment{
+            connectors::Environment::Development=>ConnectorEnvironment::Development,
+            connectors::Environment::Test=>ConnectorEnvironment::Test,
+            connectors::Environment::Production=>ConnectorEnvironment::Production,
+        };
+        let (db,broker)=self.ready_parts().map_err(Error::Product)?;
+        db.verify_live_tool_scope(uid,&b.scope).await.map_err(Error::Store)?;
+        let credential=broker.select_credential(at,&account(b)?,Purpose::Connector).await.map_err(|_|Error::Denied)?;
+        if credential.id!=record.locator()||credential.generation!=record.generation(){return Err(Error::Reconcile);}
+        let reference=credential_ref(&credential);
+        db.verify_brokered_connector_record(uid,installation_scope,session,&key,&record,env,&reference,at)
+            .await.map_err(Error::Store)?;
+        let saved=db.read_connector_catalog(uid,installation_scope,&key,at).await.map_err(Error::Store)?
+            .ok_or(Error::Denied)?;
+        if saved.key!=catalog_key||saved.hash!=discovery.reviewed_digest(&catalog)
+            ||saved.expires_ms>expiry||saved.tools.len()!=catalog.descriptors().len()
+            ||catalog.descriptors().iter().any(|d|!saved.tools.iter().any(|t|
+                t.id==d.key.name&&t.schema_hash==d.schema_sha256&&t.action==ToolAction::Read)){
+            return Err(Error::Reconcile);
+        }
+        let fresh=now(at,deadline)?;
+        let again=broker.select_credential(fresh,&account(b)?,Purpose::Connector).await.map_err(|_|Error::Denied)?;
+        if again!=credential{return Err(Error::Reconcile);}
+        db.verify_live_tool_scope(uid,&b.scope).await.map_err(Error::Store)?;
+        let end=now(fresh,deadline)?;
+        let stage=Stage::new(record,end).map_err(|_|Error::Denied)?;
+        Ok(RemoteAccount{account:ReviewedAccount{installation_scope:installation_scope.clone(),
+            session:catalog.session().clone(),catalog:catalog_key,credential,stage,route:RouteSlot::new(),
+            tools:std::collections::BTreeMap::new(),expires_ms:expiry.min(saved.expires_ms)},
+            catalog,target,discovery,network_policy,remote_policy,network_authority})
+    }
+}

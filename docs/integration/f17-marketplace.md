@@ -114,3 +114,7 @@ Selection follow-up: share the existing private digest/file-stamp reader after r
 ## Foreground OAuth login and discovery
 
 Connected the existing reviewed metadata fetch, browser PKCE/loopback exchange and stateless tools/list to ProductCredentials: canonical F01 manifest, exact next account epoch, live policy and no F18 slots before network, monotonic host deadline, explicit tool review, access-only adoption, and atomic catalog publication with Off defaults. Corrected built-in canonical manifest admission (config-v2) without treating legacy digests as interchangeable. On errors retire in-memory token and do not replay exchange. Caller must supply authenticated host and private consent/browser UI. Process-loss recovery of an uncertain login before F01 publication remains pending, as do legacy discovery negotiation and refresh tokens. No network or tests executed.
+
+## Login-to-mount and orphan reconciliation
+
+The completed reviewed discovery can now be consumed to prepare the existing RemoteAccount, with current F18 credential selection, exact F01 metadata, catalog digest and tools, a fresh one-use Stage and shared RouteSlot. Actual dispatcher mount still requires the authenticated host implementation. Added #13 principal-wide orphan proof and two separate expiring reviews for revocation then physical removal of never-published connector slots. Historical references/tombstones, non-connector slots, uncertain health and unresolved connector calls block deletion. No remote revoke, automatic republish or re-enrollment. No runtime tests.
