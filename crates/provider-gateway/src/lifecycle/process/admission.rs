@@ -36,6 +36,7 @@ impl Reservation {
     pub fn start(&self) -> &Start { &self.start }
     pub fn anchor(&self) -> Anchor { self.anchor }
     pub fn generation(&self) -> u64 { self.selection.generation }
+    pub(super) fn selection(&self) -> &SelectionReview { &self.selection }
 
     fn check(&self, journal: &Journal, store: &mut impl AnchorStore,
         authority: &mut impl Authority, now: u64) -> Result<(), Error> {

@@ -280,8 +280,6 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
     }
     let account: AccountSnapshot = request.selection.snapshot.clone();
     let negotiated = request.negotiated.clone();
-    #[cfg(target_os = "linux")]
-    let selection = request.selection.clone();
     let resume_native = request.existing_link.as_ref().map(|l| l.protocol.clone());
     let resumed = resume_native.is_some();
     let reservation = admission::reserve_brokered(pool, book, journal, store, authority,
@@ -292,7 +290,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
     let mut physical_profile = {
         if request.linux_startup.schema != launch.bootstrap.schema { return Err(Error::Review); }
         let witness = launch.containment.witness()?;
-        super::linux_enrollment::LinuxRunProfile::new(&launch.prepared, &selection, &negotiated,
+        super::linux_enrollment::LinuxRunProfile::new(&launch.prepared, reservation.selection(), &negotiated,
             request.linux_startup, witness, clock.now_ms()?)?
     };
     #[cfg(target_os = "linux")]

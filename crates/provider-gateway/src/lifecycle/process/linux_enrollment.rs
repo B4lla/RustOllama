@@ -457,7 +457,9 @@ pub struct RunPolicy {
 /// token/credential read and no API-key fallback.
 pub struct LinuxRunProfile {
     policy:RunPolicy,
-    selection:crate::codex::profile_journal::SelectionReview,
+    profile:Digest,
+    expected_identity:Digest,
+    run:ai_domain::RunId,
     fingerprint:Digest,
     root:PathBuf,
     uid:u32,
@@ -497,11 +499,12 @@ impl LinuxRunProfile {
             || Stamp::of(&private_file(&config_path,uid,64*1024)?)!=config {return Err(Error::Review);}
         private_file(&root.join("auth.json"),uid,1024*1024)?;
         let executable=Artifact::read(&prepared.executable,policy.executable_sha256)?;
-        Ok(Self{policy,selection:selection.clone(),fingerprint:prepared.fingerprint(),root,uid,config,
+        Ok(Self{policy,profile:selection.profile,expected_identity:selection.identity,run:selection.run.clone(),
+            fingerprint:prepared.fingerprint(),root,uid,config,
             executable,group,initialized:false,account_verified:false,model_verified:false,plan:None})
     }
     fn files(&self)->Result<()> {
-        if local_uid()?!=self.uid || profile_identity(&self.root)?!=self.selection.profile
+        if local_uid()?!=self.uid || profile_identity(&self.root)?!=self.profile
             || Stamp::of(&private_file(&self.root.join("config.toml"),self.uid,64*1024)?)!=self.config {
             return Err(Error::Review);
         }
@@ -536,8 +539,8 @@ impl startup::Host for LinuxRunProfile {
             || account.workspace_name.is_some() || !self.policy.entitled_personal_plans.contains(account.plan_type)
             || !opaque(account.user_id,1,256) {return Err(Error::Review);}
         let id=identity(&self.policy.account,account.user_id);
-        if id!=self.selection.identity {return Err(Error::Review);}
-        let proof=evidence("run-account",&[&self.fingerprint,&id,self.selection.run.as_str().as_bytes()])?;
+        if id!=self.expected_identity {return Err(Error::Review);}
+        let proof=evidence("run-account",&[&self.fingerprint,&id,self.run.as_str().as_bytes()])?;
         self.account_verified=true; self.plan=Some(account.plan_type.into());
         Ok(startup::AccountVerification {identity:id,billing:Billing::Subscription,authenticated:true,
             official_route_verified:true,evidence:proof})
