@@ -58,6 +58,10 @@ impl Composer {
     }
     pub(crate) fn body_text(&self)->&str { &self.draft.text }
     #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn reset_chat_scope(&mut self){
+        let revision=self.revision.saturating_add(1);*self=Self::default();self.revision=revision;
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn clear_saved(&mut self,revision:u64)->bool{
         if self.revision!=revision||self.draft.text.is_empty()||!self.advance(){return false;}
         self.draft=Draft::default();self.undo.clear();self.redo.clear();self.invalidate();true
@@ -260,6 +264,14 @@ mod tests {
         assert_eq!(c.selected_text(),Some("👩‍💻"));
         assert!(c.key(Key::Redo));
         assert_eq!(c.draft.text,"a\nb");
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]
+    fn reset_chat_scope_clears_undo_and_route_without_reusing_revision(){
+        let mut c=Composer::default();assert!(c.key(Key::Insert("old scope")));
+        assert!(c.apply(ComposeCommand::Route(Route::Local)));
+        let old=c.revision();c.reset_chat_scope();
+        assert!(c.revision()>old);assert!(!c.has_draft());assert!(!c.enabled(ComposeCommand::Undo));assert_eq!(c.route(),Route::Unselected);
     }
     #[test]
     fn reuse_preserves_route_and_history_and_is_one_undo(){
