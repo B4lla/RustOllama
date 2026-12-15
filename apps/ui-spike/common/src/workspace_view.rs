@@ -131,11 +131,15 @@ impl Payload {
     fn len(&self)->usize {match self{Self::Directory(d)=>d.entries.len(),Self::File(p)=>p.spans.len(),Self::Mutation(_)=>0,Self::GlobalSearch(results)=>results.hits.len()}}
 }
 pub struct WorkspaceRequest {
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    scope:Option<Option<crate::db_review::OperationScope>>,
     revision:u64, root:PathBuf, control:PathBuf, location:Location, cancel:Arc<AtomicBool>, mutation:Option<Plan>, scan:Option<ScanRequest>,
 }
 pub struct WorkspaceCompletion { revision:u64, location:Location, result:Result<Payload,Failure> }
 impl WorkspaceRequest {
     pub fn revision(&self)->u64{self.revision}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn bind_scope(&mut self,scope:Option<crate::db_review::OperationScope>){self.scope=Some(scope);}
     fn read(&self)->Result<Payload,Failure>{
         check_cancel(&self.cancel)?;
         // Existing F04 API checks portable paths, links, excluded directories,
@@ -155,6 +159,13 @@ impl WorkspaceRequest {
         Ok(result)
     }
     pub fn run(mut self)->WorkspaceCompletion{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if let Some(scope)=&self.scope{
+            if !scope.as_ref().is_some_and(|s|s.verify(&self.root,Some(&self.control),self.mutation.is_some(),&self.cancel).is_ok()){
+                let result=if self.mutation.is_some(){Ok(Payload::Mutation(Outcome::rejected_before_dispatch()))}else{Err(Failure::Invalid)};
+                return WorkspaceCompletion{revision:self.revision,location:self.location,result};
+            }
+        }
         let result=if let Some(plan)=self.mutation.take(){
             // Confirmed mutation is deliberately non-cancellable; no automatic retry.
             let outcome=match Workspace::open(&self.root,&self.control){
@@ -300,7 +311,7 @@ impl WorkspaceView{
     fn advance(&mut self)->bool{
         let Some(next)=self.revision.checked_add(1)else{return false;};self.revision=next;true
     }
-    fn busy(&self)->bool{self.pending.is_some()||self.running.is_some()}
+    pub(crate) fn busy(&self)->bool{self.pending.is_some()||self.running.is_some()}
     fn cancelling(&self)->bool{self.running.as_ref().is_some_and(|(_,f)|f.load(Ordering::Acquire))}
     fn base_preview(&self)->Option<&Preview>{match &self.payload{Some(Payload::File(p))=>Some(p),_=>None}}
     fn current_preview(&self)->Option<&Preview>{
@@ -910,7 +921,7 @@ impl WorkspaceView{
         if !matches!(location,Location::File(_)){self.browse_location=location.clone();}
         self.clear();self.failure=None;self.location=location.clone();self.receipt=None;self.write_status=Status::Idle;
         self.clear_observation();self.recovery=None;self.extra=None;
-        self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location,cancel:Arc::new(AtomicBool::new(false)),mutation:None,scan:None});
+        self.pending=Some(WorkspaceRequest{#[cfg(all(target_os="linux",feature="offline-db"))] scope:None,revision:self.revision,root,control,location,cancel:Arc::new(AtomicBool::new(false)),mutation:None,scan:None});
         true
     }
     pub(crate) fn apply(&mut self,revision:u64,command:WorkspaceCommand,locale:Locale)->bool{
@@ -995,7 +1006,7 @@ impl WorkspaceView{
                 let drafts=if query.include_drafts{self.capture_search_drafts()}else{Vec::new()};
                 self.clear();self.failure=None;self.back_results=None;
                 self.location=scope.clone();self.browse_location=scope.clone();
-                self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location:scope,
+                self.pending=Some(WorkspaceRequest{#[cfg(all(target_os="linux",feature="offline-db"))] scope:None,revision:self.revision,root,control,location:scope,
                     cancel:Arc::new(AtomicBool::new(false)),mutation:None,scan:Some(ScanRequest{query,drafts})});
             }
             OpenSearchHit(index)=>{
@@ -1122,7 +1133,7 @@ impl WorkspaceView{
                 let Some((root,control))=self.config.clone()else{return false;};
                 let Some(draft)=self.draft.as_mut()else{return false;};
                 draft.external=External::Unknown;self.failure=None;
-                self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location:self.location.clone(),cancel:Arc::new(AtomicBool::new(false)),mutation:None,scan:None});
+                self.pending=Some(WorkspaceRequest{#[cfg(all(target_os="linux",feature="offline-db"))] scope:None,revision:self.revision,root,control,location:self.location.clone(),cancel:Arc::new(AtomicBool::new(false)),mutation:None,scan:None});
             }
             ReviewDiscard|CancelDiscard=>{
                 let Some(draft)=self.draft.as_mut()else{return false;};
@@ -1153,7 +1164,7 @@ impl WorkspaceView{
                 let Some(plan)=self.write_review.take()else{return false;};
                 let Some((root,control))=self.config.clone()else{return false;};
                 self.failure=None;self.write_status=Status::Idle;
-                self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location:self.location.clone(),
+                self.pending=Some(WorkspaceRequest{#[cfg(all(target_os="linux",feature="offline-db"))] scope:None,revision:self.revision,root,control,location:self.location.clone(),
                     cancel:Arc::new(AtomicBool::new(false)),mutation:Some(plan),scan:None});
             }
         }
