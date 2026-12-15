@@ -154,6 +154,13 @@ impl ConnectorOperation {
             Kind::Discovery(op)=>op.valid_access(_access,_now),
         }
     }
+    #[cfg(feature="connector-mcp")]
+    pub(super) fn matches_typed_dispatch(&self,d:&Dispatch,now:u64)->bool{
+        self.requires_typed_completion()&&matches!(&d.access().operation,Operation::Connector(c) if c==self)
+            &&self.valid_access(d.access(),now)&&d.grant().audience==d.access().node
+            &&now<d.deadline_ms()&&self.deadline_ms().is_some_and(|end|d.deadline_ms()<=end)
+            &&d.deadline_ms()<=d.grant().expires_ms
+    }
     pub(super) fn deadline_ms(&self) -> Option<u64> {
         match &self.0 {
             Kind::Fixed { .. } => None,

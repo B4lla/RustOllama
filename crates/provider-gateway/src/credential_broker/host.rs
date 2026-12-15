@@ -1459,11 +1459,16 @@ impl<B:OsStore> Service<B>{
     /// No physical I/O or credential read before registration succeeds.
     pub async fn arm_mcp(&mut self,now:u64,d:&Dispatch,live:&Live,
         op:&super::mcp_adapter::McpOperation)->Result<McpArm,Error>{
+        let Operation::Connector(c)=op.operation() else{return Err(Error::Recovery);};
+        self.arm_typed_mcp(now,d,live,&c).await
+    }
+    async fn arm_typed_mcp(&mut self,now:u64,d:&Dispatch,live:&Live,
+        op:&connector_adapter::ConnectorOperation)->Result<McpArm,Error>{
         self.verify().await?;
         if !self.stop_registry.empty()?{return Err(Error::Recovery);}
         self.admit(now,d.access())?;
         let deadline=self.vault.current_deadline(&d.access().credential,now).ok_or(JournalError::Vault)?;
-        let (ticket,control,signal)=self.broker.arm_mcp(now,d,live,op,deadline)?;
+        let (ticket,control,signal)=self.broker.arm_typed_mcp(now,d,live,op,deadline)?;
         let stop=StopOnDrop(Some(signal.clone()));
         if let Err(e)=self.stop_registry.register(&d.grant(),ticket.handle,signal){
             let _=self.broker.interrupt(now,&d.grant());
@@ -1511,29 +1516,32 @@ impl<B:OsStore> Service<B>{
         &mut self,clock:&impl Clock,mut settled:McpSettlement,
         verify_f01:impl FnOnce(ai_tool_broker::connectors::invocation::Output)->F)
         ->Result<(),Error>{
+        let audit=settled.audit.clone();let verify=||verify_f01(audit);
+        self.close_typed_mcp(clock,&mut settled.stop,settled.grant,settled.handle,
+            settled.deadline_ms,&settled.observer,verify).await
+    }
+    async fn close_typed_mcp<F:std::future::Future<Output=Result<(),Error>>>(
+        &mut self,clock:&impl Clock,stop:&mut StopOnDrop,grant:Grant,handle:Hash,
+        deadline:u64,observer:&supervised::StopObservation,verify_f01:impl FnOnce()->F)
+        ->Result<(),Error>{
         self.verify().await?;
         let before=clock.now_ms()?;
-        if before>=settled.deadline_ms||settled.observer.stopped(){
-            return Err(Error::Recovery);
-        }
-        self.check_registered_stop(before,&settled.grant)?;
-        verify_f01(settled.audit.clone()).await?;
+        if before>=deadline||observer.stopped(){return Err(Error::Recovery);}
+        self.check_registered_stop(before,&grant)?;
+        verify_f01().await?;
         let after=clock.now_ms()?;
-        if after<before||after>=settled.deadline_ms||settled.observer.stopped(){
-            return Err(Error::Recovery);
-        }
-        self.check_registered_stop(after,&settled.grant)?;
-        if let Err(e)=self.broker.close_mcp_dispatch(&mut self.vault,&settled.grant,after).await{
+        if after<before||after>=deadline||observer.stopped(){return Err(Error::Recovery);}
+        self.check_registered_stop(after,&grant)?;
+        if let Err(e)=self.broker.close_mcp_dispatch(&mut self.vault,&grant,after).await{
             self.fail_closed();return Err(e.into());
         }
-        if settled.observer.stopped()||!clock.now_ms().is_ok_and(|n|n>=after&&n<settled.deadline_ms){
+        if observer.stopped()||!clock.now_ms().is_ok_and(|n|n>=after&&n<deadline){
             self.fail_closed();return Err(Error::Recovery);
         }
-        if let Err(e)=self.stop_registry.release_completed(&settled.grant,settled.handle){
+        if let Err(e)=self.stop_registry.release_completed(&grant,handle){
             self.fail_closed();return Err(e);
         }
-        settled.stop.disarm();
-        Ok(())
+        stop.disarm();Ok(())
     }
 }
 
@@ -1574,3 +1582,8 @@ impl<B:OsStore> Service<B>{
         self.broker.signal_stops();Ok(result?)
     }
 }
+
+#[cfg(feature="connector-mcp-oauth")]
+mod discovery;
+#[cfg(feature="connector-mcp-oauth")]
+pub use discovery::{DiscoveryFlight,DiscoverySettlement,DiscoveryTerminal};

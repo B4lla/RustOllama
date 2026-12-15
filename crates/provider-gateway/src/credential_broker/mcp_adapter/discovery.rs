@@ -31,6 +31,11 @@ impl Operation{
         Ok(Self{plan,credential,run,session,expected_catalog,metadata,policy,workspace,digest})
     }
     pub fn plan(&self)->&Plan{&self.plan}
+    pub fn matches_record(&self,record:&ai_tool_broker::connector_oauth::broker_record::Record,now:u64)->bool{
+        self.plan.matches(record,now)&&record.locator()==self.credential.id
+            &&record.generation()==self.credential.generation
+            &&record.metadata_bytes(now).is_ok_and(|bytes|<[u8;32]>::from(Sha256::digest(bytes))==self.metadata)
+    }
     pub fn account(&self)->&AccountKey{&self.credential.account}
     pub fn digest(&self)->Hash{self.digest}
     pub fn deadline_ms(&self)->u64{self.plan.deadline_ms()}
