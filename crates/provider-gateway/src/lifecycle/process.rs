@@ -14,6 +14,8 @@ pub mod managed;
 pub mod turn_driver;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
+#[cfg(target_os = "linux")]
+pub mod linux_enrollment;
 mod auth_tree;
 #[cfg(windows)]
 pub mod job;

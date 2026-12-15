@@ -86,6 +86,21 @@ struct Gate { executable: PathBuf, digest: Digest }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GateState { Waiting, Attempted, Released }
 
+/// Read-only observation of the exact kernel subtree, independent of
+/// the process owner's writable handles. Never exposes arbitrary PIDs.
+pub struct Witness { path: PathBuf, directory: File, events: File, procs: File, fingerprint: Digest }
+impl Witness {
+    pub fn fingerprint(&self) -> Digest { self.fingerprint }
+    pub fn empty(&mut self) -> Result<bool, Error> {
+        same_handle(&self.path, &self.directory, true)?;
+        same_handle(&self.path.join("cgroup.events"), &self.events, false)?;
+        same_handle(&self.path.join("cgroup.procs"), &self.procs, false)?;
+        let hierarchical = populated(&read(&mut self.events)?)?;
+        let direct = !read(&mut self.procs)?.trim().is_empty();
+        if !hierarchical && direct { return Err(Error::Review); }
+        Ok(!hierarchical && !direct)
+    }
+}
 pub struct Group {
     path: PathBuf,
     directory: File,
@@ -117,6 +132,17 @@ impl Group {
         Ok(group)
     }
     pub fn fingerprint(&self) -> Digest { self.fingerprint }
+    /// Open separate read-only handles while this exact group is empty.
+    pub fn witness(&mut self) -> Result<Witness, Error> {
+        self.require_empty()?;
+        let directory = File::open(&self.path).map_err(|_| Error::Io)?;
+        same_handle(&self.path, &directory, true)?;
+        let events = control(&self.path, "cgroup.events", true, false)?;
+        let procs = control(&self.path, "cgroup.procs", true, false)?;
+        let mut witness = Witness { path: self.path.clone(), directory, events, procs, fingerprint: self.fingerprint };
+        if !witness.empty()? { return Err(Error::Review); }
+        Ok(witness)
+    }
     /// Opt in to the reviewed Linux pre-provider-exec gate. Only this
     /// launcher runs before attachment; it never forks or reads RPC input.
     pub fn with_gate(mut self, review: GateReview) -> Result<Self, Error> {
