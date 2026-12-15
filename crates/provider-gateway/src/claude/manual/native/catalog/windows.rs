@@ -43,7 +43,7 @@ pub trait Access{
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Mode{Open,ResumePicker,AuthStatus,AuthLogin,AuthLogout}
+pub enum Mode{Open,ResumePicker,AuthStatus,AuthLogin,AuthLogout,AuthDiagnostic}
 impl Mode{
     /// Fixed official CLI arguments. No arbitrary flags, prompts, token,
     /// email address, console billing switch or headless SDK invocation.
@@ -54,13 +54,14 @@ impl Mode{
             Self::Open=>&[],
             Self::ResumePicker=>&["--resume"],
             Self::AuthStatus=>&["auth","status","--text"],
+            Self::AuthDiagnostic=>&["auth","status","--json"],
             Self::AuthLogin=>&["auth","login"],
             Self::AuthLogout=>&["auth","logout"],
         }
     }
     fn review_tag(self)->u8{
         match self{Self::Open=>0,Self::ResumePicker=>1,
-            Self::AuthStatus=>2,Self::AuthLogin=>3,Self::AuthLogout=>4}
+            Self::AuthStatus=>2,Self::AuthLogin=>3,Self::AuthLogout=>4,Self::AuthDiagnostic=>5}
     }
 }
 #[derive(Clone,PartialEq,Eq)]
@@ -388,7 +389,7 @@ impl<A:Access> WindowsCatalog<A>{
         Ok(())
     }
     fn begin_external(&mut self,review:&Review,confirmed:&str)->Result<ExternalReview,Error>{
-        if self.native_only{return Err(Error::Identity);}
+        if self.native_only||review.mode==Mode::AuthDiagnostic{return Err(Error::Identity);}
         self.confirm_external(review,confirmed)?;
         self.catalog.write_external_fence()?;
         let root=self.catalog.journal.root();
@@ -429,15 +430,20 @@ impl<A:Access> WindowsCatalog<A>{
         self.run_tracked_reviewed(review,&fence).map(|(status,_job)|status)
     }
     #[cfg(feature="claude-windows-tracked-external-lab")]
-    fn run_tracked_reviewed(&mut self,review:&Review,fence:&ExternalReview)
-        ->Result<(ExitStatus,crate::claude::manual::windows_atomic::TrackedJob),Error>{
+    fn spawn_tracked_reviewed(&mut self,review:&Review,fence:&ExternalReview,capture:bool)
+        ->Result<(windows_spawn::Child,crate::claude::manual::windows_atomic::TrackedJob),Error>{
         use crate::claude::manual::{windows_atomic::TrackedJob,os_identity::{self,ProcessState}};
         use windows_spawn::{Command,SpawnOptions,Stdio};
         self.check_external_fence(review,fence)?;
         let mut job=TrackedJob::create().map_err(|_|Error::Io)?;
         let mut command=Command::new(&review.exe);
-        command.current_dir(&review.workspace).env_clear()
-            .stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        if capture!=(review.mode==Mode::AuthDiagnostic){return Err(Error::Identity);}
+        command.current_dir(&review.workspace).env_clear();
+        if capture{
+            command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        }else{
+            command.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        }
         for (key,value) in &review.env{command.env(key,value);}
         command.args(review.args());
         let child=command.spawn_suspended_with(SpawnOptions::new().job(job.outer()))
@@ -452,7 +458,13 @@ impl<A:Access> WindowsCatalog<A>{
         job.require_single_root(child.id()).map_err(|_|Error::Uncertain)?;
         let fresh=os_identity::sample_executable(child.id(),&review.exe).map_err(|_|Error::Uncertain)?;
         if fresh!=observed{return Err(Error::Uncertain);}
-        let mut child=child.resume().map_err(|_|Error::Uncertain)?;
+        let child=child.resume().map_err(|_|Error::Uncertain)?;
+        Ok((child,job))
+    }
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    fn run_tracked_reviewed(&mut self,review:&Review,fence:&ExternalReview)
+        ->Result<(ExitStatus,crate::claude::manual::windows_atomic::TrackedJob),Error>{
+        let (mut child,job)=self.spawn_tracked_reviewed(review,fence,false)?;
         // This is the explicitly confirmed foreground operation, not a
         // daemon tick: the user interacts directly with the official CLI.
         let result=child.wait();
@@ -488,6 +500,66 @@ impl WindowsCatalog<local_access::LocalAccess>{
     /// Any interruption leaves Pending; no crash-recovery shortcut.
     #[cfg(feature="claude-windows-tracked-external-lab")]
     pub fn run_external_fixed(&mut self,review:&Review,confirmed:&str)->Result<ExitStatus,Error>{
+        if review.mode==Mode::AuthDiagnostic{return Err(Error::Identity);}
+        self.with_fixed_run(review,confirmed,Self::run_tracked_reviewed)
+    }
+    /// Explicit local invocation of the documented auth-status command,
+    /// not inference or terminal scraping. Only the redacted projection
+    /// leaves the bounded reader. No credentials or raw JSON persist.
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    pub fn run_diagnostic_fixed(&mut self,review:&Review,confirmed:&str)->Result<status::Report,Error>{
+        if review.mode!=Mode::AuthDiagnostic{return Err(Error::Identity);}
+        self.with_fixed_run(review,confirmed,Self::run_tracked_diagnostic)?
+    }
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    fn run_tracked_diagnostic(&mut self,review:&Review,fence:&ExternalReview)
+        ->Result<(Result<status::Report,Error>,crate::claude::manual::windows_atomic::TrackedJob),Error>{
+        use std::{io::Read,sync::mpsc,time::{Duration,Instant}};
+        let expected=self.catalog.profiles.select(&review.account)?.config.clone();
+        let (mut child,job)=self.spawn_tracked_reviewed(review,fence,true)?;
+        let stdout=child.stdout.take().ok_or(Error::Uncertain)?;
+        let (tx,rx)=mpsc::sync_channel(1);
+        // Drain concurrently to avoid blocking the child on a full pipe.
+        // Bound memory and the owner's wait; never send raw JSON over a channel.
+        let _reader=std::thread::Builder::new().name("claude-auth-report".into()).spawn(move||{
+            let mut raw=Vec::new();
+            let read=stdout.take((status::MAX_REPORT_BYTES+1) as u64).read_to_end(&mut raw);
+            let projected=if read.is_ok(){
+                (status::decode(&raw,0,&expected),status::decode(&raw,1,&expected))
+            }else{
+                (Err(status::Error::Malformed),Err(status::Error::Malformed))
+            };
+            raw.fill(0);
+            let _=tx.send(projected);
+        }).map_err(|_|Error::Uncertain)?;
+        let until=Instant::now()+Duration::from_secs(30);
+        let exit=loop{
+            match child.try_wait(){
+                Ok(Some(exit))=>break Some(exit),
+                Ok(None) if Instant::now()<until=>std::thread::sleep(Duration::from_millis(20)),
+                _=>break None,
+            }
+        };
+        // Terminate remaining members even on timeout. An escaped or
+        // unobserved handle does not justify an unbounded reader join.
+        job.terminate().map_err(|_|Error::Uncertain)?;
+        job.wait_empty(Duration::from_secs(5)).map_err(|_|Error::Uncertain)?;
+        let exit=exit.ok_or(Error::Uncertain)?;
+        let (signed_in,signed_out)=rx.recv_timeout(Duration::from_secs(2)).map_err(|_|Error::Uncertain)?;
+        self.check_external_fence(review,fence)?;
+        let report=match exit.code(){
+            Some(0)=>signed_in.map_err(|_|Error::Corrupt),
+            Some(1)=>signed_out.map_err(|_|Error::Corrupt),
+            _=>Err(Error::Uncertain),
+        };
+        // A malformed diagnostic is not evidence that the process is
+        // still running; the separately proven empty Job may be released.
+        Ok((report,job))
+    }
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    fn with_fixed_run<T>(&mut self,review:&Review,confirmed:&str,
+        run:impl FnOnce(&mut Self,&Review,&ExternalReview)
+            ->Result<(T,crate::claude::manual::windows_atomic::TrackedJob),Error>)->Result<T,Error>{
         self.confirm_external(review,confirmed)?;
         let root=self.catalog.journal.root().to_owned();
         let mut guard=super::fixed_fence::Guard::open_idle(&root)?;
@@ -496,7 +568,7 @@ impl WindowsCatalog<local_access::LocalAccess>{
         guard.begin_recoverable(binding,uptime)?;
         self.catalog.journal.check_root().map_err(|_|Error::Uncertain)?;
         let fence=external_review(&self.catalog.journal,&self.catalog.owner)?;
-        let (status,job)=self.run_tracked_reviewed(review,&fence)?;
+        let (result,job)=run(self,review,&fence)?;
         // The Job stays owned across the user's separate release decision.
         // No release after crash, failed launch, failed wait or unknown job.
         self.access.confirm_finished(&fence)?;
@@ -506,7 +578,7 @@ impl WindowsCatalog<local_access::LocalAccess>{
         guard.finish()?;
         // Keep this catalog faulted even after successful release. A new
         // process/selection must re-open the durable idle record.
-        Ok(status)
+        Ok(result)
     }
 }
 
@@ -540,6 +612,9 @@ impl LocalCatalog{
     }
     pub fn run(mut self,review:&Review,confirmed:&str)->Result<ExitStatus,Error>{
         self.catalog.run_external_fixed(review,confirmed)
+    }
+    pub fn run_diagnostic(mut self,review:&Review,confirmed:&str)->Result<status::Report,Error>{
+        self.catalog.run_diagnostic_fixed(review,confirmed)
     }
 }
 
@@ -680,6 +755,7 @@ mod tests{
         let base=review();
         let cases=[
             (Mode::AuthStatus,&["auth","status","--text"][..]),
+            (Mode::AuthDiagnostic,&["auth","status","--json"][..]),
             (Mode::AuthLogin,&["auth","login"][..]),
             (Mode::AuthLogout,&["auth","logout"][..]),
         ];

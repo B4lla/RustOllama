@@ -52,7 +52,7 @@ fn quote(arg:&str)->Result<String,Error>{
 }
 pub fn mode_name(mode:Mode)->&'static str{
     match mode{Mode::Open=>"open",Mode::ResumePicker=>"resume",Mode::AuthStatus=>"status",
-        Mode::AuthLogin=>"login",Mode::AuthLogout=>"logout"}
+        Mode::AuthLogin=>"login",Mode::AuthLogout=>"logout",Mode::AuthDiagnostic=>"diagnostic"}
 }
 /// One use by ownership. No Clone, no raw command builder or automatic
 /// retry. This review is local metadata, not permission to skip RUN.
@@ -141,5 +141,6 @@ mod tests{
         assert_eq!(mode_name(Mode::AuthLogin),"login");
         assert_eq!(mode_name(Mode::AuthLogout),"logout");
         assert_eq!(mode_name(Mode::AuthStatus),"status");
+        assert_eq!(mode_name(Mode::AuthDiagnostic),"diagnostic");
     }
 }

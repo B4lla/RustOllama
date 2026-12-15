@@ -5,7 +5,7 @@ use ai_provider_gateway::{AccountId,claude::manual::native::{
     catalog::windows::{WindowsCatalog,WindowsRecovery,LocalCatalog,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root}},status}};
 use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Path,PathBuf}};
 
-pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nList, preview, report and run use only the existing native Claude lease; no SQLite connection. Run requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Create/remove/fence-init require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
+pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|diagnostic|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|diagnostic|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nList, preview, report and run use only the existing native Claude lease; no SQLite connection. Run requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Create/remove/fence-init require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude Windows profile operation refused: {e:?}"))
 }
@@ -15,7 +15,7 @@ fn account(raw:&OsStr)->Result<AccountId,io::Error>{
 fn mode(raw:&OsStr)->Option<Mode>{
     match raw.to_str()?{
         "open"=>Some(Mode::Open),"resume"=>Some(Mode::ResumePicker),
-        "status"=>Some(Mode::AuthStatus),"login"=>Some(Mode::AuthLogin),
+        "status"=>Some(Mode::AuthStatus),"diagnostic"=>Some(Mode::AuthDiagnostic),"login"=>Some(Mode::AuthLogin),
         "logout"=>Some(Mode::AuthLogout),_=>None,
     }
 }
@@ -137,9 +137,15 @@ fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<(),io::Error>{
             let review=catalog.preview(account,&exe,&workspace,mode,Runtime{
                 system_root:system_root().map_err(error)?,git_bash:None}).map_err(error)?;
             if token!=review.token(){return Err(error("review changed; run preview again"));}
-            let status=catalog.run(&review,&token).map_err(error)?;
-            println!("foreground_completed=true fence_released=true child_exit_code={:?} authorization=unverified",
-                status.code());
+            if mode==Mode::AuthDiagnostic{
+                let report=catalog.run_diagnostic(&review,&token).map_err(error)?;
+                println!("login={:?} plan={:?} identity_present={} expiry_present={} authorization=unverified",
+                    report.login,report.plan,report.identity_present,report.expiry_present);
+            }else{
+                let status=catalog.run(&review,&token).map_err(error)?;
+                println!("foreground_completed=true fence_released=true child_exit_code={:?} authorization=unverified",
+                    status.code());
+            }
         }
         _=>return Err(error("invalid native-only operation")),
     }
