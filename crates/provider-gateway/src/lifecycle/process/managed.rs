@@ -185,6 +185,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         let proof = self.transport.as_ref().ok_or(Error::State)?.verified_native(self.pool, now, &self.account,
             &self.negotiated, self.segment.policy_revision)?;
         if proof.native() != &link.protocol { return Err(Error::State); }
+        self.host.validate_native_mapping(&link.protocol,link.mapping.native)?;
         self.transport.as_mut().ok_or(Error::State)?.bind_native(self.pool, self.book, now, link, &self.account,
             &self.negotiated, self.segment.policy_revision)?;
         Ok(())

@@ -616,6 +616,11 @@ impl<B: OsStore> Runtime<B> {
         H:turn_driver::Host,I:crate::codex_intent::Authority,
     {
         let request=&input.request;
+        if let Some(link)=&request.existing_link{
+            if wire_v2::projection::mapping_digest(&link.protocol).map_err(|_|Error::RecoveryRequired)?!=link.mapping.native{
+                return Err(Error::RecoveryRequired);
+            }
+        }
         let projection=wire_v2::projection::Projection::new(&request.selection,&request.segment.thread,
             request.connection.clone(),request.existing_link.as_ref().map(|l|l.protocol.clone()))
             .map_err(|_|Error::RecoveryRequired)?;

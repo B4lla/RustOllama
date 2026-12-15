@@ -1,6 +1,7 @@
 //! Native ID projection for one reviewed Codex connection/turn. Stable
-//! thread references are scoped to the exact local account/profile/thread;
-//! turn references are additionally scoped to the live connection/run.
+//! thread references are scoped to the exact account/profile; reuse of
+//! the same raw thread in another local chat must not produce an alias.
+//! Turn references are additionally scoped to local thread/connection/run.
 //! Raw identifiers remain in memory; no token or native ID is serialized.
 //! Mapping is not authentication. Thread ownership and configuration must
 //! still be independently verified by the inner host and transport.
@@ -19,6 +20,20 @@ fn hash(domain:&[u8],fields:&[&[u8]])->Digest{
     h.finalize().into()
 }
 fn hex(d:Digest)->String{d.iter().map(|b|format!("{b:02x}")).collect()}
+/// Decode the canonical projected identifier to the native mapping digest.
+/// This is not a proof of ownership; use only with verified thread evidence.
+pub fn mapping_digest(id:&NativeThreadRef)->Result<Digest,Error>{
+    let s=id.as_str().strip_prefix("ct-").ok_or(Error::Correlation)?;
+    if s.len()!=64||!s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
+        return Err(Error::Correlation);
+    }
+    let mut digest=[0;32];
+    for (i,b) in digest.iter_mut().enumerate(){
+        *b=u8::from_str_radix(&s[i*2..i*2+2],16).map_err(|_|Error::Correlation)?;
+    }
+    if digest==[0;32]{return Err(Error::Correlation);}
+    Ok(digest)
+}
 pub struct Projection{
     thread_scope:Digest,turn_scope:Digest,
     thread:Option<(String,NativeThreadRef)>,turn:Option<(String,NativeTurnRef)>,
@@ -35,14 +50,12 @@ impl Projection{
             ||[selection.profile,selection.identity,selection.release,selection.policy].contains(&[0;32]){
             return Err(Error::Correlation);
         }
-        let project=b.scope.project.as_ref().map_or("",|p|p.as_str());
         let thread_scope=hash(b"rust-ai/codex-thread-projection/v1",&[
-            b.scope.owner.as_str().as_bytes(),b.scope.workspace.as_str().as_bytes(),project.as_bytes(),
-            b.scope.conversation.as_str().as_bytes(),b.account.provider.as_str().as_bytes(),
-            b.account.account.as_str().as_bytes(),binding.id().as_str().as_bytes(),
-            &selection.profile,&selection.identity,&selection.generation.to_le_bytes()]);
+            b.scope.owner.as_str().as_bytes(),b.account.provider.as_str().as_bytes(),
+            b.account.account.as_str().as_bytes(),&selection.profile,&selection.identity]);
         let turn_scope=hash(b"rust-ai/codex-turn-projection/v1",&[&thread_scope,
-            connection.as_str().as_bytes(),selection.run.as_str().as_bytes()]);
+            binding.id().as_str().as_bytes(),connection.as_str().as_bytes(),
+            selection.run.as_str().as_bytes(),&selection.generation.to_le_bytes()]);
         Ok(Self{thread_scope,turn_scope,thread:None,turn:None,expected,verified:false,blocked:false,
             binding:binding.clone(),connection,run:selection.run.clone(),profile:selection.profile,
             identity:selection.identity,release:selection.release,policy:selection.policy})
@@ -170,6 +183,10 @@ impl<A:admission::Authority> admission::Authority for Projected<'_,A>{
 }
 #[cfg(any(windows,target_os="linux"))]
 impl<A:journal_host::Authority> journal_host::Authority for Projected<'_,A>{
+    fn projected_native_digest(&mut self,thread:&NativeThreadRef)->Result<Option<Digest>,Error>{
+        self.projection.wire_thread(thread)?;
+        Ok(Some(mapping_digest(thread)?))
+    }
     fn review_park(&mut self,r:&Retention,g:u64,now:u64)->Result<ParkReview,Error>{
         self.projection.healthy()?;self.inner.review_park(r,g,now)
     }
@@ -196,5 +213,65 @@ impl<A:retirement::Host> retirement::Host for Projected<'_,A>{
 impl<A:retirement::RetainedExitAuthority> retirement::RetainedExitAuthority for Projected<'_,A>{
     fn review_retained_exit(&mut self,r:&Retention,g:u64,d:process::DirectExit,p:&EvidenceId,now:u64)->Result<ParkExitReview,JournalError>{
         self.inner.review_retained_exit(r,g,d,p,now)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::{AccountId,AccountKey,AccountSnapshot,AccountState,Billing,Binding,Capabilities,
+        Mode,ModelId,Negotiated,NegotiationId,ProviderId,Scope,Selection,ThreadId,ThreadOrigin};
+    use ai_domain::{ConversationId,OwnerId,Version,WorkspaceId,Support};
+    fn fixture(chat:&str,account:&str,connection:&str,run:&str)->(Projection,threads::Review){
+        let owner=OwnerId::parse("owner").unwrap();
+        let scope=Scope{owner:owner.clone(),workspace:WorkspaceId::parse("ws").unwrap(),
+            project:None,conversation:ConversationId::parse(chat).unwrap()};
+        let key=AccountKey{owner,provider:ProviderId::parse("codex").unwrap(),account:AccountId::parse(account).unwrap()};
+        let model=ModelId::parse("model").unwrap();
+        let snapshot=AccountSnapshot{key:key.clone(),scope:scope.clone(),state:AccountState::Active,
+            billing:Billing::Subscription,valid_until_ms:1000};
+        let n=Negotiated{account:key.clone(),model:model.clone(),revision:NegotiationId::parse("rev").unwrap(),
+            contract:Version::V1,valid_until_ms:1000,
+            capabilities:Capabilities{agent:Support::Supported,..Capabilities::default()},efforts:vec![]};
+        let binding=ThreadBinding::new(ThreadId::parse(chat).unwrap(),
+            Binding::admit(Selection{scope:scope.clone(),account:key,model,mode:Mode::NativeAgent,effort:None},&snapshot,&n,1).unwrap(),
+            ThreadOrigin::New).unwrap();
+        let run=RunId::parse(run).unwrap();let connection=ConnectionId::parse(connection).unwrap();
+        let s=SelectionReview{snapshot,scope,generation:1,profile:[1;32],identity:[2;32],release:[3;32],policy:[4;32],
+            run:run.clone(),observed_ms:1,expires_ms:100,evidence:EvidenceId::parse("selection").unwrap(),
+            confirmed:true,registry_verified:true,official_route_verified:true,zero_additional_api_cost:true};
+        let r=threads::Review{lease:Lease{worker:crate::lifecycle::WorkerId{epoch:[1;32],id:1},run,deadline_ms:100},
+            connection:connection.clone(),binding:binding.clone(),release:s.release,native_identity:s.identity,
+            policy_revision:s.policy,evidence:EvidenceId::parse("thread-review").unwrap(),expires_ms:90,model:"model".into(),
+            cwd:"workspace".into(),reasoning_effort:None,resume:None,configuration_verified:true,
+            ordinary_subscription_verified:true,history_verified:false};
+        (Projection::new(&s,&binding,connection,None).unwrap(),r)
+    }
+    #[test]
+    fn stable_native_identity_no_chat_alias_and_turn_incarnation(){
+        let (mut a,ar)=fixture("chat-a","account","conn-a","run-a");
+        let (mut b,br)=fixture("chat-b","account","conn-b","run-b");
+        let (mut c,cr)=fixture("chat-c","other","conn-c","run-c");
+        let x=a.thread("raw-thread").unwrap();
+        assert!(a.wire_thread(&x).is_err());
+        assert_eq!(a.verify_thread(&ar,"raw-thread").unwrap(),x);
+        assert_eq!(b.verify_thread(&br,"raw-thread").unwrap(),x);
+        assert_ne!(c.verify_thread(&cr,"raw-thread").unwrap(),x);
+        assert_ne!(mapping_digest(&x).unwrap(),[0;32]);
+        let ta=a.turn("raw-turn").unwrap();
+        assert_ne!(b.turn("raw-turn").unwrap(),ta);
+        assert_eq!(a.wire_turn(&ta).unwrap(),"raw-turn");
+        assert!(a.turn("different-turn").is_err());
+        assert!(a.wire_turn(&ta).is_err());
+    }
+    #[test]
+    fn early_candidate_cannot_be_substituted_and_unverified_turn_fails(){
+        let (mut a,r)=fixture("chat","account","conn","run");
+        a.thread("early").unwrap();
+        assert!(a.verify_thread(&r,"other").is_err());
+        assert!(a.thread("early").is_err());
+        let (mut b,_)=fixture("chat","account","conn","run");
+        assert!(b.turn("turn").is_err());
     }
 }

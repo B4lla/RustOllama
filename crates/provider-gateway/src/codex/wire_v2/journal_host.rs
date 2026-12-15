@@ -15,6 +15,10 @@ use ai_domain::EvidenceId;
 /// methods must obtain fresh observations from the registry/broker and OS,
 /// not echo a provider response or user IPC assertion. No default allow.
 pub trait Authority: Host {
+    /// Concrete projection adapters bind the native digest used by Book to
+    /// the verified protocol reference. Legacy adapters remain responsible
+    /// for their own independently reviewed mapping.
+    fn projected_native_digest(&mut self,_:&NativeThreadRef)->Result<Option<Digest>,Error>{Ok(None)}
     fn review_park(&mut self, retention: &Retention, generation: u64, now: u64)
         -> Result<ParkReview, Error>;
     fn review_successor(&mut self, retention: &Retention, next: &Lease, generation: u64, now: u64)
@@ -72,6 +76,13 @@ impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
         Ok(Self { journal, store, authority, state: State::Active(Run {
             lease, segment, connection, generation, scope,
         }), chat: None })
+    }
+    pub(crate) fn validate_native_mapping(&mut self,thread:&NativeThreadRef,digest:Digest)->Result<(),Error>{
+        self.active()?;
+        if self.authority.projected_native_digest(thread)?.is_some_and(|expected|expected!=digest){
+            return Err(Error::Correlation);
+        }
+        Ok(())
     }
     pub(crate) fn enable_chat_capture(&mut self) -> Result<(), Error> {
         self.active()?;
