@@ -18,6 +18,7 @@ pub mod default_model;
 pub mod operational_settings;
 pub mod connector_vault_journal;
 pub mod remote_installation;
+pub mod remote_tool_preferences;
 pub mod marketplace_cache;
 mod replay_grants;
 mod restore_audit;
