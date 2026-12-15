@@ -240,7 +240,7 @@ impl<B:OsStore> Runtime<B>{
         use crate::connector_dispatch_backend::credential_ref;
         use McpRevocationError as E;
         if !confirmed||credential.service!=PurposeService::Connector||credential.id==[0;32]
-            ||credential.generation==0{return Err(E::Denied);}
+            ||credential.generation==0||credential.account.account.as_str()!=key.account{return Err(E::Denied);}
         let before=clock.now_ms().map_err(E::Authority)?;
         let (owner,reference)=self.instance.connector_revocation_reference(uid,installation_scope,key,before)
             .await.map_err(E::Storage)?;
@@ -292,6 +292,10 @@ pub struct McpCleanup {
 #[cfg(feature="credential-mcp-oauth")]
 impl McpCleanup {
     pub fn slots(&self)->&[ai_provider_gateway::credential_vault::Slot]{self.plan.slots()}
+    /// Safe preview for the local marketplace: no locator or vault details.
+    pub fn account_key(&self)->&ai_persistence::ConnectorAccountKey{&self.key}
+    pub fn removal_count(&self)->usize{self.plan.slots().len()}
+    pub fn reviewed_ms(&self)->u64{self.reviewed_ms}
 }
 #[cfg(feature="credential-mcp-oauth")]
 impl<B:OsStore> Runtime<B>{
@@ -306,7 +310,8 @@ impl<B:OsStore> Runtime<B>{
         use ai_provider_gateway::{credential_broker::Service as PurposeService,credential_vault::Purpose};
         use crate::connector_dispatch_backend::credential_ref;
         use McpRevocationError as E;
-        if credential.service!=PurposeService::Connector||credential.id==[0;32]||credential.generation==0{
+        if credential.service!=PurposeService::Connector||credential.id==[0;32]||credential.generation==0
+            ||credential.account.account.as_str()!=key.account{
             return Err(E::Denied);
         }
         let before=clock.now_ms().map_err(E::Authority)?;
@@ -1046,6 +1051,49 @@ pub struct McpCredentialObservation{
 }
 #[cfg(feature="credential-mcp-oauth")]
 impl<B:OsStore> Runtime<B>{
+    // Only a lookup hint; all consumers must verify anchored inventory
+    // and exact F01 identity again before a projection or mutation.
+    async fn resolve_mcp_slot_hint(&self,key:&ai_persistence::ConnectorAccountKey,
+        saved:&(ai_domain::OwnerId,ai_tool_broker::connector_oauth::broker_record::StoredSlot),
+        floor:u64,clock:&impl host::Clock)
+        ->std::result::Result<ai_provider_gateway::credential_broker::CredentialRef,McpRevocationError>{
+        use ai_provider_gateway::{credential_broker::{CredentialRef,Service as PurposeService},
+            credential_vault::Purpose};
+        use McpRevocationError as E;
+        let (owner,slot)=saved;
+        let service=self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<floor{return Err(E::Denied);}
+        let hints=service.inspect(now,0).map_err(E::Authority)?;
+        let mut candidates=hints.iter().filter(|s|s.slot.locator==slot.locator
+            &&s.slot.generation==slot.generation&&s.slot.expires_ms==slot.expires_ms
+            &&s.slot.account.owner==*owner&&s.slot.account.account.as_str()==key.account
+            &&s.slot.purpose==Purpose::Connector);
+        let account=candidates.next().ok_or(E::Denied)?.slot.account.clone();
+        if candidates.next().is_some(){return Err(E::Denied);}
+        Ok(CredentialRef{id:slot.locator,generation:slot.generation,account,service:PurposeService::Connector})
+    }
+
+    /// Prepare physical cleanup using only the revoked F01 account key.
+    /// The existing linear F18 plan owns confirmation, revisions and TTL.
+    /// A lost review can be reconstructed after restart while the original
+    /// metadata remains pinned; it cannot select a newer generation.
+    pub async fn plan_oauth_mcp_account_cleanup(&self,uid:u32,scope:&ai_persistence::PreferenceScope,
+        key:&ai_persistence::ConnectorAccountKey,clock:&impl host::Clock)
+        ->std::result::Result<McpCleanup,McpRevocationError>{
+        use McpRevocationError as E;
+        let before=clock.now_ms().map_err(E::Authority)?;
+        let saved=self.instance.brokered_connector_cleanup_slot(uid,scope,key,before).await.map_err(E::Storage)?;
+        let credential=self.resolve_mcp_slot_hint(key,&saved,before,clock).await?;
+        let plan=self.plan_oauth_mcp_cleanup(uid,scope,key,&credential,clock).await?;
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if plan.reviewed_ms<before||at<plan.reviewed_ms||std::time::Instant::now()>=plan.until
+            ||self.instance.brokered_connector_cleanup_slot(uid,scope,key,at).await.map_err(E::Storage)?!=saved{
+            return Err(E::Denied);
+        }
+        Ok(plan)
+    }
+
     /// Read local credential health using only the selected F01 account
     /// identity. No locator or provider ID is supplied by the UI. The
     /// in-memory F18 inventory is only a lookup hint: its exact account is
@@ -1053,25 +1101,11 @@ impl<B:OsStore> Runtime<B>{
     pub async fn inspect_oauth_mcp_account(&self,uid:u32,scope:&ai_persistence::PreferenceScope,
         key:&ai_persistence::ConnectorAccountKey,clock:&impl host::Clock)
         ->std::result::Result<McpCredentialObservation,McpRevocationError>{
-        use ai_provider_gateway::{credential_broker::{CredentialRef,Service as PurposeService},
-            credential_vault::Purpose};
         use McpRevocationError as E;
         let before=clock.now_ms().map_err(E::Authority)?;
         let saved=self.instance.brokered_connector_status_slot(uid,scope,key,before).await.map_err(E::Storage)?;
-        let (owner,slot)=&saved;
-        let credential={
-            let service=self.service.lock().await;
-            let now=clock.now_ms().map_err(E::Authority)?;
-            if now<before{return Err(E::Denied);}
-            let hints=service.inspect(now,0).map_err(E::Authority)?;
-            let mut candidates=hints.iter().filter(|s|s.slot.locator==slot.locator
-                &&s.slot.generation==slot.generation&&s.slot.expires_ms==slot.expires_ms
-                &&s.slot.account.owner==*owner&&s.slot.account.account.as_str()==key.account
-                &&s.slot.purpose==Purpose::Connector);
-            let account=candidates.next().ok_or(E::Denied)?.slot.account.clone();
-            if candidates.next().is_some(){return Err(E::Denied);}
-            CredentialRef{id:slot.locator,generation:slot.generation,account,service:PurposeService::Connector}
-        };
+        let slot=&saved.1;
+        let credential=self.resolve_mcp_slot_hint(key,&saved,before,clock).await?;
         // The existing inspection verifies the anchors and rechecks the
         // actual slot under the service lock. No nested lock is retained.
         let observation=self.inspect_oauth_mcp_credential(uid,scope,key,&credential,clock).await?;
