@@ -699,6 +699,7 @@ impl Model {
          self.pointer_end();
         self.composition_cancel();
         if (self.workspace_view.mutation_in_flight()||self.git_capture.mutation_in_flight()) && !matches!(action,Action::SetLocale(_)|Action::SetTheme(_)){return false;}
+        if self.service_review.database_write_in_flight()&&!matches!(action,Action::SetLocale(_)|Action::SetTheme(_)|Action::ServiceReview{command:ServiceReviewCommand::PollWrite,..}){return false;}
         if self.git_capture_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::SetDiffMode(_)) { return false; }
         if self.workspace_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::ToggleFolder(_) | Action::OpenFile { .. } | Action::ExplorerFilter { .. } | Action::ExplorerClear { .. } | Action::ExplorerEdge { .. } | Action::ExplorerOpen { .. } | Action::ExplorerContentOpen { .. }) { return false; }
         let (panel, start) = match action {
