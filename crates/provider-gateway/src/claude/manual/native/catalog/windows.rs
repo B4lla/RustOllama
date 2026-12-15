@@ -10,6 +10,8 @@ pub mod principal;
 pub mod acl;
 #[cfg(feature="claude-windows-local-access-lab")]
 pub mod local_access;
+#[cfg(all(feature="claude-windows-local-access-lab",feature="claude-windows-tracked-external-lab"))]
+pub mod desktop;
 #[cfg(feature="claude-windows-ipc-lab")]
 pub mod pipe_peer;
 #[cfg(feature="claude-windows-ipc-lab")]
@@ -197,6 +199,14 @@ impl<A:Access> WindowsCatalog<A>{
         private(&mut self.access,&p,&self.catalog.owner)?;
         self.check()?;
         Ok(p)
+    }
+    /// A legacy catalogue without a durable fixed record cannot launch
+    /// via the normal-user foreground route.
+    pub fn fixed_fence_ready(&mut self)->Result<bool,Error>{
+        self.check()?;
+        let ready=super::fixed_fence::provisioned_idle(self.catalog.journal.root())?;
+        self.check()?;
+        Ok(ready)
     }
     pub fn status(&mut self)->Result<Vec<ProfileStatus>,Error>{
         self.check()?;

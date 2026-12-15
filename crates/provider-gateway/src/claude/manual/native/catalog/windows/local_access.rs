@@ -185,6 +185,9 @@ fn require_normal_console()->Result<(),Error>{
     if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
         return Err(Error::Identity);
     }
+    require_non_elevated()
+}
+pub(super) fn require_non_elevated()->Result<(),Error>{
     let token=w::HPROCESS::GetCurrentProcess().OpenProcessToken(co::TOKEN::QUERY).map_err(|_|Error::Identity)?;
     let w::TokenInfo::Elevation(elevation)=token.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::Elevation)
         .map_err(|_|Error::Identity)? else{return Err(Error::Identity);};

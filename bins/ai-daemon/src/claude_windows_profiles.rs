@@ -3,7 +3,7 @@
 use ai_persistence::Instance;
 use ai_provider_gateway::{AccountId,claude::manual::native::{
     catalog::windows::{WindowsCatalog,WindowsRecovery,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root}},status}};
-use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Component,Path,PathBuf},os::windows::fs::MetadataExt};
+use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Path,PathBuf}};
 
 pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab, offline only):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nRun requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Create/remove/fence-init require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
 fn error(e:impl std::fmt::Debug)->io::Error{
@@ -25,22 +25,7 @@ enum Operation{
     Report{account:AccountId,exit:i32},FenceReview,FenceInit,FenceRecover(String),Create(AccountId),Remove(AccountId),
 }
 fn canonical(path:&OsStr)->Result<PathBuf,io::Error>{
-    // Require explicit absolute local path; the gateway additionally
-    // verifies canonical ancestry and rejects reparse/device/network paths.
-    let path=Path::new(path);
-    if !path.is_absolute()||path.components().any(|c|matches!(c,Component::ParentDir|Component::CurDir)){
-        return Err(error("absolute path without relative components required"));
-    }
-    // Inspect the supplied spelling before canonicalization so junctions
-    // and symlinks cannot be hidden by resolving them at the CLI boundary.
-    for ancestor in path.ancestors(){
-        if !ancestor.is_absolute(){continue;}
-        let meta=std::fs::symlink_metadata(ancestor)?;
-        if meta.file_type().is_symlink()||meta.file_attributes()&0x400!=0{
-            return Err(error("reparse path refused"));
-        }
-    }
-    std::fs::canonicalize(path)
+    ai_daemon::claude_windows_desktop::local_path(Path::new(path)).map_err(error)
 }
 fn parse(args:&[OsString])->Result<Option<(Option<PathBuf>,Operation)>,io::Error>{
     let Some(command)=args.first().and_then(|x|x.to_str()) else{return Ok(None);};

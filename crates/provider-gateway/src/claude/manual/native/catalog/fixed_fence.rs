@@ -56,6 +56,9 @@ impl State{
 fn read(root:&Path)->Result<Option<State>,Error>{
     read_bounded(root,&root.join(NAME))?.map(|raw|State::decode(&raw)).transpose()
 }
+pub(super) fn provisioned_idle(root:&Path)->Result<bool,Error>{
+    Ok(matches!(read(root)?,Some(State{phase:Phase::Idle,..})))
+}
 pub(super) fn check_idle(root:&Path)->Result<(),Error>{
     match read(root)?{
         None|Some(State{phase:Phase::Idle,..})=>Ok(()),
