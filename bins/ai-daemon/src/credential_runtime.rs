@@ -1029,3 +1029,65 @@ impl<B:OsStore> Runtime<B>{
         Ok(())
     }
 }
+
+/// Local F18 observation, not a provider login check or an executable grant.
+/// No locator, secret, endpoint, or grant is exported in this projection.
+#[cfg(feature="credential-mcp-oauth")]
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum McpCredentialState{Active,Expired,Revoked,Uncertain,Deleted}
+#[cfg(feature="credential-mcp-oauth")]
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct McpCredentialObservation{
+    pub state:McpCredentialState,
+    pub observed_ms:u64,
+    pub expires_ms:u64,
+    pub broker_available:bool,
+    pub reconciliation_required:bool,
+}
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore> Runtime<B>{
+    /// Trusted local marketplace host only. Correlate an exact, previously
+    /// reviewed F01 account with its F18 credential, under the canonical
+    /// Instance lease and service lock. No discovery, token retrieval,
+    /// authorization, automatic selection, or mutation.
+    pub async fn inspect_oauth_mcp_credential(&self,uid:u32,scope:&ai_persistence::PreferenceScope,
+        key:&ai_persistence::ConnectorAccountKey,
+        credential:&ai_provider_gateway::credential_broker::CredentialRef,
+        clock:&impl host::Clock)->std::result::Result<McpCredentialObservation,McpRevocationError>{
+        use ai_provider_gateway::{credential_broker::Service as PurposeService,
+            credential_vault::{Purpose,lifecycle::Health}};
+        use crate::connector_dispatch_backend::credential_ref;
+        use McpRevocationError as E;
+        if credential.service!=PurposeService::Connector||credential.id==[0;32]
+            ||credential.generation==0||credential.account.account.as_str()!=key.account{return Err(E::Denied);}
+        let before=clock.now_ms().map_err(E::Authority)?;
+        let reference=self.instance.connector_revocation_reference(uid,scope,key,before).await.map_err(E::Storage)?;
+        if reference.0!=credential.account.owner||reference.1!=credential_ref(credential){return Err(E::Denied);}
+        let service=&mut *self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<before{return Err(E::Denied);}
+        let inventory=service.account_inventory(now,&credential.account,0).await.map_err(E::Authority)?;
+        let mut exact=inventory.slots.iter().filter(|s|s.slot.locator==credential.id
+            &&s.slot.generation==credential.generation&&s.slot.account==credential.account&&s.slot.purpose==Purpose::Connector);
+        let status=exact.next().ok_or(E::Denied)?;
+        if exact.next().is_some(){return Err(E::Denied);}
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<now||self.instance.connector_revocation_reference(uid,scope,key,at).await.map_err(E::Storage)?!=reference{
+            return Err(E::Denied);
+        }
+        let observed=clock.now_ms().map_err(E::Authority)?;
+        if observed<at{return Err(E::Denied);}
+        let expires_ms=status.slot.expires_ms;
+        let state=match status.health{
+            Health::Deleted=>McpCredentialState::Deleted,
+            Health::Uncertain=>McpCredentialState::Uncertain,
+            Health::Revoked=>McpCredentialState::Revoked,
+            _ if inventory.revoked=>McpCredentialState::Revoked,
+            Health::Expired=>McpCredentialState::Expired,
+            Health::Active|Health::Expiring if observed>=expires_ms=>McpCredentialState::Expired,
+            Health::Active|Health::Expiring=>McpCredentialState::Active,
+        };
+        Ok(McpCredentialObservation{state,observed_ms:observed,expires_ms,
+            broker_available:inventory.available,reconciliation_required:service.reconciliation_required()})
+    }
+}

@@ -111,11 +111,14 @@ pub(super) async fn live(tx:&mut Transaction<'_,Sqlite>,r:&Reservation,now:u64)-
     let yes:i64=sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM connector_call_current c
          JOIN tool_call_intent i USING(owner_id,call_id) JOIN run r USING(owner_id,run_id)
+         JOIN connector_call_binding b ON b.owner_id=c.owner_id AND b.call_id=c.call_id
+         JOIN connector_catalog_revision catalog ON catalog.owner_id=b.owner_id AND catalog.installation_id=b.installation_id
+           AND catalog.account_id=b.account_id AND catalog.epoch=b.epoch AND catalog.catalog_no=b.catalog_no
          JOIN owner_preference_scope s ON s.owner_id=i.owner_id AND s.kind=3 AND s.id=i.session_id
          WHERE c.owner_id=?1 AND c.call_id=?2 AND c.session_id=?3
          AND s.live=1 AND s.workspace_id=?4 AND s.project_id IS ?5
          AND r.state NOT IN ('completed','failed','cancelled','interrupted') AND r.last_ms<=?6
-         AND c.bound_ms<=?6 AND c.sealed_ms<=?6 AND c.activation_ms<=?6 AND c.exposure_ms<=?6
+         AND c.bound_ms<=?6 AND c.sealed_ms<=?6 AND c.activation_ms<=?6 AND catalog.observed_ms>=c.activation_ms AND c.exposure_ms<=?6
          AND c.schema_ms<=?6 AND c.expires_ms>?6)")
         .bind(i.scope.owner.as_str()).bind(&r.call_id).bind(p.session.as_str())
         .bind(i.scope.workspace.as_str()).bind(i.scope.project.as_ref().map(|v|v.as_str()))

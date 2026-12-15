@@ -423,3 +423,32 @@ async fn marketplace_account_inventory_retains_expired_cas_and_latest_epoch()->T
     assert_eq!(page.records[0].catalog_state,ConnectorCatalogState::Missing);
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn reactivation_requires_fresh_catalog_and_explicit_exposure()->TestResult{
+    let (_dir,mut db)=fixture().await?;
+    let scope=PreferenceScope::Global;
+    let session=SessionId::parse("s")?;
+    let exposure=PreferenceScope::Session(session.clone());
+    install(&mut db,&scope,"inst",ExtensionKind::Mcp).await?;
+    let a=db.record_connector_account(UID,&scope,"inst","acc",0,ConnectorEnvironment::Test,"vault-ref",108).await?;
+    let draft=CatalogDraft{installation_revision:1,hash:H,expires_ms:200,
+        tools:vec![CatalogTool{id:"tool".into(),schema_hash:H,action:ToolAction::Read}]};
+    let old=db.append_connector_catalog(UID,&scope,&a,0,&draft,109).await?;
+    db.set_tool_exposure(UID,&exposure,&old,"tool",0,ExposureMode::AlwaysExposed,110).await?;
+    assert_eq!(db.select_context_toolset(UID,&session,&[old.clone()],None,8,110).await?.tools().len(),1);
+    db.set_extension_activation(UID,&scope,"inst",1,None,111).await?;
+    db.set_extension_activation(UID,&scope,"inst",2,Some(1),112).await?;
+    assert_eq!(db.list_connector_accounts(UID,&scope,"inst",None,8,112).await?.records[0].catalog_state,ConnectorCatalogState::Stale);
+    assert!(db.read_connector_catalog(UID,&scope,&a,112).await?.is_none());
+    assert!(db.current_tool_exposure(UID,&exposure,&old,"tool",112).await?.is_none());
+    assert!(db.select_context_toolset(UID,&session,&[old.clone()],None,8,112).await.is_err());
+    assert!(db.set_tool_exposure(UID,&exposure,&old,"tool",1,ExposureMode::AlwaysExposed,112).await.is_err());
+    db.set_tool_exposure(UID,&exposure,&old,"tool",1,ExposureMode::Off,113).await?;
+    let fresh=db.append_connector_catalog(UID,&scope,&a,1,&draft,114).await?;
+    assert_eq!(db.read_connector_catalog(UID,&scope,&a,114).await?.ok_or(StoreError::Integrity)?.key,fresh);
+    assert!(db.select_context_toolset(UID,&session,&[fresh.clone()],None,8,114).await?.tools().is_empty());
+    db.set_tool_exposure(UID,&exposure,&fresh,"tool",0,ExposureMode::OnDemand,115).await?;
+    assert_eq!(db.select_context_toolset(UID,&session,&[fresh],Some("tool"),8,115).await?.tools().len(),1);
+    db.close().await;Ok(())
+}
