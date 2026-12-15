@@ -6,6 +6,8 @@ pub mod frame;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod product_credentials;
+pub mod history;
+pub mod provider_runtime;
 pub mod provider_auth;
 
 use ai_domain::{OwnerId, RunEvent, RunId, Version};
