@@ -435,6 +435,133 @@ impl crate::codex::account_registry::CleanupAuthority for LinuxEmptyCleanup {
     }
 }
 
+/// Independently reviewed ordinary-subscription model mapping. The exact
+/// plan/model/effort entitlement is deployment policy, never inferred
+/// solely from model/list, display names or the user's prompt.
+pub struct RunPolicy {
+    pub account: AccountKey,
+    pub release: Digest,
+    pub schema: Digest,
+    pub policy_revision: Digest,
+    pub config_sha256: Digest,
+    pub executable_sha256: Digest,
+    pub negotiated: crate::Negotiated,
+    pub wire_id: String,
+    pub wire_slug: String,
+    pub wire_efforts: BTreeMap<String,String>,
+    pub entitled_personal_plans: BTreeSet<String>,
+    pub expires_ms: u64,
+}
+/// Physical startup verification reused directly by the Linux turn driver.
+/// The account response comes from the actual gated child. No external
+/// token/credential read and no API-key fallback.
+pub struct LinuxRunProfile {
+    policy:RunPolicy,
+    selection:crate::codex::profile_journal::SelectionReview,
+    fingerprint:Digest,
+    root:PathBuf,
+    uid:u32,
+    config:Stamp,
+    executable:Artifact,
+    group:cgroup::Witness,
+    initialized:bool,
+    account_verified:bool,
+    model_verified:bool,
+    plan:Option<String>,
+}
+impl LinuxRunProfile {
+    pub fn new(prepared:&super::Prepared,selection:&crate::codex::profile_journal::SelectionReview,
+        negotiated:&crate::Negotiated, policy:RunPolicy,mut group:cgroup::Witness,now:u64)->Result<Self> {
+        let uid=local_uid()?;
+        if uid==0 || policy.account!=selection.snapshot.key || &policy.negotiated!=negotiated
+            || negotiated.account!=policy.account || policy.release!=selection.release
+            || policy.policy_revision!=selection.policy || policy.schema==[0;32]
+            || prepared.start.release!=selection.release || prepared.start.profile_root!=selection.profile
+            || prepared.start.run!=selection.run || prepared.expected!=policy.executable_sha256
+            || group.fingerprint()!=prepared.fingerprint() || !group.empty()?
+            || policy.expires_ms<=now || policy.expires_ms<prepared.start.deadline_ms
+            || policy.expires_ms>selection.expires_ms || policy.expires_ms>negotiated.valid_until_ms
+            || !opaque(&policy.wire_id,1,256) || !opaque(&policy.wire_slug,1,256)
+            || policy.entitled_personal_plans.is_empty() || policy.entitled_personal_plans.len()>16
+            || policy.entitled_personal_plans.iter().any(|p| !opaque(p,1,64) || matches!(p.as_str(),"unknown"|"free"|"team"|"business"|"enterprise"|"edu"))
+            || policy.wire_efforts.len()!=negotiated.efforts.len()
+            || negotiated.efforts.iter().any(|e| !policy.wire_efforts.get(e.as_str()).is_some_and(|s|opaque(s,1,128)))
+            || policy.wire_efforts.values().collect::<BTreeSet<_>>().len()!=policy.wire_efforts.len()
+            || profile_identity(&prepared.profile)?!=selection.profile {
+            return Err(Error::Review);
+        }
+        let root=prepared.profile.clone();
+        let config_path=root.join("config.toml");
+        let config=Stamp::of(&private_file(&config_path,uid,64*1024)?);
+        if hash_file(&config_path)?!=policy.config_sha256
+            || Stamp::of(&private_file(&config_path,uid,64*1024)?)!=config {return Err(Error::Review);}
+        private_file(&root.join("auth.json"),uid,1024*1024)?;
+        let executable=Artifact::read(&prepared.executable,policy.executable_sha256)?;
+        Ok(Self{policy,selection:selection.clone(),fingerprint:prepared.fingerprint(),root,uid,config,
+            executable,group,initialized:false,account_verified:false,model_verified:false,plan:None})
+    }
+    fn files(&self)->Result<()> {
+        if local_uid()?!=self.uid || profile_identity(&self.root)?!=self.selection.profile
+            || Stamp::of(&private_file(&self.root.join("config.toml"),self.uid,64*1024)?)!=self.config {
+            return Err(Error::Review);
+        }
+        private_file(&self.root.join("auth.json"),self.uid,1024*1024)?;
+        self.executable.check()
+    }
+    fn live(&mut self)->Result<()> {
+        self.files()?;
+        if self.group.empty()? {return Err(Error::Disconnected);}
+        Ok(())
+    }
+    pub fn check_live(&mut self,now:u64)->Result<()> {
+        if !self.model_verified || !self.account_verified || now>=self.policy.expires_ms {
+            return Err(Error::Review);
+        }
+        self.live()
+    }
+    pub fn check_closed(&mut self,now:u64)->Result<()> {
+        if !self.model_verified || !self.account_verified || now>=self.policy.expires_ms
+            || !self.group.empty()? {return Err(Error::Review);}
+        self.files()
+    }
+}
+impl startup::Host for LinuxRunProfile {
+    fn verify_initialize(&mut self,server:&startup::InitializeResponse,release:Digest)->bool {
+        if self.initialized || release!=self.policy.release || self.live().is_err()
+            || server.platform_os()!="linux" || Path::new(server.codex_home())!=self.root {return false;}
+        self.initialized=true; true
+    }
+    fn verify_account(&mut self,account:startup::AccountView<'_>)->Result<startup::AccountVerification> {
+        if !self.initialized || self.account_verified || self.live().is_err()
+            || account.workspace_name.is_some() || !self.policy.entitled_personal_plans.contains(account.plan_type)
+            || !opaque(account.user_id,1,256) {return Err(Error::Review);}
+        let id=identity(&self.policy.account,account.user_id);
+        if id!=self.selection.identity {return Err(Error::Review);}
+        let proof=evidence("run-account",&[&self.fingerprint,&id,self.selection.run.as_str().as_bytes()])?;
+        self.account_verified=true; self.plan=Some(account.plan_type.into());
+        Ok(startup::AccountVerification {identity:id,billing:Billing::Subscription,authenticated:true,
+            official_route_verified:true,evidence:proof})
+    }
+    fn selected_wire_model(&mut self,expected:&crate::Negotiated)->Result<(String,String)> {
+        if !self.account_verified || self.model_verified || expected!=&self.policy.negotiated || self.live().is_err() {
+            return Err(Error::Review);
+        }
+        Ok((self.policy.wire_id.clone(),self.policy.wire_slug.clone()))
+    }
+    fn verify_model(&mut self,model:startup::ModelView<'_>,expected:&crate::Negotiated)->Result<startup::ModelVerification> {
+        if !self.account_verified || self.model_verified || expected!=&self.policy.negotiated
+            || self.live().is_err() || model.id!=self.policy.wire_id || model.model!=self.policy.wire_slug
+            || self.plan.as_ref().is_none_or(|p| !self.policy.entitled_personal_plans.contains(p))
+            || self.policy.wire_efforts.values().any(|e| !model.efforts.contains(&e.as_str())) {
+            return Err(Error::Review);
+        }
+        let proof=evidence("run-model",&[&self.fingerprint,expected.revision.as_str().as_bytes(),
+            expected.model.as_str().as_bytes()])?;
+        self.model_verified=true;
+        Ok(startup::ModelVerification {negotiated:expected.clone(),entitlement_verified:true,evidence:proof})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

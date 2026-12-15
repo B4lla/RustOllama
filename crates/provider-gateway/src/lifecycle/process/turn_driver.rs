@@ -70,6 +70,10 @@ pub struct Request {
     pub frame_limit: usize,
     /// Explicit local conversation response capture. No remote output.
     pub capture_response: bool,
+    /// Linux uses a concrete pinned-profile bootstrap instead of trusting
+    /// a host-defined account/model response projection.
+    #[cfg(target_os = "linux")]
+    pub linux_startup: super::linux_enrollment::RunPolicy,
 }
 
 /// Built from the actual allocated Start (worker/epoch/deadline), not
@@ -276,21 +280,39 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
     }
     let account: AccountSnapshot = request.selection.snapshot.clone();
     let negotiated = request.negotiated.clone();
+    #[cfg(target_os = "linux")]
+    let selection = request.selection.clone();
     let resume_native = request.existing_link.as_ref().map(|l| l.protocol.clone());
     let resumed = resume_native.is_some();
     let reservation = admission::reserve_brokered(pool, book, journal, store, authority,
         clock.now_ms()?, request.segment, request.selection, request.access, request.negotiated,
         request.resume, permit)?;
-    let launch = host.prepare_launch(reservation.start(), clock.now_ms()?)?;
+    let mut launch = host.prepare_launch(reservation.start(), clock.now_ms()?)?;
+    #[cfg(target_os = "linux")]
+    let mut physical_profile = {
+        if request.linux_startup.schema != launch.bootstrap.schema { return Err(Error::Review); }
+        let witness = launch.containment.witness()?;
+        super::linux_enrollment::LinuxRunProfile::new(&launch.prepared, &selection, &negotiated,
+            request.linux_startup, witness, clock.now_ms()?)?
+    };
     #[cfg(target_os = "linux")]
     let mut starting = reservation.launch_with_cgroup(pool, launch.prepared, launch.review,
         journal, store, authority, launch.containment, || stamp(clock))?;
     #[cfg(windows)]
     let mut starting = reservation.launch_with_job(pool, launch.prepared, launch.review,
         journal, store, authority, launch.containment, || stamp(clock))?;
+    #[cfg(target_os = "linux")]
+    let bootstrap_host = &mut physical_profile;
+    #[cfg(windows)]
+    let bootstrap_host = &mut *host;
     let boot = starting.bootstrap(pool, journal, store, authority, launch.bootstrap,
-        request.connection.clone(), resume_native, startup_decoder, host,
+        request.connection.clone(), resume_native, startup_decoder, bootstrap_host,
         launch.observation, request.timeout_ms, || stamp(clock)).await;
+    #[cfg(target_os = "linux")]
+    let boot = boot.and_then(|value| {
+        physical_profile.check_live(stamp(clock)).map_err(admission::Failure::from)?;
+        Ok(value)
+    });
     let (lease, session) = match boot {
         Ok(value) => value,
         Err(error) => {
@@ -320,6 +342,8 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         }
     };
     if active.status() != managed::OwnerStatus::Closed { return Err(Error::Recovery); }
+    #[cfg(target_os = "linux")]
+    physical_profile.check_closed(clock.now_ms()?)?;
     let terminal = native_adapter::Terminal {
         outcome: clean_outcome(report.outcome)?, session: publisher.session(),
         request_sha256: publisher.request_digest(), tokens: Some(report.tokens),
