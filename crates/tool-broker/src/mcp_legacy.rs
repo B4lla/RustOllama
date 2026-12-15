@@ -2,7 +2,7 @@
 //! downgrade, GET SSE, reconnection, server requests or tool invocation.
 use crate::{Scope,Request,Action,connectors::ConnectorManager,mcp_discovery::{self,Target,Snapshot}};
 use serde::Deserialize;
-use serde_json::{Value,json};
+use serde_json::{Value,json,value::RawValue};
 use sha2::{Digest,Sha256};
 use std::collections::{BTreeMap,BTreeSet};
 pub mod close;
@@ -38,7 +38,7 @@ impl Page{
     pub(crate) fn session(&self)->Option<&str>{self.session.as_deref()}
 }
 #[derive(Deserialize)]
-struct Envelope{jsonrpc:String,id:u64,result:Option<Value>,error:Option<Value>}
+struct Envelope{jsonrpc:String,id:u64,result:Option<Box<RawValue>>,error:Option<Value>}
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Initialized{protocol_version:String,capabilities:Value,server_info:ServerInfo}
@@ -49,7 +49,7 @@ struct ServerInfo{name:String,version:String}
 struct ToolPage{tools:Vec<WireTool>,next_cursor:Option<String>}
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
-struct WireTool{name:String,description:Option<String>,input_schema:Value}
+struct WireTool{name:String,description:Option<String>,input_schema:Box<RawValue>}
 pub struct Session{
     target:Target,version:Version,epoch:Hash,issued:u64,last:u64,deadline:u64,stage:Stage,
     session:Option<String>,cursor:Option<String>,seen:BTreeSet<String>,pages:usize,bytes:usize,
@@ -118,21 +118,21 @@ impl Session{
         if envelope.jsonrpc!="2.0"||Some(envelope.id)!=id||envelope.error.is_some(){return Err(Error::Unsupported);}
         let result=envelope.result.ok_or(Error::Parse)?;
         if step==Step::Initialize{
-            let init:Initialized=serde_json::from_value(result).map_err(|_|Error::Parse)?;
+            let init:Initialized=serde_json::from_str(result.get()).map_err(|_|Error::Parse)?;
             if init.protocol_version!=self.version.as_str()||!init.capabilities.get("tools").is_some_and(Value::is_object)
                 ||init.server_info.name.trim().is_empty()||init.server_info.name.len()>128||init.server_info.name.chars().any(char::is_control)
                 ||init.server_info.version.trim().is_empty()||init.server_info.version.len()>128||init.server_info.version.chars().any(char::is_control){return Err(Error::Unsupported);}
             self.session=header.map(str::to_owned);self.stage=Stage::Initialized;
         }else{
-            let page:ToolPage=serde_json::from_value(result).map_err(|_|Error::Parse)?;
+            let page:ToolPage=serde_json::from_str(result.get()).map_err(|_|Error::Parse)?;
             if self.tools.len().checked_add(page.tools.len()).is_none_or(|n|n>TOOLS){return Err(Error::Capacity);}
             let cursor=page.next_cursor.filter(|c|!c.is_empty());
             if cursor.as_ref().is_some_and(|c|c.len()>512||c.chars().any(char::is_control)||self.seen.contains(c)||page.tools.is_empty()){return Err(Error::Invalid);}
             let mut staged=BTreeMap::new();
             for t in page.tools{
                 if !crate::marketplace_catalog::part(&t.name)||t.description.as_ref().is_some_and(|s|s.len()>512||s.chars().any(char::is_control))
-                    ||!t.input_schema.is_object(){return Err(Error::Invalid);}
-                let schema=serde_json::to_vec(&t.input_schema).map_err(|_|Error::Parse)?;
+                    ||!t.input_schema.get().trim_start().starts_with('{'){return Err(Error::Invalid);}
+                let schema=t.input_schema.get().as_bytes().to_vec();
                 if schema.len()>64*1024{return Err(Error::Capacity);}
                 if self.tools.contains_key(&t.name)||staged.insert(t.name,(t.description,schema)).is_some(){return Err(Error::Duplicate);}
             }
