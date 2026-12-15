@@ -202,6 +202,13 @@ impl Prepared {
         self.fingerprint
     }
 
+    /// Read-only metadata for independent physical boundary verification.
+    pub fn executable(&self) -> &Path { &self.executable }
+    pub fn binary(&self) -> Digest { self.expected }
+    pub fn profile(&self) -> &Path { &self.profile }
+    pub fn cwd(&self) -> &Path { &self.cwd }
+
+
     fn verify_files(&self) -> Result<(), Error> {
         if canonical(&self.executable, true)? != self.executable
             || canonical(&self.profile, false)? != self.profile
