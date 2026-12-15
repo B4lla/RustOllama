@@ -2,12 +2,13 @@
 //! journal and central Credential Broker. No token access, browser automation,
 //! untrusted IPC inputs, provider fallback, or implicit account selection.
 //! The daemon must own the exclusive F01 lease and serialize all consumers.
-use super::{BrokerError, Clock, Error as BrokerHostError, JournalError, Service, OsStore};
+use super::{Clock, Error as BrokerHostError, JournalError, Service, OsStore};
 use crate::{AccountId, AccountKey, Negotiated, ProviderId,
     codex::{checkpoint::Anchor, profile_journal::{self as profiles, AnchorStore, Journal,
-        ManualSwitchReview, SelectionReview, Status, View}},
+        ManualSwitchReview, RemovalReview, SelectionReview, Status, View},
+        wire_v2::{self, auth}},
     credential_broker::{Access, CredentialRef, Grant, Hash, Live, Operation},
-    lifecycle::{Pool, sessions::Book}};
+    lifecycle::{Pool, process::logout, sessions::Book}};
 use ai_domain::{EvidenceId, OwnerId};
 use sha2::{Digest, Sha256};
 
@@ -15,6 +16,7 @@ use sha2::{Digest, Sha256};
 pub enum Error {
     Broker(BrokerHostError),
     Profile(profiles::Error),
+    Logout(logout::Error),
     /// The central revocation is durable; the local profile must be
     /// reconciled. This must not be presented as a completed logout.
     LocalAfterRevocation(profiles::Error),
@@ -200,6 +202,32 @@ impl<B: OsStore> Service<B> {
         Ok(grant)
     }
 
+    /// Before launching an OAuth child, require a new unrevoked account ID
+    /// and a verified local journal. The official onboarding host remains
+    /// responsible for browser, registry identity and physical ownership.
+    pub async fn check_codex_enrollment(&mut self, journal: &Journal,
+        store: &mut impl AnchorStore, pool: &mut Pool, clock: &impl Clock,
+        review: &auth::Review,
+    ) -> Result<Anchor, Error> {
+        self.check_codex_owner(&review.account)?;
+        self.verify().await?;
+        let now = clock.now_ms()?;
+        if !self.available() || self.dispatch_held() || !self.stop_registry.empty()?
+            || self.broker.account_revoked(&review.account)
+            || !review.confirmed || !review.principal_local || !review.fresh_exclusive_profile
+            || !review.no_active_runs || !review.official_config_verified
+            || now < review.observed_ms || now >= review.expires_ms
+            || review.expires_ms.saturating_sub(review.observed_ms) > 600_000
+            || journal.view(&review.account)?.is_some()
+        {
+            return Err(Error::Denied);
+        }
+        idle(pool, &review.account, now)?;
+        self.broker.native_reference(&review.account, 1,
+            proposed_locator(&review.account, review.profile_root))?;
+        Ok(journal.require_published(store)?)
+    }
+
     /// Connect manual account switching to the verified broker. The source
     /// may be revoked; only the destination has to be currently eligible.
     /// Existing journal/Book code enforces no transfer and no active workers.
@@ -212,6 +240,19 @@ impl<B: OsStore> Service<B> {
         self.ready_codex_reference(journal, store, now, &review.target)?;
         self.check_codex_owner(&review.handoff.source.thread.binding().selection().account)?;
         Ok(journal.commit_manual_switch(store, pool, book, now, review, negotiated)?)
+    }
+
+    /// Recover only a previously published account switch; never reissue
+    /// a grant, recreate native state or copy the previous transcript.
+    pub async fn recover_codex_switch(&mut self, journal: &Journal,
+        store: &mut impl AnchorStore, pool: &mut Pool, book: &mut Book,
+        clock: &impl Clock, review: &ManualSwitchReview, negotiated: &Negotiated,
+    ) -> Result<(), Error> {
+        self.verify().await?;
+        let now = clock.now_ms()?;
+        self.ready_codex_reference(journal, store, now, &review.target)?;
+        self.check_codex_owner(&review.handoff.source.thread.binding().selection().account)?;
+        Ok(journal.recover_manual_switch(store, pool, book, now, review, negotiated)?)
     }
 
     /// Revoke an idle exact-generation account in the central broker first,
@@ -245,6 +286,86 @@ impl<B: OsStore> Service<B> {
         if published != anchor { return Err(Error::LocalAfterRevocation(profiles::Error::Stale)); }
         journal.commit_revoke(store, after, account, generation, true, evidence)
             .map_err(Error::LocalAfterRevocation)
+    }
+
+    async fn revoked_codex_view(&mut self, journal: &Journal, store: &mut impl AnchorStore,
+        pool: &mut Pool, clock: &impl Clock, account: &AccountKey,
+        generation: u64, status: Status,
+    ) -> Result<(u64, Anchor, View), Error> {
+        self.check_codex_owner(account)?;
+        self.verify().await?;
+        let now = clock.now_ms()?;
+        if self.dispatch_held() || !self.stop_registry.empty()? { return Err(Error::Busy); }
+        if !self.broker.account_revoked(account) { return Err(Error::Denied); }
+        idle(pool, account, now)?;
+        let anchor = journal.require_published(store)?;
+        let view = journal.view(account)?.ok_or(Error::Stale)?;
+        if view.generation != generation || view.status != status || view.held {
+            return Err(Error::Stale);
+        }
+        Ok((now, anchor, view))
+    }
+
+    async fn check_logout(&mut self, journal: &Journal, store: &mut impl AnchorStore,
+        pool: &mut Pool, clock: &impl Clock, prepared: &logout::Prepared,
+    ) -> Result<(), Error> {
+        let r = prepared.review();
+        let (now, _, view) = self.revoked_codex_view(journal, store, pool, clock,
+            &r.account, r.generation, Status::Revoked).await?;
+        if !r.valid_at(now) || view.profile != r.profile || view.identity != Some(r.identity)
+            || view.release != r.release || view.schema != r.schema || view.policy != r.policy
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    // Only physical logout with the reviewed OS containment gate is exposed.
+    // The central service is exclusively borrowed for the operation; a
+    // supervisor must still independently attest identity, cleanup and exit.
+    #[cfg(target_os = "linux")]
+    pub async fn logout_codex_with_cgroup(&mut self, journal: &mut Journal,
+        store: &mut impl AnchorStore, pool: &mut Pool, clock: &impl Clock,
+        prepared: logout::Prepared, decoder: &wire_v2::Decoder, host: &mut impl logout::Host,
+        timeout_ms: u64, group: crate::lifecycle::process::cgroup::Group,
+    ) -> Result<EvidenceId, Error> {
+        self.check_logout(journal, store, pool, clock, &prepared).await?;
+        let account = prepared.review().account.clone();
+        let evidence = logout::execute_with_cgroup(prepared, journal, store, decoder, host,
+            timeout_ms, group, || clock.now_ms().unwrap_or(u64::MAX)).await.map_err(Error::Logout)?;
+        self.verify().await?;
+        if !self.broker.account_revoked(&account) { return Err(Error::Denied); }
+        journal.require_published(store)?;
+        Ok(evidence)
+    }
+
+    #[cfg(windows)]
+    pub async fn logout_codex_with_job(&mut self, journal: &mut Journal,
+        store: &mut impl AnchorStore, pool: &mut Pool, clock: &impl Clock,
+        prepared: logout::Prepared, decoder: &wire_v2::Decoder, host: &mut impl logout::Host,
+        timeout_ms: u64, job: crate::lifecycle::process::job::Group,
+    ) -> Result<EvidenceId, Error> {
+        self.check_logout(journal, store, pool, clock, &prepared).await?;
+        let account = prepared.review().account.clone();
+        let evidence = logout::execute_with_job(prepared, journal, store, decoder, host,
+            timeout_ms, job, || clock.now_ms().unwrap_or(u64::MAX)).await.map_err(Error::Logout)?;
+        self.verify().await?;
+        if !self.broker.account_revoked(&account) { return Err(Error::Denied); }
+        journal.require_published(store)?;
+        Ok(evidence)
+    }
+
+    /// Only remove the logical account after official logout, permanent
+    /// central revocation and independently verified physical cleanup.
+    /// No generic vault read or arbitrary profile-directory deletion.
+    pub async fn remove_codex_profile(&mut self, journal: &mut Journal,
+        store: &mut impl AnchorStore, pool: &mut Pool, clock: &impl Clock,
+        review: &RemovalReview,
+    ) -> Result<Anchor, Error> {
+        let (now, anchor, _) = self.revoked_codex_view(journal, store, pool, clock,
+            &review.account, review.generation, Status::LoggedOut).await?;
+        if review.anchor != anchor { return Err(Error::Stale); }
+        Ok(journal.commit_remove(store, now, review)?)
     }
 }
 

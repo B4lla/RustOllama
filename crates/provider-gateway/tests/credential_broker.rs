@@ -442,6 +442,22 @@ fn locator_account_and_generation_do_not_alias_after_completion() {
     assert_eq!(b.review(7, a, &l, ev("old"), 20), Err(c::Error::Stale));
 }
 #[test]
+fn native_account_cannot_replace_the_bound_locator_after_revocation() {
+    let (a, l) = native(p::Billing::Subscription);
+    let mut b = broker();
+    let g = issue(&mut b, &a, &l, "review", 11);
+    b.interrupt(3, &g).unwrap();
+    b.revoke_credential(4, a.credential.id).unwrap();
+    let mut next = a.clone();
+    next.credential.id = [99; 32];
+    next.credential.generation += 1;
+    let mut nl = l.clone();
+    nl.access = next.clone();
+    assert_eq!(b.review(5, next, &nl, ev("alias"), 20), Err(c::Error::Stale));
+    assert_eq!(b.review(5, a, &l, ev("original"), 20), Err(c::Error::Denied));
+}
+
+#[test]
 fn stale_observation_cannot_extend_live_lease_and_finish_revalidates() {
     let a = access();
     let mut l = live(&a);

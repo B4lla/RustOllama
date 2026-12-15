@@ -478,6 +478,18 @@ impl Broker {
         {
             return Err(Error::Stale);
         }
+        // Native profiles are not interchangeable API-key slots. Preserve
+        // the first durably bound locator for this account, even after a
+        // clean terminal, credential revocation or a new conversation.
+        if access.credential.service == Service::NativeProvider {
+            let index = account_index(&access.credential.account);
+            if self.locator_accounts.iter().any(|(locator, (account, service, _))|
+                account == &index && *service == Service::NativeProvider
+                    && locator != &access.credential.id)
+            {
+                return Err(Error::Stale);
+            }
+        }
         check(access, live, self.now)
     }
     /// Review is host-side and exact, not approval. No allocation, no I/O.

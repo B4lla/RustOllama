@@ -1962,6 +1962,14 @@ mod tests {
         let mut book = Book::new([7;32], 0).unwrap();
         book.register(&mut pool, 4, source.clone(), ev("book"), true).unwrap();
         let mut store = Store(j.anchor().unwrap());
+        assert!(j.review_ready_profile(&mut store, 5, &review.target).is_ok());
+        review.target.generation += 1;
+        assert!(j.review_ready_profile(&mut store, 5, &review.target).is_err());
+        review.target.generation -= 1;
+        review.target.profile = [1;32];
+        assert!(j.review_ready_profile(&mut store, 5, &review.target).is_err());
+        review.target.profile = [8;32];
+        assert!(j.review_ready_profile(&mut store, 30, &review.target).is_err());
         assert!(j.commit_manual_switch(&mut store, &mut pool, &mut book, 5, &review, &negotiated).is_err());
         assert_eq!(book.view(&scope).unwrap().current, source);
         review.empty_target_verified = true;
