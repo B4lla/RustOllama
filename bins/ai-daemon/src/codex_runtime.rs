@@ -2,31 +2,114 @@
 //! under one authenticated principal's Instance lease. No direct IPC
 //! construction, no automatic provisioning or enabling after restart.
 use ai_domain::{CorrelationId, EvidenceId, OwnerId, Origin, RunEvent, RunEventInput, RunState, SessionId, Version};
-use ai_persistence::{Instance, StoreError};
+use ai_persistence::{Instance, StoreError, ProviderPrincipal};
 use ai_provider_gateway::{
-    codex::{account_registry::{self, PrivateOwnerProtection, Registry, Platform, CleanupAuthority},
+    codex::{account_registry::{self, Registry, CleanupAuthority},
         checkpoint::{Anchor, RestoreReview}, profile_journal::{self, Journal, SelectionReview, ManualSwitchReview, RemovalReview},
         protected_anchor::ProtectedAnchor, wire_v2::{self, journal_host, startup as wire_startup}},
     AccountKey, Negotiated,
     credential_broker::{anchor::{Kind, Store}, host::{self, Clock, Service, codex_runner,
-        codex_accounts::{AccountEntry, enrollment}},
+        codex_accounts::{self, AccountEntry, AccountPage, enrollment}},
         startup::{self, Configuration, Lease, LeasedStore, Started}},
     credential_vault::{BackendError, OsStore},
     lifecycle::{self, Pool, Limits, sessions::{Book, Segment},
-        process::{admission, retirement, turn_driver, logout, cgroup, linux_enrollment}},
+        process::{admission, retirement, turn_driver, logout}},
 };
 use sha2::{Digest, Sha256};
 use std::{fs, path::{Path, PathBuf}, sync::Arc};
 use tokio::sync::Mutex;
 
-type Profiles = Registry<PrivateOwnerProtection, ProtectedAnchor>;
+#[cfg(target_os = "linux")]
+use ai_provider_gateway::{codex::account_registry::{PrivateOwnerProtection, Platform},
+    lifecycle::process::{cgroup, linux_enrollment}};
+#[cfg(windows)]
+use ai_provider_gateway::lifecycle::process::{job, windows_identity::{Principal, WindowsProtection}, windows_enrollment};
+#[cfg(target_os = "linux")]
+type ProfileProtection = PrivateOwnerProtection;
+#[cfg(windows)]
+type ProfileProtection = WindowsProtection;
+type Profiles = Registry<ProfileProtection, ProtectedAnchor>;
+
+/// Local identity remains owned by the runtime, never the UI.
+struct LocalPrincipal {
+    #[cfg(target_os = "linux")]
+    uid:u32,
+    #[cfg(windows)]
+    windows:Principal,
+    owner:OwnerId,
+}
+impl LocalPrincipal {
+    fn verify(&self)->Result<(),Error>{
+        #[cfg(target_os="linux")]
+        if local_uid()?!=self.uid{return Err(Error::Principal);}
+        #[cfg(windows)]
+        {
+            self.windows.revalidate().map_err(Error::Registry)?;
+            if self.windows.owner().map_err(Error::Registry)?!=self.owner{return Err(Error::Principal);}
+        }
+        Ok(())
+    }
+    fn storage(&self)->ProviderPrincipal<'_>{
+        #[cfg(target_os="linux")]
+        {ProviderPrincipal::Linux(self.uid)}
+        #[cfg(windows)]
+        {ProviderPrincipal::Windows(&self.owner)}
+    }
+    fn protection(&self)->ProfileProtection{
+        #[cfg(target_os="linux")]
+        {PrivateOwnerProtection::new(self.uid)}
+        #[cfg(windows)]
+        {WindowsProtection::new(self.windows.clone())}
+    }
+    fn private_db(&self,path:&Path)->Result<(),Error>{
+        #[cfg(target_os="linux")]
+        {directory(path,self.uid)}
+        #[cfg(windows)]
+        {
+            self.windows.private(path,true,true).map_err(Error::Registry)?;
+            for name in ["state.sqlite3","state.sqlite3-wal","state.sqlite3-shm","state.sqlite3-journal","instance.lock"]{
+                let target=path.join(name);
+                match fs::symlink_metadata(&target){
+                    Ok(_) => self.windows.private(&target,false,false).map_err(Error::Registry)?,
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                    Err(_)=>return Err(Error::Path),
+                }
+            }
+            Ok(())
+        }
+    }
+    fn authority_root(&self,path:&Path,mode:Mode)->Result<(),Error>{
+        #[cfg(target_os="linux")]
+        {
+            if mode==Mode::ProvisionConfirmed{
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder=fs::DirBuilder::new();builder.mode(0o700);
+                builder.create(path).map_err(|_|Error::Path)?;
+                sync_directory(path.parent().ok_or(Error::Path)?)?;
+            }
+            directory(path,self.uid)
+        }
+        #[cfg(windows)]
+        {
+            // Installer must prepare an empty explicitly protected directory.
+            // No automated ACL modifications or inherited public permissions.
+            self.windows.private(path,true,true).map_err(Error::Registry)?;
+            if mode==Mode::ProvisionConfirmed && fs::read_dir(path).map_err(|_|Error::Path)?.next().is_some(){
+                return Err(Error::RecoveryRequired);
+            }
+            Ok(())
+        }
+    }
+}
 #[derive(Debug)]
 pub enum Error {
     Storage(StoreError), SchemaPending, Principal, Path, Entropy,
     Profile(profile_journal::Error), Registry(lifecycle::process::Error),
     Startup(startup::Error), Broker(host::Error), Lifecycle(lifecycle::Error),
     Sessions(lifecycle::Error), RecoveryRequired,
-    Accounts(crate::codex_accounts::Error), Driver(crate::codex_driver::Error),
+    Accounts(codex_accounts::Error), Driver(crate::codex_driver::Error),
+    #[cfg(target_os="linux")]
+    LinuxAccounts(crate::codex_accounts::Error),
 }
 impl From<StoreError> for Error { fn from(e: StoreError) -> Self { Self::Storage(e) } }
 impl From<profile_journal::Error> for Error { fn from(e: profile_journal::Error) -> Self { Self::Profile(e) } }
@@ -42,6 +125,7 @@ pub struct Installation {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode { ProvisionConfirmed, Reopen }
+#[cfg(target_os="linux")]
 fn local_uid() -> Result<u32, Error> {
     let (a, _b) = tokio::net::UnixStream::pair().map_err(|_| Error::Principal)?;
     Ok(a.peer_cred().map_err(|_| Error::Principal)?.uid())
@@ -55,6 +139,7 @@ fn id(installation: [u8;32], owner: &OwnerId, purpose: &[u8]) -> [u8;32] {
     h.update(purpose);
     h.finalize().into()
 }
+#[cfg(target_os="linux")]
 fn directory(path: &Path, uid: u32) -> Result<(), Error> {
     use std::os::unix::fs::MetadataExt;
     let m = fs::symlink_metadata(path).map_err(|_| Error::Path)?;
@@ -62,6 +147,7 @@ fn directory(path: &Path, uid: u32) -> Result<(), Error> {
         || !m.is_dir() || m.uid() != uid || m.mode() & 0o077 != 0 { return Err(Error::Path); }
     Ok(())
 }
+#[cfg(target_os="linux")]
 fn sync_directory(path: &Path) -> Result<(), Error> {
     fs::File::open(path).and_then(|f| f.sync_all()).map_err(|_| Error::Path)
 }
@@ -82,7 +168,7 @@ pub struct Runtime<B> {
     pool: Pool,
     book: Book,
     db: Instance,
-    uid: u32,
+    local: LocalPrincipal,
     owner: OwnerId,
     profile_path: PathBuf,
 }
@@ -93,10 +179,18 @@ pub enum Opened<B> {
 impl<B: OsStore> Runtime<B> {
     /// F01 migration 0044 is a dependency; deliberately do not create
     /// private shadow tables, infer a schema or repair a missing witness.
+    #[cfg(target_os="linux")]
     pub async fn open(db: Instance, install: Installation, mode: Mode, limits: Limits,
         clock: &impl Clock, backend: impl FnOnce() -> Result<B, BackendError>) -> Result<Opened<B>, Error> {
-        let uid = local_uid()?;
-        if install.installation == [0;32] || !db.local_owner_matches(uid, &install.owner).await? {
+        let local=LocalPrincipal{uid:local_uid()?,owner:install.owner.clone()};
+        Self::open_local(db,install,local,mode,limits,clock,backend).await
+    }
+    async fn open_local(db: Instance, install: Installation, local:LocalPrincipal, mode: Mode, limits: Limits,
+        clock: &impl Clock, backend: impl FnOnce() -> Result<B, BackendError>) -> Result<Opened<B>, Error> {
+        local.verify()?;
+        local.private_db(db.directory())?;
+        if install.installation == [0;32] || local.owner!=install.owner
+            || !db.provider_owner_matches(local.storage(), &install.owner).await? {
             return Err(Error::Principal);
         }
         if !db.provider_schema_ready().await? { return Err(Error::SchemaPending); }
@@ -125,13 +219,10 @@ impl<B: OsStore> Runtime<B> {
         // repeated by deleting it or deriving a witness from local files.
         let (journal, mut profile_anchor, registry) = match mode {
             Mode::ProvisionConfirmed => {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = fs::DirBuilder::new(); builder.mode(0o700);
-                builder.create(&root).map_err(|_| Error::Path)?;
-                directory(&root, uid)?;
-                sync_directory(db.directory())?;
+                local.authority_root(&root,mode)?;
                 let journal = Journal::create(&profile_path, profile_id)?;
-                journal.review_file(&profile_path, &mut PrivateOwnerProtection::new(uid))?;
+                journal.review_file(&profile_path, &mut local.protection())?;
+                #[cfg(target_os="linux")]
                 sync_directory(&root)?;
                 let profile_anchor = ProtectedAnchor::provision(install.witness.clone(),
                     install.installation, install.owner.clone(), Kind::CodexProfiles, journal.anchor()?, true)?;
@@ -139,19 +230,19 @@ impl<B: OsStore> Runtime<B> {
                 let reg_anchor = ProtectedAnchor::provision(install.witness.clone(),
                     install.installation, install.owner.clone(), Kind::CodexRegistry, initial, true)?;
                 let registry = Registry::create(&registry_path, install.owner.clone(), registry_id,
-                    PrivateOwnerProtection::new(uid), reg_anchor).map_err(Error::Registry)?;
+                    local.protection(), reg_anchor).map_err(Error::Registry)?;
                 (journal, profile_anchor, registry)
             }
             Mode::Reopen => {
-                directory(&root, uid)?;
+                local.authority_root(&root,mode)?;
                 let profile_anchor = ProtectedAnchor::open(install.witness.clone(), install.installation,
                     install.owner.clone(), Kind::CodexProfiles)?;
                 let reg_anchor = ProtectedAnchor::open(install.witness.clone(), install.installation,
                     install.owner.clone(), Kind::CodexRegistry)?;
                 let journal = Journal::open(&profile_path, profile_id)?;
-                journal.review_file(&profile_path, &mut PrivateOwnerProtection::new(uid))?;
+                journal.review_file(&profile_path, &mut local.protection())?;
                 let registry = Registry::open(&registry_path, install.owner.clone(), registry_id,
-                    PrivateOwnerProtection::new(uid), reg_anchor).map_err(Error::Registry)?;
+                    local.protection(), reg_anchor).map_err(Error::Registry)?;
                 (journal, profile_anchor, registry)
             }
         };
@@ -167,7 +258,7 @@ impl<B: OsStore> Runtime<B> {
             Started::Recovery(session) => Ok(Opened::BrokerRecovery { session, db }),
             Started::Suspended(service) => Ok(Opened::Suspended(Self {
                 service: service.shared(), registry, journal, profile_anchor, pool, book,
-                db, uid, owner: install.owner, profile_path,
+                db, local, owner: install.owner, profile_path,
             })),
         }
     }
@@ -176,10 +267,8 @@ impl<B: OsStore> Runtime<B> {
     /// claims and unverified previous child cleanup keep dispatch closed.
     pub async fn activate(&mut self, clock: &impl Clock, confirmed: bool,
         authority: &mut impl StartupAuthority) -> Result<(), Error> {
-        if !confirmed || local_uid()? != self.uid || !self.db.local_owner_matches(self.uid, &self.owner).await? {
-            return Err(Error::Principal);
-        }
-        self.journal.review_file(&self.profile_path, &mut PrivateOwnerProtection::new(self.uid))?;
+        if !confirmed {return Err(Error::Principal);}
+        self.principal().await?;
         let anchor = self.journal.require_published(&mut self.profile_anchor)?;
         if !self.registry.startup_ready(&self.journal, &mut self.profile_anchor).map_err(Error::Registry)? {
             return Err(Error::RecoveryRequired);
@@ -203,22 +292,38 @@ impl<B: OsStore> Runtime<B> {
     }
     /// Real account service, authenticated against F01's owner on each use.
     pub async fn account_page(&mut self, after: Option<&ai_provider_gateway::AccountId>, limit: usize)
-        -> Result<ai_provider_gateway::credential_broker::host::codex_accounts::AccountPage, crate::codex_accounts::Error> {
-        let mut broker = self.service.lock().await;
-        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
-            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await?;
-        accounts.page(&mut self.registry, after, limit).await
+        -> Result<AccountPage, Error> {
+        self.principal().await?;
+        let mut broker=self.service.lock().await;
+        let mut page=broker.codex_account_page(&self.journal,&mut self.profile_anchor,&self.owner,after,limit)
+            .await.map_err(Error::Accounts)?;
+        for entry in &mut page.entries{
+            if entry.selectable{
+                let key=AccountKey{owner:self.owner.clone(),
+                    provider:ai_provider_gateway::ProviderId::parse("codex").map_err(|_|Error::Principal)?,
+                    account:entry.account.clone()};
+                entry.selectable=self.registry.review_ready(&self.journal,&mut self.profile_anchor,&key).map_err(Error::Registry)?;
+            }
+        }
+        Ok(page)
     }
     async fn principal(&self) -> Result<(), Error> {
-        if local_uid()? != self.uid || !self.db.local_owner_matches(self.uid, &self.owner).await? {
+        self.local.verify()?;
+        self.local.private_db(self.db.directory())?;
+        if !self.db.provider_owner_matches(self.local.storage(),&self.owner).await?{
             return Err(Error::Principal);
         }
-        self.journal.review_file(&self.profile_path, &mut PrivateOwnerProtection::new(self.uid))?;
+        self.journal.review_file(&self.profile_path,&mut self.local.protection())?;
+        Ok(())
+    }
+    fn account(&self,key:&AccountKey)->Result<(),Error>{
+        if key.owner!=self.owner||key.provider.as_str()!="codex"{return Err(Error::Principal);}
         Ok(())
     }
 
     /// Concrete Linux platform path; caller supplies only the trusted
     /// release/configuration policy and reviewed dedicated containment.
+    #[cfg(target_os="linux")]
     pub async fn enroll_linux(&mut self, clock:&impl Clock, mut request:enrollment::Request,
         decoder:&wire_v2::Decoder, policy:linux_enrollment::Policy,
         cancel:&tokio::sync::watch::Receiver<bool>, progress:&tokio::sync::watch::Sender<enrollment::Progress>,
@@ -230,33 +335,46 @@ impl<B: OsStore> Runtime<B> {
             .map_err(Error::Registry)?;
         self.enroll(clock,request,decoder,&mut platform,cancel,progress).await
     }
+    #[cfg(target_os="linux")]
     pub async fn enroll<H: Platform>(&mut self, clock: &impl Clock, request: enrollment::Request,
         decoder: &wire_v2::Decoder, platform: &mut H, cancel: &tokio::sync::watch::Receiver<bool>,
         progress: &tokio::sync::watch::Sender<enrollment::Progress>,
     ) -> Result<AccountEntry, Error> {
         self.principal().await?;
         let mut broker = self.service.lock().await;
-        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
-            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
+        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.local.uid, self.owner.clone(),
+            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::LinuxAccounts)?;
         accounts.enroll(clock, &mut self.registry, request, decoder, platform, cancel, progress)
+            .await.map_err(Error::LinuxAccounts)
+    }
+    #[cfg(windows)]
+    pub async fn enroll_windows(&mut self,clock:&impl Clock,request:enrollment::Request,
+        decoder:&wire_v2::Decoder,policy:windows_enrollment::Policy,
+        cancel:&tokio::sync::watch::Receiver<bool>,progress:&tokio::sync::watch::Sender<enrollment::Progress>,
+    )->Result<AccountEntry,Error>{
+        self.principal().await?;
+        self.account(&request.prepared.review().account)?;
+        self.service.lock().await.enroll_codex_windows(&mut self.registry,&mut self.journal,
+            &mut self.profile_anchor,&mut self.pool,clock,request,decoder,self.local.windows.clone(),policy,cancel,progress)
             .await.map_err(Error::Accounts)
     }
     pub async fn switch(&mut self, clock: &impl Clock, review: &ManualSwitchReview,
         negotiated: &Negotiated) -> Result<Anchor, Error> {
         self.principal().await?;
-        let mut broker = self.service.lock().await;
-        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
-            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
-        accounts.switch(&mut self.book, clock, &mut self.registry, review, negotiated).await.map_err(Error::Accounts)
+        self.account(&review.target.snapshot.key)?;
+        self.registry.review_selection(&self.journal,&mut self.profile_anchor,&review.target,clock.now_ms()?)
+            .map_err(Error::Registry)?;
+        self.service.lock().await.switch_codex_profile(&mut self.journal,&mut self.profile_anchor,
+            &mut self.pool,&mut self.book,clock,review,negotiated).await.map_err(Error::Accounts)
     }
     pub async fn revoke_idle(&mut self, clock: &impl Clock, account: &AccountKey, generation: u64,
         confirmed: bool, evidence: &EvidenceId) -> Result<Anchor, Error> {
         self.principal().await?;
-        let mut broker = self.service.lock().await;
-        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
-            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
-        accounts.revoke_idle(clock, account, generation, confirmed, evidence).await.map_err(Error::Accounts)
+        self.account(account)?;
+        self.service.lock().await.revoke_idle_codex_profile(&mut self.journal,&mut self.profile_anchor,
+            &mut self.pool,clock,account,generation,confirmed,evidence).await.map_err(Error::Accounts)
     }
+    #[cfg(target_os="linux")]
     pub async fn logout_linux(&mut self,clock:&impl Clock,prepared:logout::Prepared,
         decoder:&wire_v2::Decoder,policy:linux_enrollment::Policy,timeout:u64,mut group:cgroup::Group,
     )->Result<EvidenceId,Error> {
@@ -266,31 +384,39 @@ impl<B: OsStore> Runtime<B> {
         let mut platform=linux_enrollment::LinuxLogout::new(&prepared,policy,witness).map_err(Error::Registry)?;
         self.logout(clock,prepared,decoder,&mut platform,timeout,group).await
     }
+    #[cfg(target_os="linux")]
     pub async fn logout(&mut self, clock: &impl Clock, prepared: logout::Prepared,
         decoder: &wire_v2::Decoder, platform: &mut impl logout::Host, timeout: u64,
         group: cgroup::Group) -> Result<EvidenceId, Error> {
         self.principal().await?;
         let mut broker = self.service.lock().await;
-        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
-            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
+        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.local.uid, self.owner.clone(),
+            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::LinuxAccounts)?;
         accounts.logout(clock, &mut self.registry, prepared, decoder, platform, timeout, group)
+            .await.map_err(Error::LinuxAccounts)
+    }
+    #[cfg(windows)]
+    pub async fn logout_windows(&mut self,clock:&impl Clock,prepared:logout::Prepared,
+        decoder:&wire_v2::Decoder,policy:windows_enrollment::Policy,timeout:u64,group:job::Group,
+    )->Result<EvidenceId,Error>{
+        self.principal().await?;
+        self.account(&prepared.review().account)?;
+        self.service.lock().await.logout_codex_windows(&mut self.registry,&mut self.journal,
+            &mut self.profile_anchor,&mut self.pool,clock,prepared,decoder,self.local.windows.clone(),policy,timeout,group)
             .await.map_err(Error::Accounts)
     }
     pub async fn recover_enrollment(&mut self, clock: &impl Clock, account: &AccountKey,
         confirmed: bool, evidence: &EvidenceId, authority: &mut impl CleanupAuthority) -> Result<(), Error> {
         self.principal().await?;
-        let mut broker = self.service.lock().await;
-        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
-            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
-        accounts.recover_enrollment(clock, &mut self.registry, account, confirmed, evidence, authority)
-            .await.map_err(Error::Accounts)
+        self.account(account)?;
+        self.service.lock().await.recover_codex_enrollment(&mut self.registry,&mut self.journal,
+            &mut self.profile_anchor,&mut self.pool,clock,account,confirmed,evidence,authority).await.map_err(Error::Accounts)
     }
     pub async fn remove(&mut self, clock: &impl Clock, review: &RemovalReview) -> Result<Anchor, Error> {
         self.principal().await?;
-        let mut broker = self.service.lock().await;
-        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
-            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
-        accounts.remove(clock, review).await.map_err(Error::Accounts)
+        self.account(&review.account)?;
+        self.service.lock().await.remove_codex_profile(&mut self.journal,&mut self.profile_anchor,
+            &mut self.pool,clock,review).await.map_err(Error::Accounts)
     }
 
     /// Restore metadata for an already reviewed saved conversation.
@@ -348,8 +474,8 @@ impl<B: OsStore> Runtime<B> {
         let queued = RunEvent::new(RunEventInput { run: selection.run.clone(), owner: self.owner.clone(),
             correlation, version: Version::V1, sequence: 1, created_ms: now, timestamp_ms: now,
             origin: Origin::ExternalProvider, state: RunState::Queued }).map_err(|_| Error::Principal)?;
-        self.db.append_provider_start(self.uid, session, &selection.scope.conversation, &queued, &intent.text).await?;
-        crate::codex_driver::execute(&mut self.db, ai_persistence::ProviderPrincipal::Linux(self.uid), session, &mut self.registry,
+        self.db.append_provider_start_for(self.local.storage(), session, &selection.scope.conversation, &queued, &intent.text).await?;
+        crate::codex_driver::execute(&mut self.db, self.local.storage(), session, &mut self.registry,
             self.service.clone(), intent, &mut self.pool, &mut self.book, &mut self.journal,
             &mut self.profile_anchor, authority, driver, startup_decoder, decoder, observer, clock)
             .await.map_err(Error::Driver)
@@ -373,7 +499,7 @@ pub trait StartupAuthority {
         profile_anchor: ai_provider_gateway::codex::checkpoint::Anchor, now: u64) -> Result<EvidenceId, Error>;
 }
 
-#[cfg(feature = "linux-codex-store")]
+#[cfg(all(target_os="linux",feature = "linux-codex-store"))]
 impl Installation {
     /// Real Linux Secret Service witness; boundary review is provided by
     /// authenticated host configuration, not the model or an IPC flag.
@@ -384,7 +510,7 @@ impl Installation {
     }
 }
 
-#[cfg(feature = "linux-codex-store")]
+#[cfg(all(target_os="linux",feature = "linux-codex-store"))]
 impl Runtime<ai_provider_gateway::credential_vault::linux_store::LinuxStore> {
     /// Concrete Secret Service composition. Distinct pre-provisioned
     /// collections are required. The local operator/host must have reviewed
@@ -399,5 +525,33 @@ impl Runtime<ai_provider_gateway::credential_vault::linux_store::LinuxStore> {
         let install = Installation::linux(owner, installation, witness_collection, true)?;
         Self::open(db, install, mode, limits, clock, ||
             ai_provider_gateway::credential_vault::linux_store::LinuxStore::open(credential_collection, true)).await
+    }
+}
+
+#[cfg(all(windows,feature="windows-codex-store"))]
+impl Runtime<ai_provider_gateway::credential_vault::windows_store::WindowsStore>{
+    /// Explicit Windows startup under authenticated SID and the one F01
+    /// storage lease. Inspect ACLs before opening SQLite, then recheck.
+    /// F01 migration 0045 must already be installed by the F01 migrator.
+    /// The caller supplies independent installation identity and a verified
+    /// private root; no automatic recovery, fake UID or fallback keyring.
+    pub async fn open_windows(path:&Path,principal:Principal,installation:[u8;32],
+        boundary_confirmed:bool,mode:Mode,limits:Limits,clock:&impl Clock)
+        ->Result<Opened<ai_provider_gateway::credential_vault::windows_store::WindowsStore>,Error>{
+        if !boundary_confirmed||installation==[0;32]{return Err(Error::Principal);}
+        principal.revalidate().map_err(Error::Registry)?;
+        let owner=principal.owner().map_err(Error::Registry)?;
+        let local=LocalPrincipal{windows:principal,owner:owner.clone()};
+        local.private_db(path)?;
+        let db=Instance::open(path).await?;
+        local.private_db(db.directory())?;
+        if !db.windows_provider_schema_ready().await?{return Err(Error::SchemaPending);}
+        if mode==Mode::ProvisionConfirmed{
+            db.bind_windows_provider_owner(&owner,true).await?;
+        }
+        if !db.provider_owner_matches(local.storage(),&owner).await?{return Err(Error::Principal);}
+        let witness=Configuration::windows_anchor_store(owner.clone(),installation,true)?;
+        Self::open_local(db,Installation{owner,installation,witness},local,mode,limits,clock,
+            ai_provider_gateway::credential_vault::windows_store::WindowsStore::open).await
     }
 }

@@ -5,5 +5,5 @@ pub mod codex_driver;
 #[cfg(target_os = "linux")]
 pub mod codex_accounts;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod codex_runtime;
