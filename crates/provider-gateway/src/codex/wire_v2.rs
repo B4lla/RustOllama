@@ -99,6 +99,18 @@ pub trait Host {
         item: &str,
         text: &str,
     ) -> Result<EvidenceId, Error>;
+    /// Optional public chat projection. Return a sanitized cumulative
+    /// replacement (or None), independently reviewed for this exact route.
+    /// No raw output publication in this callback. Implementations must
+    /// review across fragment boundaries and may withhold all text.
+    fn review_public_text(
+        &mut self,
+        _thread: &NativeThreadRef,
+        _turn: &NativeTurnRef,
+        _view: events::TextReview<'_>,
+    ) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
     fn telemetry_evidence(&mut self, method: Method) -> Result<EvidenceId, Error>;
     /// Explicit validation of backend account/routing outside wire payload.
     fn quota_identity_verified(&mut self, identity: Digest, wire_account: Option<&str>) -> bool;
@@ -380,7 +392,7 @@ impl Decoder {
                 | Method::ReasoningDelta
                 | Method::ReasoningSummaryDelta
                 | Method::ReasoningPart),
-            ) => events::decode(method, line, host),
+            ) => events::decode(method, line, binding, host),
             Incoming::Notification(
                 method @ (Method::TextDelta
                 | Method::CommandOutput
@@ -402,15 +414,29 @@ impl Decoder {
                     Method::PlanDelta => events::Kind::Plan,
                     _ => return Err(Error::Unsupported),
                 };
-                Ok(Decoded::StreamItem {
-                    thread,
-                    turn,
-                    event: events::Event::Delta {
-                        key: events::Key::new(&v.item_id)?,
-                        kind,
-                        evidence: Some(evidence),
-                    },
-                })
+                let key = events::Key::new(&v.item_id)?;
+                let event = events::Event::Delta {
+                    key,
+                    kind,
+                    evidence: Some(evidence),
+                };
+                if method == Method::TextDelta {
+                    let text = events::review_text(
+                        binding, &v.turn_id, key, false, &v.delta, host, &thread, &turn,
+                    )?;
+                    Ok(Decoded::PublicStream {
+                        thread,
+                        turn,
+                        event,
+                        text,
+                    })
+                } else {
+                    Ok(Decoded::StreamItem {
+                        thread,
+                        turn,
+                        event,
+                    })
+                }
             }
             Incoming::Notification(method @ (Method::TurnStarted | Method::TurnCompleted)) => {
                 let v: TurnNotification = body(line, true)?;
