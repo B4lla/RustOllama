@@ -268,7 +268,7 @@ fn review_discard(journal: &Journal, owner: &OwnerId) -> Result<DiscardReview, E
     available(journal)?;
     let root = journal.root();
     root_check(root)?;
-    if checked_file(root, &root.join(EXTERNAL))? { return Err(Error::Busy); }
+    if checked_file(root, &root.join(EXTERNAL))? {return Err(Error::Busy);}
     let committed = read_catalog(root)?;
     let profiles = decode_catalog(root, owner, committed.as_deref())?;
     let staging = read_staging(root)?;
@@ -754,6 +754,7 @@ impl Catalog {
             pin,
             authority,
             now: final_now,
+            committed: self.committed,
         })
     }
 }
@@ -765,10 +766,101 @@ pub struct Selection<A: Authority> {
     pin: Pin,
     authority: A,
     now: u64,
+    committed: Option<[u8; 32]>,
 }
 impl<A: Authority> Selection<A> {
     pub fn account(&self) -> &AccountKey {
         &self.pin.verified().account.key
+    }
+    pub fn scope(&self) -> &Scope {
+        &self.pin.verified().account.scope
+    }
+    pub fn registration_ref(&self) -> String {
+        self.pin.registration_ref()
+    }
+    /// Immutable host observation, not a credential or dispatch grant.
+    pub fn observation_pin(&self) -> Pin {
+        self.pin.clone()
+    }
+    /// Inspect declared settings from the exact selected workspace/profile.
+    /// No effective setting, entitlement or native process is inferred.
+    pub fn inspect_declared(
+        &mut self,
+        managed: Option<&Path>,
+        mut clock: impl FnMut() -> Result<u64, Error>,
+    ) -> Result<config_review::Inventory, Error> {
+        self.revalidate(&mut clock)?;
+        let profile = self.profiles.select(self.account())?;
+        let workspace = canonical(self.pin.verified().target.workspace(), false)?;
+        if overlap(&profile.home, &workspace) || overlap(self.journal.root(), &workspace) {
+            return Err(Error::Path);
+        }
+        let managed = managed.map(|path| canonical(path, false)).transpose()?;
+        if managed.as_ref().is_some_and(|path| {
+            overlap(path, &profile.home)
+                || overlap(path, self.journal.root())
+                || overlap(path, &workspace)
+        }) {
+            return Err(Error::Path);
+        }
+        let roots = config_review::Roots::new(&profile.config, &workspace, managed.as_deref())
+            .map_err(Error::Config)?;
+        let inventory = config_review::Inventory::scan(&roots).map_err(Error::Config)?;
+        self.revalidate(&mut clock)?;
+        inventory.recheck().map_err(Error::Config)?;
+        self.revalidate(&mut clock)?;
+        Ok(inventory)
+    }
+    /// Configure the durable reservation before constructing the dispatcher.
+    /// The host must already have checked the canonical F01 session.
+    pub fn bind_local_session(
+        &mut self,
+        session: ai_domain::SessionId,
+        epoch: EpochId,
+    ) -> Result<(), Error> {
+        let account = self.account().clone();
+        let scope = self.scope().clone();
+        self.journal
+            .bind_local_session(
+                journal::LocalSession {
+                    session,
+                    account_epoch: 1,
+                },
+                epoch,
+                account,
+                scope,
+            )
+            .map_err(|_| Error::Uncertain)
+    }
+    /// Recheck the exact selected generation after external async work.
+    /// Does not renew a lease or expose the authority. Any mismatch denies.
+    pub fn revalidate(
+        &mut self,
+        mut clock: impl FnMut() -> Result<u64, Error>,
+    ) -> Result<u64, Error> {
+        let before = clock()?;
+        if before < self.now {
+            return Err(Error::Clock);
+        }
+        let key = self.account().clone();
+        let scope = self.scope().clone();
+        let live = self.authority.current(&key, &scope)?;
+        let now = clock()?;
+        if now < before {
+            return Err(Error::Clock);
+        }
+        self.pin.matches(&live, now)?;
+        Prepared::verify(self.pin.verified(), &self.profiles, now)?;
+        available(&self.journal)?;
+        let root = self.journal.root();
+        if checked_file(root, &root.join(STAGING))?
+            || read_catalog(root)?.as_deref().map(fingerprint) != self.committed
+        {
+            return Err(Error::Uncertain);
+        }
+        self.journal.check_root().map_err(|_| Error::Uncertain)?;
+        self.now = now;
+        Ok(now)
     }
     pub fn into_dispatcher<P: Platform>(
         self,
@@ -1003,6 +1095,61 @@ mod tests {
         assert!(Journal::open(&root).is_err());
         drop(selected);
         assert!(Journal::open(&root).is_ok());
+    }
+    #[test]
+    fn registration_ref_is_generation_bound_and_revalidation_detects_catalog_drift() {
+        let d = root();
+        let root = fs::canonicalize(d.path()).unwrap();
+        let mut c = Catalog::open(Journal::open(&root).unwrap(), owner()).unwrap();
+        c.register(profile(&root, "first")).unwrap();
+        let v = observed(&root);
+        let scope = v.verified.account.scope.clone();
+        let pin = Pin::new(v.clone(), 2).unwrap();
+        let mut next = v.clone();
+        next.generation += 1;
+        assert_ne!(
+            pin.native_account_proof().unwrap(),
+            Pin::new(next.clone(), 2)
+                .unwrap()
+                .native_account_proof()
+                .unwrap()
+        );
+        assert_ne!(
+            pin.registration_ref(),
+            Pin::new(next, 2).unwrap().registration_ref()
+        );
+        let mut next = v.clone();
+        next.login_binding = ai_domain::EvidenceId::parse("different-login").unwrap();
+        assert_ne!(
+            pin.native_account_proof().unwrap(),
+            Pin::new(next.clone(), 2)
+                .unwrap()
+                .native_account_proof()
+                .unwrap()
+        );
+        assert_ne!(
+            pin.registration_ref(),
+            Pin::new(next, 2).unwrap().registration_ref()
+        );
+        let mut selected = c
+            .select(
+                &key("first"),
+                &scope,
+                Source {
+                    observation: v,
+                    calls: 0,
+                    drift: false,
+                },
+                || Ok(2),
+            )
+            .unwrap();
+        assert_eq!(selected.registration_ref(), pin.registration_ref());
+        assert_eq!(selected.revalidate(|| Ok(3)), Ok(3));
+        assert_eq!(selected.revalidate(|| Ok(2)), Err(Error::Clock));
+        let mut bytes = fs::read(root.join(NAME)).unwrap();
+        bytes.push(b' ');
+        fs::write(root.join(NAME), bytes).unwrap();
+        assert_eq!(selected.revalidate(|| Ok(4)), Err(Error::Uncertain));
     }
     #[test]
     fn selection_refuses_authorization_drift_and_extra_charge() {
