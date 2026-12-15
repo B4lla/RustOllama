@@ -117,3 +117,199 @@ mod tests {
         assert_eq!(key.account.as_str(), "account");
     }
 }
+
+
+/// In-process consumer for F17 discovery, schema publication and session
+/// retirement. Not exposed to model RPC. The authenticated application
+/// must supply a live principal/account fence and hold shared guards.
+#[cfg(feature = "marketplace-mcp-lab")]
+pub mod mcp_sessions {
+    use crate::operational_policy::Effective;
+    use ai_tool_broker::{
+        Approval, Decision, Request, Action,
+        connector_oauth::{Binding, custody::Book},
+        connector_session::{self as session, Error, Host},
+        connectors::{Binding as ToolBinding, ConnectorManager},
+        mcp_discovery::{self as mcp, ReviewedTool, Target},
+        mcp_legacy::{self, close::Outcome},
+        web_policy::RemotePolicy,
+    };
+    use std::future::Future;
+
+    /// Implement in the trusted application, not from caller booleans.
+    /// current must revalidate the exact account epoch, settings revision,
+    /// policy revision and authenticated scope on every observation.
+    pub trait Authority {
+        fn current(&mut self, binding: &Binding, settings_revision: u64) -> Option<u64>;
+        fn approve(
+            &mut self, binding: &Binding, settings_revision: u64,
+            request: &Request, description: &str, deadline: u64,
+        ) -> Result<Approval, Error>;
+        fn allows_schema(
+            &mut self, binding: &Binding, settings_revision: u64,
+            tool: &ToolBinding, reviewed: &ReviewedTool,
+        ) -> bool;
+    }
+
+    struct FencedHost<'a, A> {
+        binding: &'a Binding,
+        effective: &'a Effective,
+        authority: &'a mut A,
+        last: u64,
+        blocked: bool,
+    }
+
+    impl<A: Authority> Host for FencedHost<'_, A> {
+        fn current(&mut self) -> Option<u64> {
+            if self.blocked {
+                return None;
+            }
+            let now = self.authority.current(self.binding, self.effective.revision)
+                .filter(|n| *n > 0 && *n >= self.last);
+            match now {
+                Some(t) => { self.last = t; Some(t) }
+                None => { self.blocked = true; None }
+            }
+        }
+
+        fn approve(
+            &mut self, request: &Request, description: &str, deadline: u64,
+        ) -> Result<Approval, Error> {
+            if request.scope != self.binding.scope
+                || !matches!(request.action, Action::Network | Action::Credential)
+                || self.effective.policy.decide(request) != Decision::Ask
+                || !self.current().is_some_and(|t| t < deadline)
+            {
+                return Err(Error::Denied);
+            }
+            let approval = self.authority.approve(
+                self.binding, self.effective.revision, request, description, deadline,
+            )?;
+            if !self.current().is_some_and(|t| t < deadline) {
+                return Err(Error::Expired);
+            }
+            Ok(approval)
+        }
+
+        fn open_authorization(&mut self, _: &str) -> Result<(), Error> {
+            // This discovery-only adapter cannot launch OAuth or exchange
+            // credentials without a separate durable lifecycle consumer.
+            Err(Error::Denied)
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Protocol {
+        Stateless,
+        Streamable2025(mcp_legacy::Version),
+    }
+
+    /// Keep the opaque protocol handle in the host, never serialize it.
+    pub enum Discovery {
+        Stateless(mcp::Snapshot),
+        Streamable2025(mcp_legacy::Completed),
+    }
+
+    impl Discovery {
+        pub fn snapshot(&self) -> &mcp::Snapshot {
+            match self {
+                Self::Stateless(s) => s,
+                Self::Streamable2025(s) => s.snapshot(),
+            }
+        }
+    }
+
+    /// Consumes the live network policy and intersects it with saved
+    /// settings. A restrictive owner preference cannot grant authority.
+    pub struct Context<'a, A> {
+        remote: RemotePolicy,
+        host: FencedHost<'a, A>,
+    }
+
+    impl<'a, A: Authority> Context<'a, A> {
+        pub fn new(
+            manager: &ConnectorManager, binding: &'a Binding,
+            effective: &'a Effective, mut remote: RemotePolicy,
+            authority: &'a mut A,
+        ) -> Result<Self, Error> {
+            if manager.scope() != &binding.scope || binding.scope.conversation.is_none()
+                || !effective.restrictions.remote_network
+                || !effective.restrictions.credential_operations
+                || effective.browser_ceiling.is_none()
+            {
+                return Err(Error::Denied);
+            }
+            effective.restrict_browser(&mut remote, &binding.scope, true)
+                .map_err(|_| Error::Denied)?;
+            let (enabled, _, _) = remote.settings(&binding.scope, true)
+                .map_err(|_| Error::Denied)?;
+            if !enabled {
+                return Err(Error::Denied);
+            }
+            let mut host = FencedHost {
+                binding, effective, authority, last: 0, blocked: false,
+            };
+            host.current().ok_or(Error::Expired)?;
+            Ok(Self { remote, host })
+        }
+
+        /// One profile per attempt, no fallback after any error.
+        pub async fn discover<C, F>(
+            &mut self, manager: &mut ConnectorManager, book: &mut Book,
+            target: &Target, protocol: Protocol, deadline: u64, cancel: F,
+        ) -> Result<Discovery, Error>
+        where C: Future<Output = ()>, F: FnMut() -> C,
+        {
+            let binding = self.host.binding;
+            let policy = &self.host.effective.policy;
+            match protocol {
+                Protocol::Stateless => session::discover(
+                    manager, book, binding, target, &self.remote, policy,
+                    deadline, &mut self.host, true, cancel,
+                ).await.map(Discovery::Stateless),
+                Protocol::Streamable2025(version) => session::discover_legacy(
+                    manager, book, binding, target, version, &self.remote, policy,
+                    deadline, &mut self.host, true, cancel,
+                ).await.map(Discovery::Streamable2025),
+            }
+        }
+
+        /// Review exact schemas before publishing inactive descriptors.
+        /// This does not select modes, issue grants or execute tools.
+        pub fn publish(
+            &mut self, manager: &mut ConnectorManager, book: &mut Book,
+            target: &Target, discovery: &Discovery, reviewed: &[ReviewedTool],
+            expected: [u8; 32],
+        ) -> Result<(), Error> {
+            let now = self.host.current().ok_or(Error::Expired)?;
+            let binding = self.host.binding;
+            let revision = self.host.effective.revision;
+            // Host owns the scope and account guard during this synchronous
+            // transaction. No IPC approval may be manufactured here.
+            session::publish(
+                manager, book, binding, target, discovery.snapshot(), reviewed,
+                expected, now, true,
+                |tool, schema| self.host.authority.allows_schema(binding, revision, tool, schema),
+            )
+        }
+
+        /// Explicit retirement of the exact stateful session and its local
+        /// credential. The caller must journal intent before invoking this
+        /// operation and reconcile uncertain outcomes; no remote OAuth logout.
+        pub async fn close<C, F>(
+            self, manager: &mut ConnectorManager, book: &mut Book,
+            target: &Target, completed: mcp_legacy::Completed,
+            deadline: u64, cancel: F,
+        ) -> Result<Option<Outcome>, Error>
+        where C: Future<Output = ()>, F: FnMut() -> C,
+        {
+            let Self { remote, mut host } = self;
+            let binding = host.binding;
+            let policy = &host.effective.policy;
+            session::close_legacy(
+                manager, book, binding, target, completed, &remote, policy,
+                deadline, &mut host, true, cancel,
+            ).await
+        }
+    }
+}
