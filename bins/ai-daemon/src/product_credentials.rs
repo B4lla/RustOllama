@@ -12,6 +12,8 @@ use ai_provider_gateway::credential_broker::{
 use ai_provider_gateway::credential_vault::linux_store::LinuxStore;
 use std::{path::Path, sync::Arc};
 
+pub mod codex_runtime;
+
 pub type Broker = host::Service<LeasedStore<LinuxStore>>;
 
 #[derive(Debug)]
