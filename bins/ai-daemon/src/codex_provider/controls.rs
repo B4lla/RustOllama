@@ -260,7 +260,7 @@ impl Endpoint {
     /// RPC, and any pending intent is invalidated if its scope changes.
     pub async fn sample<A: Authority, S: AnchorStore>(
         &mut self,
-        db: &mut Instance,
+        db: &Instance,
         run: &mut ActiveRun<'_, A, S>,
         decoder: &Decoder,
         mut clock: impl FnMut() -> u64,
@@ -480,7 +480,7 @@ impl Endpoint {
         &mut self,
         intent: &Intent,
         confirm: &mut impl Confirmation,
-        db: &mut Instance,
+        db: &Instance,
         run: &mut ActiveRun<'_, A, S>,
         decoder: &Decoder,
         timeout: u64,

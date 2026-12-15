@@ -52,7 +52,7 @@ impl SavedAttachments<'_> {
 /// content labels. The saved message is read from the canonical chat.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare<'a, A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -132,7 +132,7 @@ pub async fn prepare<'a, A: Authority, S: AnchorStore>(
 /// pinned send. Failure on one derivative cannot fall back to text-only.
 #[allow(clippy::too_many_arguments)]
 pub async fn send<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     plan: SavedAttachments<'_>,
     confirmation: PromptConfirmation,
@@ -328,7 +328,7 @@ impl<'a> Endpoint<'a> {
     /// route. Final F09 ACL/lease checks remain mandatory at dispatch.
     pub async fn revalidate<A: Authority, S: AnchorStore>(
         &mut self,
-        db: &mut Instance,
+        db: &Instance,
         run: &mut ActiveRun<'_, A, S>,
         decoder: &Decoder,
         mut clock: impl FnMut() -> u64,
@@ -481,7 +481,7 @@ impl<'a> Endpoint<'a> {
         &mut self,
         intent: &BatchIntent,
         confirm: &mut impl Confirmation,
-        db: &mut Instance,
+        db: &Instance,
         run: &mut ActiveRun<'_, A, S>,
         decoder: &Decoder,
         registry: &Registry,

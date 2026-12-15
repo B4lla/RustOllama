@@ -82,6 +82,7 @@ fn next_revision(high: u64) -> Result<u64, Error> {
 }
 pub struct HostedRuntime<'a> {
     listener: Listener,
+    history: Option<super::history::Endpoint>,
     controller: Controller<'a>,
     expected: ExpectedBinding,
     reconcile: bool,
@@ -102,6 +103,7 @@ impl<'a> HostedRuntime<'a> {
         let listener = Listener::bind_provider_runtime(db.instance_directory())?;
         Ok(Self {
             listener,
+            history: None,
             controller,
             expected,
             reconcile: false,
@@ -109,6 +111,26 @@ impl<'a> HostedRuntime<'a> {
             closed: false,
             worker: None,
         })
+    }
+    /// Product composition on one retained instance. History is an exact
+    /// local conversation grant, not permission to invoke the provider.
+    pub async fn bind_with_history(
+        db: std::sync::Arc<Instance>, expected: ExpectedBinding, now: u64,
+    ) -> Result<Self, HostError> {
+        let mut host = Self::bind(&db, expected, now)?;
+        host.history = Some(super::history::Endpoint::bind(db, &host.expected).await?);
+        Ok(host)
+    }
+    /// Service the local composer separately from provider IPC and effects.
+    /// Useful while reviewing retained maintenance/attachments or displaying
+    /// the published terminal. Never borrow another instance or conversation.
+    pub async fn serve_history_once(
+        &self, db: &Instance, clock: impl FnMut()->u64,
+    ) -> Result<bool,HostError>{
+        if self.closed || self.reconcile {return Err(Error::Binding.into());}
+        let Some(history)=&self.history else{return Ok(false);};
+        if !history.same_instance(db){return Err(Error::Scope.into());}
+        Ok(history.serve(&self.expected,clock).await?)
     }
     pub fn reconciliation_required(&self) -> bool {
         self.reconcile
@@ -130,6 +152,7 @@ impl<'a> HostedRuntime<'a> {
     }
     fn seal(&mut self) {
         self.reconcile = true;
+        self.history.take();
         if let Controller::Active(e) = &mut self.controller {
             let _ = e.invalidate();
         }
@@ -239,7 +262,7 @@ impl<'a> HostedRuntime<'a> {
     /// discard. A fresh exact ActiveRun is revalidated before publication.
     pub async fn enter_active<A: Authority, S: AnchorStore>(
         &mut self,
-        db: &mut Instance,
+        db: &Instance,
         expected: ExpectedBinding,
         run: &mut ActiveRun<'_, A, S>,
         decoder: &Decoder,
@@ -278,7 +301,7 @@ impl<'a> HostedRuntime<'a> {
     /// receipt is not polled again. The caller retains cleanup authority.
     pub async fn drive_active<A: Authority, S: AnchorStore>(
         &mut self,
-        db: &mut Instance,
+        db: &Instance,
         run: &mut ActiveRun<'_, A, S>,
         decoder: &mut Decoder,
         confirmation: &mut impl controls::Confirmation,
@@ -288,7 +311,11 @@ impl<'a> HostedRuntime<'a> {
             return Err(Error::Busy.into());
         }
         if self.published_terminal {
+            let _ = self.serve_history_once(db, &mut clock).await?;
             return Ok(ActiveTick::TerminalPublished);
+        }
+        if self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
+            return Err(Error::Scope.into());
         }
         let uid = linux::local_uid()?;
         let live = resolve(db, uid, &self.expected, run, decoder, &mut clock, true).await;
@@ -314,6 +341,11 @@ impl<'a> HostedRuntime<'a> {
                 }
             }
         };
+        // A history append never dispatches anything. Sample the live
+        // provider after the bounded composer exchange, not before.
+        if let Err(e)=self.serve_history_once(db,&mut clock).await {
+            self.seal();return Err(e);
+        }
         let sample = match &mut self.controller {
             Controller::Active(e) => e.sample(db, run, decoder, &mut clock).await,
             _ => return Err(Error::Binding.into()),
@@ -361,7 +393,7 @@ impl<'a> HostedRuntime<'a> {
     /// completed provider receipt alone is not a canonical terminal event.
     pub async fn review_terminal<A: Authority, S: AnchorStore>(
         &mut self,
-        db: &mut Instance,
+        db: &Instance,
         run: &mut ActiveRun<'_, A, S>,
         decoder: &Decoder,
         expected_sequence: u64,
@@ -398,7 +430,7 @@ impl<'a> HostedRuntime<'a> {
     /// must be reconciled from F01, never retried automatically.
     pub async fn publish_terminal<A: Authority, S: AnchorStore>(
         &mut self,
-        db: &mut Instance,
+        db: &Instance,
         plan: TerminalPlan,
         confirmation: PromptConfirmation,
         run: &mut ActiveRun<'_, A, S>,

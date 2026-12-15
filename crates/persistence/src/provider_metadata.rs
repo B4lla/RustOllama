@@ -536,7 +536,7 @@ impl Instance {
     /// Exact retries of a still-current binding succeed without rewriting it.
     /// v22 denies API billing regardless of metadata.
     pub async fn bind_provider_session(
-        &mut self,
+        &self,
         uid: u32,
         session: &SessionId,
         k: &ProviderAccountKey,
@@ -579,7 +579,7 @@ impl Instance {
     /// Require exact expected account epoch and latest capability observation.
     /// No provider request is made by this declaration.
     pub async fn bind_provider_turn(
-        &mut self,
+        &self,
         uid: u32,
         session: &SessionId,
         run: &RunId,

@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "codex-attachment-service")]
 pub mod attachments;
 pub mod controls;
+mod history;
 pub mod maintenance;
 pub mod runtime_host;
 
@@ -205,7 +206,7 @@ fn project(usage: &LiveUsage, expected: &ExpectedBinding) -> UsageView {
 /// capability and native reference. Existing F01 instance lease is retained
 /// by the caller; this is not a second instance or vault.
 async fn resolve<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -252,6 +253,8 @@ async fn resolve<A: Authority, S: AnchorStore>(
         || account.provider != ProviderKind::Codex
         || account.billing != BillingKind::Subscription
         || account.revoked_ms.is_some()
+        || account.bound_ms > clock()
+        || !db.is_latest_provider_epoch(uid, &expected.account).await?
     {
         return Err(Error::Binding);
     }
@@ -301,7 +304,7 @@ async fn resolve<A: Authority, S: AnchorStore>(
 /// thread and independently reviewed Book mapping exist. The owner must
 /// invoke this before sending the first turn. This is not a new native RPC.
 pub async fn bind_session<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -440,7 +443,7 @@ fn prompt_allowed(usage: &LiveUsage) -> bool {
 /// Select a canonical user-message receipt, not a raw client body. Quota
 /// denial is respected; unknown quota/context never becomes a token estimate.
 pub async fn prepare_saved_prompt<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -466,7 +469,7 @@ pub async fn prepare_saved_prompt<A: Authority, S: AnchorStore>(
 }
 /// Bound a saved-text review to an already consumed local intent.
 pub async fn prepare_saved_prompt_until<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -537,7 +540,7 @@ pub async fn prepare_saved_prompt_until<A: Authority, S: AnchorStore>(
 /// Consume the frozen review, re-read the exact receipt and revalidate the
 /// physical route immediately before the single pinned turn write.
 pub async fn send_saved_prompt<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     plan: SavedPrompt,
     confirmation: PromptConfirmation,
@@ -601,7 +604,7 @@ pub async fn send_saved_prompt<A: Authority, S: AnchorStore>(
 /// terminal in the same read; a fresh route is still required. The canonical
 /// run must remain nonterminal until this write succeeds.
 async fn persist_receipt<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -647,7 +650,7 @@ async fn persist_receipt<A: Authority, S: AnchorStore>(
 }
 
 pub async fn bind_active_turn<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -692,7 +695,7 @@ fn public_messages(usage: &LiveUsage) -> Vec<PublicMessage> {
 /// a canonical terminal event. If anything after I/O fails, reconcile;
 /// never automatically re-read/replay or finalize the run as successful.
 pub async fn poll_recorded<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -769,7 +772,7 @@ fn completed_digest(usage: &LiveUsage) -> Result<[u8; 32], Error> {
 /// Get the digest of the final reviewed assistant text for a principal
 /// storage confirmation. Omitted items are included in the digest count.
 pub async fn review_completed_text<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -782,7 +785,7 @@ pub async fn review_completed_text<A: Authority, S: AnchorStore>(
 /// Persist final reviewed assistant messages only after native completion
 /// and exact local-storage confirmation. No partial previews are stored.
 pub async fn persist_completed_text<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -891,7 +894,7 @@ fn terminal_state(outcome: pg::codex::Outcome) -> Result<RunState, Error> {
 }
 /// Review the actual decoded terminal and bind the local storage choice.
 pub async fn prepare_terminal<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -985,7 +988,7 @@ pub async fn prepare_terminal<A: Authority, S: AnchorStore>(
 /// Single transaction for completed text and canonical terminal, after
 /// exact native receipt persistence. Uncertain writes require reconciliation.
 pub async fn persist_terminal<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     plan: TerminalPlan,
     confirmation: PromptConfirmation,
@@ -1084,7 +1087,7 @@ pub struct ImportedHistory {
 /// No raw reasoning/tool output, provider replay or implicit transfer.
 /// Preserve deterministic message IDs.
 pub async fn import_reviewed_history<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -1258,6 +1261,7 @@ async fn retained_binding(
         || account.bound_ms > now
         || account.provider != ProviderKind::Codex
         || account.billing != BillingKind::Subscription
+        || !db.is_latest_provider_epoch(uid, &expected.account).await?
     {
         return Err(Error::Binding);
     }
@@ -1494,7 +1498,7 @@ pub async fn compact_saved<A: Authority + pg::lifecycle::process::compact::Host,
 
 /// Returns redacted observations without network traffic or secret references.
 pub async fn read<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,
@@ -1509,7 +1513,7 @@ pub async fn read<A: Authority, S: AnchorStore>(
 /// implicit retries, account switching or polling; the owner polls its
 /// normal event stream and read() projects the accepted result afterwards.
 pub async fn refresh<A: Authority, S: AnchorStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>,

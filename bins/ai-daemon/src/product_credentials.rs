@@ -148,6 +148,44 @@ impl ProductCredentials {
             terminal, broker, || SystemClock.now_ms().unwrap_or(u64::MAX),
         ).await
     }
+    /// Bind the native Codex runtime and its local history surface to the
+    /// exact product lease. An authenticated native ActiveRun is still
+    /// required to drive the runtime; this method creates no worker.
+    pub async fn bind_codex_runtime<'a>(
+        &mut self,
+        expected: crate::codex_provider::ExpectedBinding,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+    ) -> Result<crate::codex_provider::runtime_host::HostedRuntime<'a>,
+                crate::codex_provider::runtime_host::HostError> {
+        use crate::codex_provider::Error as RuntimeError;
+        let (db, _) = self.ready_parts().map_err(|_|RuntimeError::Binding)?;
+        let uid = linux::local_uid()?;
+        let scope = db.browser_session_scope(uid,&expected.session).await
+            .map_err(RuntimeError::from)?.ok_or(RuntimeError::Scope)?;
+        let account = db.provider_account(uid,&expected.account).await
+            .map_err(RuntimeError::from)?.ok_or(RuntimeError::Binding)?;
+        if account.provider!=ai_persistence::ProviderKind::Codex ||
+            account.billing!=ai_persistence::BillingKind::Subscription ||
+            account.revoked_ms.is_some() ||
+            !db.is_latest_provider_epoch(uid,&expected.account).await.map_err(RuntimeError::from)? {
+            return Err(RuntimeError::Binding.into());
+        }
+        let description=format!("Bind Codex runtime account {} / epoch {} / session {} / run {} / local conversation {}",
+            expected.account.id,expected.account.epoch,expected.session.as_str(),
+            expected.run.as_str(),scope.conversation.as_str());
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await
+            .map_err(|_|RuntimeError::Binding)? {return Err(RuntimeError::Binding.into());}
+        if db.browser_session_scope(uid,&expected.session).await.map_err(RuntimeError::from)?.as_ref()!=Some(&scope)
+            || db.provider_account(uid,&expected.account).await.map_err(RuntimeError::from)?.as_ref()!=Some(&account)
+            || !db.is_latest_provider_epoch(uid,&expected.account).await.map_err(RuntimeError::from)? {
+            return Err(RuntimeError::Binding.into());
+        }
+        let now=SystemClock.now_ms().map_err(|_|RuntimeError::Binding)?;
+        if account.bound_ms>now {return Err(RuntimeError::Binding.into());}
+        crate::codex_provider::runtime_host::HostedRuntime::bind_with_history(
+            Arc::clone(db),expected,now,
+        ).await
+    }
     /// Publish an independently authenticated Claude profile into the
     /// exact product account catalogue. Selection retains its journal lease.
     /// This is not a native login method; it never reads the login token.

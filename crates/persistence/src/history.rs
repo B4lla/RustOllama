@@ -302,7 +302,7 @@ impl Instance {
     }
     /// Exact retries return the original sequence; changed payloads are refused.
     pub async fn append_message(
-        &mut self,
+        &self,
         uid: u32,
         chat: &ConversationId,
         id: &MessageId,
@@ -323,7 +323,7 @@ impl Instance {
     /// mismatched receipt or order rolls back the entire batch.
     /// The caller still owns provider authentication and text review.
     pub async fn append_provider_history(
-        &mut self,
+        &self,
         uid: u32,
         session: &SessionId,
         chat: &ConversationId,
@@ -353,7 +353,7 @@ impl Instance {
     /// terminal. F01 also requires the immutable turn receipt in the same
     /// transaction as the messages. This does not mark the run completed.
     pub async fn append_provider_turn_text(
-        &mut self,
+        &self,
         uid: u32,
         session: &SessionId,
         chat: &ConversationId,
@@ -390,7 +390,7 @@ impl Instance {
     /// already own the run and its actual verified native terminal.
     #[allow(clippy::too_many_arguments)]
     pub async fn append_provider_terminal(
-        &mut self,
+        &self,
         uid: u32,
         session: &SessionId,
         chat: &ConversationId,
@@ -435,7 +435,7 @@ impl Instance {
     }
 
     async fn append_provider_messages(
-        &mut self,
+        &self,
         uid: u32,
         session: &SessionId,
         chat: &ConversationId,
