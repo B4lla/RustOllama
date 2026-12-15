@@ -672,9 +672,11 @@ impl<B: OsStore> Runtime<B> {
             &mut observer,clock,registration_evidence).await
     }
 
-    /// Complete the principal-local intent construction and dispatch path.
-    /// Still requires an independent deployment/peer policy authority and
-    /// real conversation/effect callbacks; never takes an IPC grant.
+    /// Single projected principal-local intent construction and dispatch
+    /// route. New threads use the persisted projection automatically;
+    /// legacy checkpoint IDs require explicit reviewed migration.
+    /// Independent deployment/peer policy and real conversation/effect
+    /// callbacks remain required; never takes an IPC grant.
     pub async fn prepare_and_send<A,H,I>(&mut self,session:&SessionId,correlation:CorrelationId,
         input:crate::codex_intent::Input,intent_authority:&mut I,authority:&mut A,driver:&mut H,
         startup_decoder:&mut wire_startup::Decoder,decoder:&mut wire_v2::Decoder,
@@ -687,23 +689,6 @@ impl<B: OsStore> Runtime<B> {
         if !progress.matches(&self.owner,&selection.scope.conversation,&selection.run){
             return Err(Error::Principal);
         }
-        let intent=self.prepare_intent(session,input,intent_authority,clock).await?;
-        self.send_with_progress(session,correlation,intent,authority,driver,startup_decoder,decoder,
-            clock,registration_evidence,progress).await
-    }
-
-    /// Opt-in concrete native-ID projection for the foreground route.
-    /// The installed host must use the same projected IDs for NativeLink,
-    /// history proof and checkpoint evidence. Existing legacy mappings
-    /// are not silently reinterpreted.
-    pub async fn prepare_and_send_projected<A,H,I>(&mut self,session:&SessionId,correlation:CorrelationId,
-        input:crate::codex_intent::Input,intent_authority:&mut I,authority:&mut A,driver:&mut H,
-        startup_decoder:&mut wire_startup::Decoder,decoder:&mut wire_v2::Decoder,
-        clock:&impl Clock,registration_evidence:EvidenceId,progress:crate::codex_progress::Writer,
-    )->Result<codex_runner::Completed,Error>
-    where A:admission::Authority+journal_host::Authority+retirement::RetainedExitAuthority,
-        H:turn_driver::Host,I:crate::codex_intent::Authority,
-    {
         let request=&input.request;
         if let Some(link)=&request.existing_link{
             let (saved,_)=self.resume_metadata(session,&request.selection,&request.segment,clock).await?;
@@ -716,7 +701,22 @@ impl<B: OsStore> Runtime<B> {
             request.connection.clone(),request.existing_link.as_ref().map(|l|l.protocol.clone()))
             .map_err(|_|Error::RecoveryRequired)?;
         let mut mapped=wire_v2::projection::Projected::new(authority,projection);
-        self.prepare_and_send(session,correlation,input,intent_authority,&mut mapped,driver,
+        let intent=self.prepare_intent(session,input,intent_authority,clock).await?;
+        self.send_with_progress(session,correlation,intent,&mut mapped,driver,startup_decoder,decoder,
+            clock,registration_evidence,progress).await
+    }
+
+    /// Compatibility spelling used by earlier callers; there is now only
+    /// one projected foreground route, not a second controller.
+    pub async fn prepare_and_send_projected<A,H,I>(&mut self,session:&SessionId,correlation:CorrelationId,
+        input:crate::codex_intent::Input,intent_authority:&mut I,authority:&mut A,driver:&mut H,
+        startup_decoder:&mut wire_startup::Decoder,decoder:&mut wire_v2::Decoder,
+        clock:&impl Clock,registration_evidence:EvidenceId,progress:crate::codex_progress::Writer,
+    )->Result<codex_runner::Completed,Error>
+    where A:admission::Authority+journal_host::Authority+retirement::RetainedExitAuthority,
+        H:turn_driver::Host,I:crate::codex_intent::Authority,
+    {
+        self.prepare_and_send(session,correlation,input,intent_authority,authority,driver,
             startup_decoder,decoder,clock,registration_evidence,progress).await
     }
 

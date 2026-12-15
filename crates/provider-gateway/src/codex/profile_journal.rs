@@ -2263,7 +2263,30 @@ mod tests {
         assert_eq!(book.view(&scope).unwrap().current,segment);
         assert!(!book.view(&scope).unwrap().awaiting_checkpoint);
         assert!(pool.views().is_empty());
-        assert!(j.restore_checkpoint(6,&review,segment,&a,&n,&mut pool,&mut book).is_err());
+        assert!(j.restore_checkpoint(6,&review,segment.clone(),&a,&n,&mut pool,&mut book).is_err());
+
+        // Renew the local binding after the original negotiation expires.
+        // Keep checkpoint history and native identity exactly as before.
+        let mut refreshed_account=a.clone();refreshed_account.valid_until_ms=2000;
+        let mut refreshed_negotiation=n.clone();refreshed_negotiation.valid_until_ms=2000;
+        refreshed_negotiation.revision=NegotiationId::parse("refreshed").unwrap();
+        let refreshed_binding=Binding::admit(segment.thread.binding().selection().clone(),
+            &refreshed_account,&refreshed_negotiation,1001).unwrap();
+        let mut refreshed=segment.clone();
+        refreshed.thread=ThreadBinding::new(segment.thread.id().clone(),refreshed_binding,ThreadOrigin::New).unwrap();
+        assert_ne!(refreshed,segment);
+        assert!(segment.same_checkpoint(&refreshed));
+        let mapping=j.state.checkpoints.get(&(Key::from(&k),"thread".into())).unwrap().mapping().unwrap();
+        let mut wrong=refreshed.clone();wrong.history=[77;32];
+        assert!(book.refresh_checkpoint_binding(&mut pool,1001,&wrong,&mapping,&refreshed_account,&refreshed_negotiation).is_err());
+        assert_eq!(book.view(&scope).unwrap().current,segment);
+        let mut wrong_mapping=mapping.clone();wrong_mapping.native=[88;32];
+        assert!(book.refresh_checkpoint_binding(&mut pool,1001,&refreshed,&wrong_mapping,
+            &refreshed_account,&refreshed_negotiation).is_err());
+        book.refresh_checkpoint_binding(&mut pool,1001,&refreshed,&mapping,
+            &refreshed_account,&refreshed_negotiation).unwrap();
+        assert_eq!(book.view(&scope).unwrap().current,refreshed);
+        assert!(pool.views().is_empty());
     }
     #[test]
     fn scoped_active_authority_rechecks_broker_and_exact_binding_and_fences_after_expiry() {
