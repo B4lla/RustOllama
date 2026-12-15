@@ -55,3 +55,9 @@ write. No implicit attachment selection, raw path, image/PDF upload or
 fallback to sending the prompt alone. This is the service-side bridge;
 a UI picker/registry owner and IPC intent for that prepared batch remain
 separate. No execution/validation performed.
+
+## Product credential authority and retained maintenance
+
+The product attachment owner checks the same F18 broker before publishing the offer, after preparation, during local approval, after the final IPC observation and before consuming the exact export. Denial seals the runtime; no downgrade or retry. This is a bounded recheck, not hard-real-time revocation during a physical write. The legacy trusted-host adapter remains separate.
+
+Manual compaction now has a product-owned preparation/drive entry point for an already retained Codex worker and a pre-existing canonical maintenance run. The local terminal reviews the exact account/epoch, session, model, prior and maintenance runs, revision, expiration, observed occupancy (including unknown), and immutable plan digest. While approval is pending the owner revalidates the retained route and F18 authority and services withdrawal; rejection never clears a newer proposal. Only the exact one-use intent can reach the existing compact transport and canonical receipt publication. Independent physical reviews and a prepared run are still required; no implicit launch, new chat turn, or automatic post-maintenance resume. No build, tests, provider calls, or manual CI performed.
