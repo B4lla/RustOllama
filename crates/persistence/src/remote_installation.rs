@@ -1,0 +1,191 @@
+//! Atomic consumer of F01 migration 0021. No runtime DDL or parallel journal.
+//! Authenticated caller owns ACL, verified CAS bytes, review and external
+//! credential fences. This transaction revokes account metadata only.
+use crate::{Instance, PreferenceScope, StoreError};
+use sha2::{Digest, Sha256};
+use sqlx::{Sqlite, Transaction};
+
+pub type Hash = [u8;32];
+#[derive(Debug)]
+pub enum Error { Unsupported, Invalid, Denied, Stale, Store(StoreError) }
+impl From<sqlx::Error> for Error {
+    fn from(e: sqlx::Error) -> Self { Self::Store(StoreError::Sql(e)) }
+}
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation { Install, Update, Rollback, Remove }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revision {
+    pub number: u64,
+    pub version: String,
+    pub manifest_hash: Hash,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    pub revision: u64,
+    pub activation: u64,
+    pub active: Option<Revision>,
+    pub retired: bool,
+}
+pub struct Step {
+    pub installation: String,
+    pub operation: Operation,
+    pub expected: Option<Head>,
+    pub target: Option<Revision>,
+    pub manifest_ref: String,
+    pub permissions: Hash,
+    pub review_ref: String,
+    pub fingerprint: Hash,
+}
+pub struct Committed {
+    pub head: Head,
+    pub evidence: Hash,
+    pub accounts_revoked: bool,
+}
+fn int(n:u64)->Result<i64>{i64::try_from(n).map_err(|_|Error::Invalid)}
+fn uint(n:i64)->Result<u64>{u64::try_from(n).map_err(|_|Error::Invalid)}
+fn id(s:&str)->bool{
+    !s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'))
+}
+fn version(s:&str)->bool{
+    !s.is_empty()&&s.len()<=128&&!s.chars().any(char::is_control)
+}
+fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
+
+async fn owner(tx:&mut Transaction<'_,Sqlite>,uid:u32,expected:&str,scope:&PreferenceScope)->Result<String>{
+    // Exact scope only. A connector in a different project or workspace
+    // cannot be updated through a conversation in this scope.
+    if !matches!(scope,PreferenceScope::Workspace(_)|PreferenceScope::Project(_)){return Err(Error::Denied);}
+    let (kind,sid)=scope.parts();
+    let owner:Option<String>=sqlx::query_scalar(
+        "SELECT l.owner_id FROM local_owner l JOIN owner_preference_scope s USING(owner_id) WHERE l.linux_uid=? AND s.kind=? AND s.id=? AND s.live=1")
+        .bind(i64::from(uid)).bind(kind).bind(sid).fetch_optional(&mut **tx).await?;
+    let owner=owner.filter(|o|o==expected).ok_or(Error::Denied)?;
+    let count:i64=sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('extension_installation','extension_revision','extension_activation','connector_account','cas_ref')")
+        .fetch_one(&mut **tx).await?;
+    if count!=5{return Err(Error::Unsupported);}
+    Ok(owner)
+}
+async fn revision(tx:&mut Transaction<'_,Sqlite>,owner:&str,id:&str,number:u64)->Result<Option<Revision>>{
+    let row:Option<(String,Vec<u8>)>=sqlx::query_as(
+        "SELECT version_label,manifest_hash FROM extension_revision WHERE owner_id=? AND installation_id=? AND revision_no=?")
+        .bind(owner).bind(id).bind(int(number)?).fetch_optional(&mut **tx).await?;
+    row.map(|(version_label,hash)|{
+        let hash:Hash=hash.try_into().map_err(|_|Error::Invalid)?;
+        if !version(&version_label)||hash==[0;32]||number==0{return Err(Error::Invalid);}
+        Ok(Revision{number,version:version_label,manifest_hash:hash})
+    }).transpose()
+}
+async fn read_head(tx:&mut Transaction<'_,Sqlite>,owner:&str,scope:&PreferenceScope,id:&str)->Result<Option<Head>>{
+    let row:Option<(i64,String,String,Option<i64>)>=sqlx::query_as(
+        "SELECT scope_kind,scope_id,kind,retired_ms FROM extension_installation WHERE owner_id=? AND installation_id=?")
+        .bind(owner).bind(id).fetch_optional(&mut **tx).await?;
+    let Some((kind,sid,ty,retired))=row else{return Ok(None);};
+    let (expected_kind,expected_sid)=scope.parts();
+    if kind!=expected_kind||sid!=expected_sid||!matches!(ty.as_str(),"connector"|"mcp"){return Err(Error::Denied);}
+    let latest:i64=sqlx::query_scalar("SELECT coalesce(max(revision_no),0) FROM extension_revision WHERE owner_id=? AND installation_id=?")
+        .bind(owner).bind(id).fetch_one(&mut **tx).await?;
+    let act:Option<(i64,Option<i64>)>=sqlx::query_as(
+        "SELECT version_no,revision_no FROM extension_activation WHERE owner_id=? AND installation_id=? ORDER BY version_no DESC LIMIT 1")
+        .bind(owner).bind(id).fetch_optional(&mut **tx).await?;
+    let (activation,active)=act.unwrap_or((0,None));
+    let active=match active{
+        Some(n) if n>0&&n<=latest=>Some(revision(tx,owner,id,uint(n)?).await?.ok_or(Error::Invalid)?),
+        Some(_)=>return Err(Error::Invalid),
+        None=>None,
+    };
+    if retired.is_some()&&active.is_some(){return Err(Error::Invalid);}
+    Ok(Some(Head{revision:uint(latest)?,activation:uint(activation)?,active,retired:retired.is_some()}))
+}
+impl Instance {
+    pub async fn remote_installation_head(&self,uid:u32,expected_owner:&str,scope:&PreferenceScope,installation:&str)->Result<Option<Head>>{
+        if !id(installation){return Err(Error::Invalid);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,expected_owner,scope).await?;
+        let result=read_head(&mut tx,&owner,scope,installation).await?;
+        tx.commit().await?;Ok(result)
+    }
+
+    /// Compare the full expected head, append the reviewed revision,
+    /// revoke every live account, activate/retire and read back in ONE
+    /// transaction. No OS credentials are erased by this operation.
+    /// Fails closed until F01 migration is present.
+    pub async fn commit_remote_installation(&mut self,uid:u32,expected_owner:&str,scope:&PreferenceScope,
+        step:&Step,now:u64)->Result<Committed>{
+        if !id(&step.installation)||!id(&step.review_ref)||step.permissions==[0;32]||step.fingerprint==[0;32]||now==0{
+            return Err(Error::Invalid);
+        }
+        let at=int(now)?;
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,expected_owner,scope).await?;
+        let prior=read_head(&mut tx,&owner,scope,&step.installation).await?;
+        if prior!=step.expected||prior.as_ref().is_some_and(|h|h.retired){return Err(Error::Stale);}
+        let (kind,sid)=scope.parts();
+        let latest=prior.as_ref().map_or(0,|h|h.revision);
+        let activation=prior.as_ref().map_or(0,|h|h.activation);
+        let next_activation=activation.checked_add(1).ok_or(Error::Invalid)?;
+        let target=match (step.operation,&step.target,&prior){
+            (Operation::Install,Some(r),None) if r.number==1=>Some(r),
+            (Operation::Update,Some(r),Some(h)) if h.active.as_ref().is_some_and(|old|old.version!=r.version)
+                &&latest.checked_add(1)==Some(r.number)=>Some(r),
+            (Operation::Rollback,Some(r),Some(h)) if h.active.as_ref().is_some_and(|old|old!=r)
+                &&r.number>0&&r.number<=latest=>Some(r),
+            (Operation::Remove,None,Some(h)) if h.active.is_some()=>None,
+            _=>return Err(Error::Stale),
+        };
+        if let Some(r)=target{
+            if !id(&step.manifest_ref)||!version(&r.version)||r.manifest_hash==[0;32]{return Err(Error::Invalid);}
+            let cas:i64=sqlx::query_scalar("SELECT count(*) FROM cas_ref WHERE owner_id=? AND scope_kind=? AND scope_id=? AND namespace='artifact' AND object_id=? AND blob_hash=? AND created_ms<=?")
+                .bind(&owner).bind(kind).bind(sid).bind(&step.manifest_ref).bind(r.manifest_hash.as_slice()).bind(at)
+                .fetch_one(&mut *tx).await?;
+            if cas!=1{return Err(Error::Stale);}
+        }else if !step.manifest_ref.is_empty(){return Err(Error::Invalid);}
+        if step.operation==Operation::Install{
+            sqlx::query("INSERT INTO extension_installation(owner_id,scope_kind,scope_id,installation_id,kind,origin_ref,created_ms) VALUES(?,?,?,?,'connector',?,?)")
+                .bind(&owner).bind(kind).bind(sid).bind(&step.installation).bind(&step.installation).bind(at)
+                .execute(&mut *tx).await?;
+        }
+        if matches!(step.operation,Operation::Install|Operation::Update){
+            let r=target.ok_or(Error::Invalid)?;
+            sqlx::query("INSERT INTO extension_revision(owner_id,installation_id,scope_kind,scope_id,revision_no,version_label,manifest_ref,manifest_hash,permissions_hash,review_ref,reviewed_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+                .bind(&owner).bind(&step.installation).bind(kind).bind(sid).bind(int(r.number)?).bind(&r.version)
+                .bind(&step.manifest_ref).bind(r.manifest_hash.as_slice()).bind(step.permissions.as_slice()).bind(&step.review_ref).bind(at)
+                .execute(&mut *tx).await?;
+        }
+        if step.operation==Operation::Rollback{
+            let r=target.ok_or(Error::Invalid)?;
+            if revision(&mut tx,&owner,&step.installation,r.number).await?.as_ref()!=Some(r){return Err(Error::Stale);}
+            let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM extension_revision r JOIN extension_activation a USING(owner_id,installation_id,revision_no) WHERE r.owner_id=? AND r.installation_id=? AND r.revision_no=? AND r.manifest_ref=? AND r.permissions_hash=? AND a.recorded_ms<=?)")
+                .bind(&owner).bind(&step.installation).bind(int(r.number)?).bind(&step.manifest_ref).bind(step.permissions.as_slice()).bind(at)
+                .fetch_one(&mut *tx).await?;
+            if exists!=1{return Err(Error::Stale);}
+        }
+        sqlx::query("UPDATE connector_account SET revoked_ms=? WHERE owner_id=? AND installation_id=? AND revoked_ms IS NULL")
+            .bind(at).bind(&owner).bind(&step.installation).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO extension_activation(owner_id,installation_id,version_no,revision_no,recorded_ms) VALUES(?,?,?,?,?)")
+            .bind(&owner).bind(&step.installation).bind(int(next_activation)?).bind(target.map(|r|int(r.number)).transpose()?).bind(at)
+            .execute(&mut *tx).await?;
+        if step.operation==Operation::Remove{
+            let n=sqlx::query("UPDATE extension_installation SET retired_ms=? WHERE owner_id=? AND installation_id=? AND retired_ms IS NULL")
+                .bind(at).bind(&owner).bind(&step.installation).execute(&mut *tx).await?.rows_affected();
+            if n!=1{return Err(Error::Stale);}
+        }
+        let head=read_head(&mut tx,&owner,scope,&step.installation).await?.ok_or(Error::Stale)?;
+        let live:i64=sqlx::query_scalar("SELECT count(*) FROM connector_account WHERE owner_id=? AND installation_id=? AND revoked_ms IS NULL")
+            .bind(&owner).bind(&step.installation).fetch_one(&mut *tx).await?;
+        let expected_revision=if matches!(step.operation,Operation::Install|Operation::Update){target.ok_or(Error::Invalid)?.number}else{latest};
+        if head.revision!=expected_revision||head.activation!=next_activation||head.active.as_ref()!=target
+            ||head.retired!=(step.operation==Operation::Remove)||live!=0{return Err(Error::Stale);}
+        let mut h=Sha256::new();h.update(b"f17-f01-remote-installation-commit-v1");
+        field(&mut h,owner.as_bytes());h.update(kind.to_le_bytes());field(&mut h,sid.as_bytes());
+        field(&mut h,step.installation.as_bytes());h.update(step.fingerprint);
+        h.update(head.revision.to_le_bytes());h.update(head.activation.to_le_bytes());h.update(now.to_le_bytes());
+        if let Some(r)=&head.active{h.update(r.number.to_le_bytes());field(&mut h,r.version.as_bytes());h.update(r.manifest_hash);}
+        h.update([u8::from(head.retired)]);
+        let evidence=h.finalize().into();
+        tx.commit().await?;
+        Ok(Committed{head,evidence,accounts_revoked:true})
+    }
+}
