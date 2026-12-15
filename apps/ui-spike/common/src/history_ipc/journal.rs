@@ -1,7 +1,10 @@
-//! Explicit opt-in local journal for one confirmed append per explicit chat grant. Plaintext in a
-//! private owner directory, not encrypted. Same-UID hostile code is out of scope.
+//! Explicit opt-in local journal for one confirmed append per explicit chat grant.
+//! Optional authenticated encryption with an externally provisioned key; legacy plaintext is explicit.
+//! Same-UID hostile code and restored database generation fencing are out of scope.
 use super::{Config,DraftEntry,Frozen,Request,Operation,history};
 use fs2::FileExt;
+use chacha20poly1305::{XChaCha20Poly1305,XNonce,aead::{Aead,KeyInit,Payload}};
+use zeroize::Zeroizing;
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf}};
@@ -13,6 +16,11 @@ const SET_LIMIT:u64=LIMIT*history::MAX_CHAT_GRANTS as u64+4096;
 const DRAFT_RECORD:&str="history-drafts-v1.json";
 const DRAFT_STAGING:&str="history-drafts-v1.tmp";
 const DRAFT_LIMIT:u64=512*1024;
+const MODE:&str="history-encryption-v1";
+const MODE_STAGING:&str="history-encryption-v1.tmp";
+const MAGIC:&[u8;8]=b"RAIHENC1";
+const OVERHEAD:u64=8+24+16;
+const MODE_VALUE:&[u8]=b"rust-ai encrypted history journal v1";
 fn invalid()->io::Error{io::Error::other("history outbox unavailable or inconsistent; inspect private journal offline")}
 fn private_dir(path:&Path)->io::Result<PathBuf>{
     let rt=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -23,6 +31,29 @@ fn check_file(path:&Path,uid:u32)->io::Result<fs::Metadata>{
     if !m.is_file()||m.uid()!=uid||m.mode()&0o777!=0o600||m.nlink()!=1{return Err(invalid());}Ok(m)
 }
 fn same(a:&fs::Metadata,b:&fs::Metadata)->bool{a.dev()==b.dev()&&a.ino()==b.ino()&&a.uid()==b.uid()&&a.mode()==b.mode()&&a.nlink()==b.nlink()}
+fn exists(path:&Path)->io::Result<bool>{
+    match fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e)}
+}
+fn read_private(path:&Path,uid:u32,limit:u64)->io::Result<Option<Zeroizing<Vec<u8>>>>{
+    let before=match check_file(path,uid){Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
+    if before.len()>limit{return Err(invalid());}
+    let f=File::open(path)?;
+    if !same(&before,&f.metadata()?){return Err(invalid());}
+    let mut bytes=Zeroizing::new(Vec::new());
+    f.take(limit+1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64!=before.len()||bytes.len() as u64>limit{return Err(invalid());}
+    Ok(Some(bytes))
+}
+fn external_key(path:&Path,root:&Path,daemon:&Path,uid:u32)->io::Result<Zeroizing<[u8;32]>>{
+    if !path.is_absolute(){return Err(invalid());}
+    let parent=private_dir(path.parent().ok_or_else(invalid)?)?;
+    let path=parent.join(path.file_name().ok_or_else(invalid)?);
+    if path.starts_with(root)||path.starts_with(daemon){return Err(invalid());}
+    let bytes=read_private(&path,uid,32)?.ok_or_else(invalid)?;
+    if bytes.len()!=32{return Err(invalid());}
+    let mut key=Zeroizing::new([0u8;32]);key.copy_from_slice(&bytes);
+    Ok(key)
+}
 #[derive(Clone,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Record{version:u32,daemon:String,dev:u64,ino:u64,chat:String,id:String,body:String}
@@ -30,8 +61,8 @@ struct Record{version:u32,daemon:String,dev:u64,ino:u64,chat:String,id:String,bo
 #[serde(deny_unknown_fields)]
 struct Envelope{record:Record,sha256:String}
 fn digest(record:&impl Serialize)->io::Result<String>{
-    let bytes=serde_json::to_vec(record).map_err(|_|invalid())?;
-    Ok(Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect())
+    let bytes=Zeroizing::new(serde_json::to_vec(record).map_err(|_|invalid())?);
+    Ok(Sha256::digest(&*bytes).iter().map(|b|format!("{b:02x}")).collect())
 }
 // The same record pathname and lock intentionally make old clients fail closed
 // when a v2 set is present. A valid legacy single record is still readable.
@@ -51,15 +82,19 @@ struct DraftRecord{version:u32,daemon:String,dev:u64,ino:u64,entries:Vec<DraftEn
 #[serde(deny_unknown_fields)]
 struct DraftEnvelope{record:DraftRecord,sha256:String}
 fn draft_digest(record:&DraftRecord)->io::Result<String>{
-    let bytes=serde_json::to_vec(record).map_err(|_|invalid())?;
-    Ok(Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect())
+    let bytes=Zeroizing::new(serde_json::to_vec(record).map_err(|_|invalid())?);
+    Ok(Sha256::digest(&*bytes).iter().map(|b|format!("{b:02x}")).collect())
 }
-pub(super) struct Journal{root:PathBuf,daemon:PathBuf,root_identity:(u64,u64),daemon_identity:(u64,u64),uid:u32,_lock:File}
+pub(super) struct Journal{root:PathBuf,daemon:PathBuf,root_identity:(u64,u64),daemon_identity:(u64,u64),uid:u32,key:Option<Zeroizing<[u8;32]>>,_lock:File}
 impl Journal{
-    pub(super) fn open(root:&Path,daemon:&Path)->io::Result<Self>{
+    pub(super) fn open(root:&Path,daemon:&Path)->io::Result<Self>{Self::open_inner(root,daemon,None)}
+    pub(super) fn open_encrypted(root:&Path,daemon:&Path,key:&Path)->io::Result<Self>{Self::open_inner(root,daemon,Some(key))}
+    pub(super) fn encrypted(&self)->bool{self.key.is_some()}
+    fn open_inner(root:&Path,daemon:&Path,key_path:Option<&Path>)->io::Result<Self>{
         let root=private_dir(root)?;let daemon=private_dir(daemon)?;
         if root.starts_with(&daemon)||daemon.starts_with(&root){return Err(invalid());}
         let rm=fs::metadata(&root)?;let dm=fs::metadata(&daemon)?;let uid=rm.uid();
+        let key=key_path.map(|path|external_key(path,&root,&daemon,uid)).transpose()?;
         let lock=root.join(LOCK);
         let file=match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&lock){
             Ok(f)=>f,
@@ -71,12 +106,65 @@ impl Journal{
         };
         if !same(&check_file(&lock,uid)?,&file.metadata()?){return Err(invalid());}
         FileExt::try_lock_exclusive(&file).map_err(|_|invalid())?;
-        let journal=Self{root,daemon,root_identity:(rm.dev(),rm.ino()),daemon_identity:(dm.dev(),dm.ino()),uid,_lock:file};
+        let journal=Self{root,daemon,root_identity:(rm.dev(),rm.ino()),daemon_identity:(dm.dev(),dm.ino()),uid,key,_lock:file};
         journal.check_roots()?;
         // Never silently remove or overwrite crash staging. No request was
         // admitted until the complete record was renamed and directory synced.
         journal.check_staging()?;
+        journal.check_draft_staging()?;
+        journal.check_encryption_mode()?;
         Ok(journal)
+    }
+    // Domain separation binds each payload to its purpose and exact directory
+    // identities. This is not a trusted external database restore generation.
+    fn aad(&self,kind:&str)->io::Result<Vec<u8>>{
+        serde_json::to_vec(&("rust-ai-history-v1",kind,self.root.to_str().ok_or_else(invalid)?,
+            self.root_identity,self.daemon.to_str().ok_or_else(invalid)?,self.daemon_identity,self.uid)).map_err(|_|invalid())
+    }
+    fn seal(&self,kind:&str,bytes:&[u8])->io::Result<Zeroizing<Vec<u8>>>{
+        let Some(key)=&self.key else{return Ok(Zeroizing::new(bytes.to_vec()));};
+        let cipher=XChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_|invalid())?;
+        let mut nonce=[0u8;24];getrandom::fill(&mut nonce).map_err(|_|invalid())?;
+        let aad=self.aad(kind)?;
+        let ciphertext=cipher.encrypt(XNonce::from_slice(&nonce),Payload{msg:bytes,aad:&aad}).map_err(|_|invalid())?;
+        let mut sealed=Zeroizing::new(Vec::with_capacity(MAGIC.len()+nonce.len()+ciphertext.len()));
+        sealed.extend_from_slice(MAGIC);sealed.extend_from_slice(&nonce);sealed.extend_from_slice(&ciphertext);Ok(sealed)
+    }
+    fn unseal(&self,kind:&str,bytes:Zeroizing<Vec<u8>>)->io::Result<Zeroizing<Vec<u8>>>{
+        let Some(key)=&self.key else{
+            if bytes.starts_with(MAGIC){return Err(invalid());}
+            return Ok(bytes);
+        };
+        if bytes.len()<OVERHEAD as usize||!bytes.starts_with(MAGIC){return Err(invalid());}
+        let cipher=XChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_|invalid())?;
+        let aad=self.aad(kind)?;
+        let plain=cipher.decrypt(XNonce::from_slice(&bytes[8..32]),Payload{msg:&bytes[32..],aad:&aad}).map_err(|_|invalid())?;
+        Ok(Zeroizing::new(plain))
+    }
+    fn check_encryption_mode(&self)->io::Result<()>{
+        if exists(&self.root.join(MODE_STAGING))?{return Err(invalid());}
+        let marker=self.root.join(MODE);
+        if exists(&marker)?{
+            if !self.encrypted(){return Err(invalid());}
+            let bytes=read_private(&marker,self.uid,256)?.ok_or_else(invalid)?;
+            if self.unseal("mode",bytes)?.as_slice()!=MODE_VALUE{return Err(invalid());}
+            return Ok(());
+        }
+        if !self.encrypted(){return Ok(());}
+        // Never interpret or migrate existing plaintext automatically.
+        if exists(&self.root.join(RECORD))?||exists(&self.root.join(DRAFT_RECORD))?{return Err(invalid());}
+        let bytes=self.seal("mode",MODE_VALUE)?;
+        let temp=self.root.join(MODE_STAGING);
+        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        file.write_all(&bytes)?;file.sync_all()?;drop(file);
+        fs::rename(&temp,&marker)?;self.sync_root()
+    }
+    fn read_payload(&self,name:&str,limit:u64)->io::Result<Option<Zeroizing<Vec<u8>>>>{
+        let disk_limit=if self.encrypted(){limit+OVERHEAD}else{limit};
+        let Some(bytes)=read_private(&self.root.join(name),self.uid,disk_limit)?else{return Ok(None);};
+        let plain=self.unseal(name,bytes)?;
+        if plain.len() as u64>limit{return Err(invalid());}
+        Ok(Some(plain))
     }
     fn check_roots(&self)->io::Result<()>{
         for (path,identity) in [(&self.root,self.root_identity),(&self.daemon,self.daemon_identity)]{
@@ -99,16 +187,12 @@ impl Journal{
             chat:r.chat.clone(),id:r.message_id.clone(),body:r.body.clone()})
     }
     fn load_records(&self)->io::Result<Vec<Record>>{
-        self.check_roots()?;self.check_staging()?;let path=self.root.join(RECORD);
-        let before=match check_file(&path,self.uid){Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e)};
-        if before.len()>SET_LIMIT{return Err(invalid());}
-        let f=File::open(&path)?;if !same(&before,&f.metadata()?){return Err(invalid());}
-        let mut bytes=Vec::new();f.take(SET_LIMIT+1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64!=before.len()||bytes.len() as u64>SET_LIMIT{return Err(invalid());}
+        self.check_roots()?;self.check_staging()?;
+        let Some(bytes)=self.read_payload(RECORD,SET_LIMIT)?else{return Ok(Vec::new());};
         let stored:Stored=serde_json::from_slice(&bytes).map_err(|_|invalid())?;
         let records=match stored{
             Stored::Legacy(e)=>{
-                if before.len()>LIMIT||e.sha256!=digest(&e.record)?{return Err(invalid());}
+                if bytes.len() as u64>LIMIT||e.sha256!=digest(&e.record)?{return Err(invalid());}
                 vec![e.record]
             }
             Stored::Multiple(e)=>{
@@ -143,15 +227,7 @@ impl Journal{
     }
     pub(super) fn load_drafts(&self)->io::Result<Option<Vec<DraftEntry>>>{
         self.check_roots()?;self.check_draft_staging()?;
-        let path=self.root.join(DRAFT_RECORD);
-        let before=match check_file(&path,self.uid){
-            Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e),
-        };
-        if before.len()>DRAFT_LIMIT{return Err(invalid());}
-        let f=File::open(&path)?;
-        if !same(&before,&f.metadata()?){return Err(invalid());}
-        let mut bytes=Vec::new();f.take(DRAFT_LIMIT+1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64!=before.len()||bytes.len() as u64>DRAFT_LIMIT{return Err(invalid());}
+        let Some(bytes)=self.read_payload(DRAFT_RECORD,DRAFT_LIMIT)?else{return Ok(None);};
         let envelope:DraftEnvelope=serde_json::from_slice(&bytes).map_err(|_|invalid())?;
         let r=envelope.record;
         if envelope.sha256!=draft_digest(&r)?||r.version!=1||r.daemon!=self.daemon.to_str().ok_or_else(invalid)?
@@ -167,8 +243,9 @@ impl Journal{
         if !self.load_records()?.is_empty(){return Err(invalid());}
         let record=DraftRecord{version:1,daemon:self.daemon.to_str().ok_or_else(invalid)?.into(),
             dev:self.daemon_identity.0,ino:self.daemon_identity.1,entries:entries.to_vec()};
-        let bytes=serde_json::to_vec(&DraftEnvelope{sha256:draft_digest(&record)?,record}).map_err(|_|invalid())?;
-        if bytes.len() as u64>DRAFT_LIMIT{return Err(invalid());}
+        let plain=Zeroizing::new(serde_json::to_vec(&DraftEnvelope{sha256:draft_digest(&record)?,record}).map_err(|_|invalid())?);
+        if plain.len() as u64>DRAFT_LIMIT{return Err(invalid());}
+        let bytes=self.seal(DRAFT_RECORD,&plain)?;
         let temp=self.root.join(DRAFT_STAGING);
         let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
         file.write_all(&bytes)?;file.sync_all()?;drop(file);
@@ -182,8 +259,9 @@ impl Journal{
     fn write_records(&self,records:Vec<Record>)->io::Result<()>{
         if records.is_empty(){return Err(invalid());}
         let set=RecordSet{version:2,records};
-        let bytes=serde_json::to_vec(&SetEnvelope{sha256:digest(&set)?,set}).map_err(|_|invalid())?;
-        if bytes.len() as u64>SET_LIMIT{return Err(invalid());}
+        let plain=Zeroizing::new(serde_json::to_vec(&SetEnvelope{sha256:digest(&set)?,set}).map_err(|_|invalid())?);
+        if plain.len() as u64>SET_LIMIT{return Err(invalid());}
+        let bytes=self.seal(RECORD,&plain)?;
         let temp=self.root.join(STAGING);let target=self.root.join(RECORD);
         let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
         file.write_all(&bytes)?;file.sync_all()?;drop(file);
@@ -221,6 +299,48 @@ mod tests{
     use super::*;
     use std::{os::unix::fs::PermissionsExt,sync::Arc};
     fn private()->io::Result<tempfile::TempDir>{let d=tempfile::tempdir()?;fs::set_permissions(d.path(),fs::Permissions::from_mode(0o700))?;Ok(d)}
+    fn test_key(dir:&Path,name:&str,value:u8)->io::Result<PathBuf>{
+        let path=dir.join(name);let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        f.write_all(&[value;32])?;f.sync_all()?;Ok(path)
+    }
+    #[test]fn encrypted_journal_authenticates_mode_records_drafts_and_scope()->io::Result<()>{
+        let root=private()?;let daemon=private()?;let keys=private()?;let other_root=private()?;
+        let key=test_key(keys.path(),"key",1)?;let wrong=test_key(keys.path(),"wrong",2)?;
+        let c=Config{directory:daemon.path().into(),chat:ai_domain::ConversationId::parse("chat").map_err(|_|invalid())?,chats:vec![],journal:None};
+        let r=c.append_request("stable","sensitive test content").map_err(|_|invalid())?;
+        let entries=vec![DraftEntry{chat:"chat".into(),body:"sensitive draft".into(),title:"One".into(),acknowledged:false}];
+        let saved;
+        {
+            let j=Journal::open_encrypted(root.path(),daemon.path(),&key)?;
+            assert!(j.encrypted());j.save_drafts(&entries)?;assert_eq!(j.load_drafts()?,Some(entries.clone()));
+            let draft=fs::read(root.path().join(DRAFT_RECORD))?;
+            assert!(draft.starts_with(MAGIC));assert!(!draft.windows(15).any(|x|x==b"sensitive draft"));
+            assert!(j.unseal(RECORD,Zeroizing::new(draft)).is_err());
+            j.persist(&r)?;assert!(j.load_drafts()?.is_none());
+            saved=fs::read(root.path().join(RECORD))?;
+            assert!(saved.starts_with(MAGIC));assert!(!saved.windows(22).any(|x|x==b"sensitive test content"));
+            assert_eq!(j.recover(&c)?.ok_or_else(invalid)?.request,r);
+        }
+        assert!(Journal::open(root.path(),daemon.path()).is_err());
+        assert!(Journal::open_encrypted(root.path(),daemon.path(),&wrong).is_err());
+        let j=Journal::open_encrypted(root.path(),daemon.path(),&key)?;
+        let other=Journal::open_encrypted(other_root.path(),daemon.path(),&key)?;
+        assert!(other.unseal(RECORD,Zeroizing::new(saved.clone())).is_err());
+        let mut damaged=saved.clone();let last=damaged.last_mut().ok_or_else(invalid)?;*last^=1;
+        fs::write(root.path().join(RECORD),damaged)?;assert!(j.load_records().is_err());assert!(j.acknowledge(&r).is_err());
+        fs::write(root.path().join(RECORD),saved)?;j.acknowledge(&r)?;assert!(j.pending_chats()?.is_empty());
+        drop(j);assert!(Journal::open(root.path(),daemon.path()).is_err());Ok(())
+    }
+    #[test]fn encryption_refuses_legacy_data_and_keys_inside_journal()->io::Result<()>{
+        let root=private()?;let daemon=private()?;let keys=private()?;
+        let key=test_key(keys.path(),"key",1)?;let inside=test_key(root.path(),"key",1)?;
+        assert!(Journal::open_encrypted(root.path(),daemon.path(),&inside).is_err());
+        let c=Config{directory:daemon.path().into(),chat:ai_domain::ConversationId::parse("chat").map_err(|_|invalid())?,chats:vec![],journal:None};
+        let r=c.append_request("stable","legacy").map_err(|_|invalid())?;
+        {let j=Journal::open(root.path(),daemon.path())?;j.persist(&r)?;}
+        assert!(Journal::open_encrypted(root.path(),daemon.path(),&key).is_err());
+        let j=Journal::open(root.path(),daemon.path())?;assert_eq!(j.recover(&c)?.ok_or_else(invalid)?.request,r);Ok(())
+    }
     #[test]fn journal_reopens_exact_request_and_blocks_wrong_chat_or_concurrent_client()->io::Result<()>{
         let root=private()?;let daemon=private()?;
         let mut c=Config{directory:daemon.path().into(),chat:ai_domain::ConversationId::parse("chat").map_err(|_|invalid())?,chats:vec![],journal:None};

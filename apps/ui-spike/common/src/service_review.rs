@@ -778,6 +778,10 @@ impl View{
         }
         None
     }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_checkpoint_encrypted(&self)->bool{
+        self.history_ipc.as_ref().is_some_and(|c|c.encrypted_journal())
+    }
     fn history_checkpoint_available(&self)->bool{
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         {self.history_ipc.as_ref().is_some_and(|c|c.checkpoint_enabled())&&self.history_title_editable()&&self.parked_history_outboxes.values().all(|o|o.idle())}

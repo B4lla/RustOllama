@@ -36,6 +36,7 @@ impl Config{
     }
     pub(crate) fn chats(&self)->&[ConversationId]{&self.chats}
     pub(crate) fn checkpoint_enabled(&self)->bool{self.journal.is_some()}
+    pub(crate) fn encrypted_journal(&self)->bool{self.journal.as_ref().is_some_and(|j|j.encrypted())}
     pub(crate) fn for_chat(&self,chat:&ConversationId)->Option<Self>{
         self.chats.contains(chat).then(||Self{chat:chat.clone(),..self.clone()})
     }
@@ -133,7 +134,7 @@ impl Config{
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--history-ipc").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, one to sixteen comma-separated chat IDs and optionally --durable-outbox for one pending message per chat");
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, one to sixteen comma-separated chat IDs and optionally --durable-outbox <dir> or --encrypted-outbox <dir> <key-file> for one pending message per chat");
     let i=positions[0];if positions.len()!=1||i==0{return Err(invalid());}
     let tail=args.split_off(i);let [_,dir,chat,extra @ ..]=tail.as_slice()else{return Err(invalid());};
     let directory=PathBuf::from(dir);if !directory.is_absolute(){return Err(invalid());}
@@ -142,6 +143,7 @@ pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsStri
     let journal=match extra{
         []=>None,
         [flag,root] if flag=="--durable-outbox"&&PathBuf::from(root).is_absolute()=>Some(Arc::new(journal::Journal::open(&PathBuf::from(root),&directory)?)),
+        [flag,root,key] if flag=="--encrypted-outbox"&&PathBuf::from(root).is_absolute()&&PathBuf::from(key).is_absolute()=>Some(Arc::new(journal::Journal::open_encrypted(&PathBuf::from(root),&directory,&PathBuf::from(key))?)),
         _=>return Err(invalid()),
     };
     // Recover all records under the explicit grant set; prefer the first
@@ -236,11 +238,11 @@ use crate::ComposerToken;
 use std::sync::mpsc::{self,Receiver,TryRecvError};
 struct Frozen{token:Option<ComposerToken>,request:Request}
 enum Phase{Idle,Review(Frozen),Running(Frozen,Receiver<Result<u64,Failure>>),Uncertain(Frozen),Saved(Frozen,u64)}
-pub(crate) struct Outbox{phase:Phase,last_saved:Option<ComposerToken>,durable:bool,journal_error:bool}
-impl Default for Outbox{fn default()->Self{Self{phase:Phase::Idle,last_saved:None,durable:false,journal_error:false}}}
+pub(crate) struct Outbox{phase:Phase,last_saved:Option<ComposerToken>,durable:bool,encrypted:bool,journal_error:bool}
+impl Default for Outbox{fn default()->Self{Self{phase:Phase::Idle,last_saved:None,durable:false,encrypted:false,journal_error:false}}}
 impl Outbox{
     pub(crate) fn empty_for(config:&Config)->Self{
-        Self{durable:config.journal.is_some(),..Self::default()}
+        Self{durable:config.journal.is_some(),encrypted:config.encrypted_journal(),..Self::default()}
     }
     pub(crate) fn recover(config:&Config)->io::Result<Self>{
         let mut out=Self::empty_for(config);
@@ -321,7 +323,7 @@ impl Outbox{
     pub(crate) fn lines(&self,l:Locale)->Vec<String>{
         let tr=|en,es|if l==Locale::Es{es}else{en};
         let (f,status)=match &self.phase{
-            Phase::Idle=>return if self.durable{vec![tr("Durable local outbox enabled; confirmed text stored unencrypted in the selected private directory.","Buzón local durable activo; texto confirmado guardado sin cifrar en la carpeta privada seleccionada.").into()]}else{vec![]},
+            Phase::Idle=>return if self.encrypted{vec![tr("Encrypted durable local outbox enabled.","Buzón local durable cifrado activo.").into()]}else if self.durable{vec![tr("Durable local outbox enabled; confirmed text stored unencrypted in the selected private directory.","Buzón local durable activo; texto confirmado guardado sin cifrar en la carpeta privada seleccionada.").into()]}else{vec![]},
             Phase::Review(f)=>(f,tr("Review frozen text before saving (not sending to model)","Revisa el texto fijado antes de guardar (sin enviar al modelo)")),
             Phase::Running(f,..)=>(f,tr("Saving; navigation does not cancel the write","Guardando; navegar no cancela la escritura")),
             Phase::Uncertain(f)=>(f,tr("Outcome unknown; retry uses the exact same ID and body. Do not create a new message.","Resultado incierto; reintentar usa el mismo ID y texto. No crear otro mensaje.")),
@@ -331,7 +333,8 @@ impl Outbox{
         if let Phase::Saved(_,seq)=&self.phase{rows.push(format!("{}: {seq}",tr("Saved sequence","Secuencia guardada")));}
         // Exact escaped text, bounded by the composer. Never interpreted as Markdown.
         rows.push(f.request.body.chars().flat_map(char::escape_default).collect());
-        if self.durable{rows.push(tr("Confirmed requests are journaled locally without encryption; retry is manual after restart.","Las solicitudes confirmadas se guardan localmente sin cifrar; reintento manual tras reiniciar.").into());}
+        if self.encrypted{rows.push(tr("Confirmed requests are stored with authenticated encryption; retry is manual after restart.","Las solicitudes confirmadas se guardan con cifrado autenticado; reintento manual tras reiniciar.").into());}
+        else if self.durable{rows.push(tr("Confirmed requests are journaled locally without encryption; retry is manual after restart.","Las solicitudes confirmadas se guardan localmente sin cifrar; reintento manual tras reiniciar.").into());}
         else if self.uncertain(){rows.push(tr("Pending request is held only in this process; closing loses retry state.","La solicitud pendiente se conserva solo en este proceso; cerrar pierde el estado de reintento.").into());}
         if self.journal_error{rows.push(tr("Journal operation failed; no new message can be staged until resolved.","Falló la operación del journal; no se puede preparar otro mensaje hasta resolverlo.").into());}
         rows

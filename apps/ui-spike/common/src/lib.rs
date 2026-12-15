@@ -705,7 +705,8 @@ impl Model {
         if let Some(token)=self.history_title_token(){
             if let Some(composer)=self.composer_token(){
                 if !self.composer.confirming()&&!self.composer.prepared()&&self.composition.is_none(){
-                    for (id,label,remove) in [("history-draft-checkpoint",Text::HistoryDraftCheckpoint,false),("history-draft-remove",Text::HistoryDraftRemove,true)]{
+                    let checkpoint_label=if self.service_review.history_checkpoint_encrypted(){Text::HistoryDraftCheckpointEncrypted}else{Text::HistoryDraftCheckpoint};
+                    for (id,label,remove) in [("history-draft-checkpoint",checkpoint_label,false),("history-draft-remove",Text::HistoryDraftRemove,true)]{
                         if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryDraftCheckpoint(composer,token,remove)){
                             controls.push(ControlSpec{id,label,action:Some(action),selected:false});
                         }

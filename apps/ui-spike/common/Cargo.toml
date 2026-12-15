@@ -11,7 +11,7 @@ license = "Apache-2.0"
 [features]
 default = []
 diagnostic-ipc = ["dep:ai-ipc", "dep:tokio"]
-history-ipc = ["dep:ai-ipc", "dep:tokio", "dep:fs2"]
+history-ipc = ["dep:ai-ipc", "dep:tokio", "dep:fs2", "dep:chacha20poly1305", "dep:zeroize"]
 manual-pty = ["dep:ai-terminal", "ai-terminal/pty-lab"]
 offline-db = ["dep:ai-persistence", "dep:tokio"]
 project-scheduler = ["offline-db", "dep:ai-ipc", "ai-persistence/tool-scope", "ai-agent-core/scheduler-lab-operator"]
@@ -42,6 +42,8 @@ unicode-segmentation = "=1.12.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fs2 = { version = "=0.4.3", optional = true }
+chacha20poly1305 = { version = "=0.10.1", optional = true }
+zeroize = { version = "=1.9.2", optional = true }
 ai-daemon = { path = "../../../bins/ai-daemon", optional = true }
 ai-ipc = { path = "../../../crates/ipc", optional = true }
 ai-persistence = { path = "../../../crates/persistence", optional = true }
