@@ -129,7 +129,9 @@ pub mod mcp_sessions {
         Approval, Decision, Request, Action,
         connector_oauth::{Binding, custody::Book},
         connector_session::{self as session, Error, Host},
-        connectors::{Binding as ToolBinding, ConnectorManager},
+        connectors::{Binding as ToolBinding, ConnectorManager, Exposure},
+        mcp_call::{self, Profile},
+        toolset::ToolDescriptor,
         mcp_discovery::{self as mcp, ReviewedTool, Target},
         mcp_legacy::{self, close::Outcome},
         web_policy::RemotePolicy,
@@ -149,6 +151,20 @@ pub mod mcp_sessions {
             &mut self, binding: &Binding, settings_revision: u64,
             tool: &ToolBinding, reviewed: &ReviewedTool,
         ) -> bool;
+    }
+
+    /// Trusted F10/PR13 consumer. Must check the live tool handle, schema
+    /// and exact arguments offline, then apply result/secret policy.
+    /// No default implementation that grants access.
+    pub trait CallAuthority: Authority {
+        fn validate_read(
+            &mut self, binding: &Binding, settings_revision: u64,
+            descriptor: &ToolDescriptor, schema: &[u8], arguments: &mcp_call::Value,
+        ) -> bool;
+        fn review_output(
+            &mut self, binding: &Binding, settings_revision: u64,
+            output: mcp_call::Output,
+        ) -> Result<mcp_call::Output, Error>;
     }
 
     struct FencedHost<'a, A> {
@@ -176,7 +192,7 @@ pub mod mcp_sessions {
             &mut self, request: &Request, description: &str, deadline: u64,
         ) -> Result<Approval, Error> {
             if request.scope != self.binding.scope
-                || !matches!(request.action, Action::Network | Action::Credential)
+                || !matches!(request.action, Action::Network | Action::Credential | Action::Read)
                 || self.effective.policy.decide(request) != Decision::Ask
                 || !self.current().is_some_and(|t| t < deadline)
             {
@@ -307,6 +323,49 @@ pub mod mcp_sessions {
                 manager, book, binding, target, discovery.snapshot(), reviewed,
                 expected, now, true, |_, _| true,
             )
+        }
+
+        /// Read-only execution with live schema/handle authorization,
+        /// exact user approval and output review before leaving the daemon.
+        pub async fn invoke_read<C, F>(
+            &mut self, manager: &mut ConnectorManager, book: &mut Book,
+            target: &Target, discovery: &Discovery, exposure: Exposure,
+            arguments: mcp_call::Value, deadline: u64, cancel: F,
+        ) -> Result<mcp_call::Output, Error>
+        where A: CallAuthority, C: Future<Output = ()>, F: FnMut() -> C,
+        {
+            let now = self.host.current().ok_or(Error::Expired)?;
+            let binding = self.host.binding;
+            let revision = self.host.effective.revision;
+            if target.scope != binding.scope
+                || target.binding.key.connector != binding.connector
+                || target.binding.key.account != binding.account
+                || target.binding.manifest_sha256 != binding.manifest
+                || target.binding.policy_revision != binding.policy_revision
+                || target.account_epoch != binding.account_epoch
+            {
+                return Err(Error::Denied);
+            }
+            let profile = match discovery {
+                Discovery::Stateless(s) => Profile::Stateless(s),
+                Discovery::Streamable2025(s) => Profile::Streamable2025(s),
+            };
+            let plan = mcp_call::Plan::prepare(
+                manager, target, profile, exposure, arguments, now, deadline,
+                |descriptor, schema, args| self.host.authority.validate_read(
+                    binding, revision, descriptor, schema, args,
+                ),
+            ).map_err(Error::Call)?;
+            self.host.current().ok_or(Error::Expired)?;
+            let policy = &self.host.effective.policy;
+            let output = session::invoke_read(
+                manager, book, binding, target, plan, &self.remote, policy,
+                &mut self.host, cancel,
+            ).await?;
+            self.host.current().ok_or(Error::Expired)?;
+            let output = self.host.authority.review_output(binding, revision, output)?;
+            self.host.current().ok_or(Error::Expired)?;
+            Ok(output)
         }
 
         /// Explicit retirement of the exact stateful session and its local
