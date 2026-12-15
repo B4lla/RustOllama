@@ -341,6 +341,37 @@ impl ProductCredentials {
         }
     }
 
+    /// Restore a saved native checkpoint only for the exact live account
+    /// and retained broker. No new native process or session is started.
+    pub async fn reconnect_codex(
+        &mut self,
+        journal: &ai_provider_gateway::codex::profile_journal::Journal,
+        store: &mut impl ai_provider_gateway::codex::profile_journal::AnchorStore,
+        selection: &ai_provider_gateway::codex::profile_journal::SelectionReview,
+        review: &crate::canonical_provider::Review<'_>,
+        revision: u64,
+        checkpoint: &ai_provider_gateway::codex::checkpoint::RestoreReview,
+        segment: ai_provider_gateway::lifecycle::sessions::Segment,
+        pool: &mut ai_provider_gateway::lifecycle::Pool,
+        book: &mut ai_provider_gateway::lifecycle::sessions::Book,
+    ) -> Result<(), crate::canonical_auth::Error> {
+        use crate::canonical_auth::{self, Error as AuthError};
+        let (instance, broker) = self.ready_parts().map_err(|_| AuthError::Mismatch)?;
+        broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker)?;
+        let before = SystemClock.now_ms().map_err(AuthError::Broker)?;
+        canonical_auth::check_native_broker(broker, &selection.snapshot.key, before).await?;
+        let now = SystemClock.now_ms().map_err(AuthError::Broker)?;
+        if now < before || now >= selection.expires_ms {
+            return Err(AuthError::Mismatch);
+        }
+        let result = canonical_auth::reconnect_codex(
+            instance.as_ref(), journal, store, selection, review, revision,
+            checkpoint, segment, pool, book, now,
+        ).await;
+        let maintained = broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker);
+        result.and(maintained)
+    }
+
     /// An uncertain native effect is reconciled under the management gate,
     /// even when the broker is suspended. This cannot reactivate an epoch.
     pub async fn reconcile_codex_uncertain(
@@ -383,6 +414,32 @@ pub mod claude {
     }
 
     impl ProductCredentials {
+        /// Register a reviewed native login without trusting CLI output or
+        /// treating the central deny-list as subscription evidence.
+        pub async fn register_claude(
+            &mut self,
+            key: &ai_provider_gateway::AccountKey,
+            scope: &ai_provider_gateway::Scope,
+            authority: &mut impl authorization::Authority,
+            expected_epoch: u64,
+            native_clock: impl FnMut() -> u64,
+            confirmed: bool,
+        ) -> Result<ProviderAccountKey, crate::canonical_auth::Error> {
+            use crate::canonical_auth::{self, Error as AuthError};
+            if !confirmed { return Err(AuthError::Mismatch); }
+            let (instance, broker) = self.ready_parts().map_err(|_| AuthError::Mismatch)?;
+            broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker)?;
+            let result = canonical_auth::register_claude_with_broker(
+                instance.as_ref(), broker, key, scope, authority, expected_epoch,
+                native_clock, || SystemClock.now_ms().map_err(AuthError::Broker), true,
+            ).await;
+            let maintained = broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker);
+            match (result, maintained) {
+                (Ok(epoch), Ok(())) => Ok(epoch),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            }
+        }
+
         /// Select an existing canonical epoch using independently supplied
         /// native identity, entitlement, platform and admission authorities.
         /// This never provisions or logs in a Claude profile implicitly.
