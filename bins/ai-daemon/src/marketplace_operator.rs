@@ -74,7 +74,8 @@ impl Host for TerminalHost<'_>{
 }
 struct ModelEdit{artifact:String,publisher:String,license:String,architecture:String,quantization:String,provenance:[u8;32]}
 struct RegistryEdit{key:registry_sync::Key,publisher:String,license:String,evidence:[u8;32]}
-enum Selection{Model(Query,&'static str,Option<ModelEdit>),Registry(Versions,String,Option<RegistryEdit>)}
+enum Selection{Model(Query,&'static str,Option<ModelEdit>),Registry(Versions,String,Option<RegistryEdit>),
+    Custom(ai_tool_broker::marketplace_catalog::custom::Draft)}
 fn parse_hash(v:&OsString)->io::Result<[u8;32]>{
     let s=arg(v)?;
     if s.len()!=64||!s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(denied());}
@@ -94,10 +95,16 @@ fn fresh_nonce()->io::Result<[u8;32]>{
 }
 /// Bind exact cache generation/hash, owner, settings and session to the
 /// approval. No extension of TTL or trust from this inert metadata write.
-async fn cache_review(cache:&mut LocalMarketplaceCache<'_>,kind:Kind,session:&SessionScope,revision:u64)->Result<(u64,[u8;32])>{
+async fn cache_review(cache:&mut LocalMarketplaceCache<'_>,kind:Kind,session:&SessionScope,revision:u64,
+    replace_expired:bool,now:u64)->Result<(u64,[u8;32])>{
     let prior=cache.load(kind).await.map_err(|_|denied())?;
+    if prior.as_ref().is_some_and(|p|p.fetched_ms>=now)||prior.as_ref().is_some_and(|p|p.expired(now))!=replace_expired{
+        return Err(io::Error::other("catalog freshness changed; use --replace-expired only to replace an expired snapshot").into());
+    }
     let generation=prior.as_ref().map_or(0,|p|p.generation);
-    let mut bytes=b"f17-operator-cache-review-v1".to_vec();
+    let mut bytes=b"f17-operator-cache-review-v2".to_vec();
+    bytes.push(u8::from(replace_expired));
+    bytes.push(match kind{Kind::Models=>1,Kind::Connectors=>2,Kind::ModelMarks=>3});
     bytes.extend_from_slice(&cache.owner());bytes.extend_from_slice(&generation.to_le_bytes());
     bytes.extend_from_slice(&revision.to_le_bytes());bytes.extend_from_slice(&prior.as_ref().map_or([0;32],|p|p.hash));
     bytes.extend_from_slice(&(session.session.as_str().len() as u64).to_le_bytes());
@@ -116,7 +123,7 @@ async fn approve_cache(host:&mut TerminalHost<'_>,effective:&operational_policy:
 pub(super) async fn run(args:&[OsString])->Result<bool>{
     let Some(command)=args.first().and_then(|v|v.to_str())else{return Ok(false);};
     if !matches!(command,"lab-hf-search"|"lab-hf-revision"|"lab-ollama-manifest"|"lab-registry-search"|
-        "lab-hf-review"|"lab-ollama-review"|"lab-registry-review"){return Ok(false);}
+        "lab-hf-review"|"lab-ollama-review"|"lab-registry-review"|"lab-custom-mcp-save"){return Ok(false);}
     if !io::stdin().is_terminal()||!io::stderr().is_terminal(){return Err(denied().into());}
     let [_,dir,owner,cache_dir,workspace,project,conversation,session,rest @ ..]=args else{return Err(denied().into());};
     let owner=arg(owner)?;let project=arg(project)?;
@@ -127,6 +134,11 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
         conversation:scope.conversation.clone().ok_or_else(denied)?,
         workspace:scope.workspace.clone(),project:scope.project.clone(),
     };
+    let replace_expired=rest.last().is_some_and(|v|v=="--replace-expired");
+    if replace_expired&&!matches!(command,"lab-hf-review"|"lab-ollama-review"|"lab-registry-review"){
+        return Err(denied().into());
+    }
+    let rest=if replace_expired{&rest[..rest.len()-1]}else{rest};
     let selection=match(command,rest){
         ("lab-hf-search",[q])=>Selection::Model(Query::HfSearch(arg(q)?.into()),"huggingface.co",None),
         ("lab-hf-revision",[repo,rev])=>Selection::Model(Query::HfRevision{repo:arg(repo)?.into(),revision:arg(rev)?.into()},"huggingface.co",None),
@@ -145,10 +157,14 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
             Selection::Registry(Versions::All,arg(q)?.into(),Some(RegistryEdit{
                 key:registry_sync::Key{name:arg(name)?.into(),version:arg(version)?.into()},
                 publisher:arg(publisher)?.into(),license:arg(license)?.into(),evidence:parse_hash(evidence)?})),
+        ("lab-custom-mcp-save",[id,version,endpoint])=>
+            Selection::Custom(ai_tool_broker::marketplace_catalog::custom::Draft{
+                id:arg(id)?.into(),version:arg(version)?.into(),endpoint:arg(endpoint)?.into()}),
         _=>return Err(denied().into()),
     };
-    let domain=match &selection{Selection::Model(_,domain,_)=>*domain,Selection::Registry(..)=>registry_sync::DOMAIN};
-    let allow_write=matches!(&selection,Selection::Model(_,_,Some(_))|Selection::Registry(_,_,Some(_)));
+    let domain=match &selection{Selection::Model(_,domain,_)=>*domain,Selection::Registry(..)=>registry_sync::DOMAIN,
+        Selection::Custom(_)=>""};
+    let allow_write=matches!(&selection,Selection::Model(_,_,Some(_))|Selection::Registry(_,_,Some(_))|Selection::Custom(_));
     let uid=ai_ipc::linux::local_uid()?;
     let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;
     let cache_dir=ai_ipc::linux::checked_directory(Path::new(cache_dir))?;
@@ -156,7 +172,10 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
     let result:Result<()>=async{
         db.verify_marketplace_session(uid,owner,&binding).await.map_err(|_|denied())?;
         let mut cache=db.marketplace_sidecar(uid,owner,&cache_dir,false).await.map_err(|_|denied())?;
-        let mut rules=vec![Rule{scope:scope.clone(),action:Action::Network,decision:Decision::Ask,fingerprint:None}];
+        let mut rules=Vec::new();
+        if !matches!(&selection,Selection::Custom(_)){
+            rules.push(Rule{scope:scope.clone(),action:Action::Network,decision:Decision::Ask,fingerprint:None});
+        }
         if allow_write{rules.push(Rule{scope:scope.clone(),action:Action::Write,decision:Decision::Ask,fingerprint:None});}
         let base=Policy::new(rules);
         let effective=operational_policy::resolve(&db,uid,&scope,base,true).await.map_err(|_|denied())?;
@@ -169,6 +188,24 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
         let mut host=TerminalHost{_lease:&db,uid,scope:scope.clone(),revision:effective.revision,
             cancelled:cancelled.clone(),last:start,deadline,wall:tokio::time::Instant::now()+std::time::Duration::from_secs(300),allow_write};
         let work:Result<()>=async{
+            if let Selection::Custom(draft)=&selection{
+                let t=host.current(&scope,effective.revision).ok_or_else(denied)?;
+                let(generation,nonce)=cache_review(&mut cache,Kind::Connectors,&binding,effective.revision,false,t).await?;
+                let expires=t.checked_add(24*60*60*1000).ok_or_else(denied)?;
+                let pending=catalog_cache::connectors::preview_custom(&mut cache,&scope,generation,draft,nonce,t,expires,true)
+                    .await.map_err(|_|denied())?;
+                let description=format!("Save manual MCP configuration {:?}@{:?}, endpoint {:?}, manifest {}; no connection or installation; cache generation {generation}",
+                    pending.entry().key.id,pending.entry().key.version,pending.entry().endpoint,hex(pending.entry().manifest_sha256));
+                let deadline=deadline.min(pending.expires_ms());
+                if effective.policy.decide(pending.request())!=Decision::Ask{return Err(denied().into());}
+                let approval=host.approve(pending.request(),&description,deadline).await.map_err(|_|denied())?;
+                db.verify_marketplace_session(uid,owner,&binding).await.map_err(|_|denied())?;
+                let t=host.current(&scope,effective.revision).ok_or_else(denied)?;
+                let next=catalog_cache::connectors::apply_custom(&mut cache,&scope,pending,&effective.policy,approval,t,true)
+                    .await.map_err(|_|io::Error::other("custom catalog write rejected or uncertain; inspect catalog before retrying"))?;
+                println!("cache_generation={} saved=true trust_restored=false network_used=false installation_performed=false",next);
+                return Ok(());
+            }
             let mut remote=RemotePolicy::new(scope.clone(),vec![domain.into()],Limits{
                 redirects:0,wire_bytes:upstream::CAP as u64,decoded_bytes:upstream::CAP as u64,
             }).map_err(|_|denied())?;
@@ -183,7 +220,7 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
                     db.verify_marketplace_session(uid,owner,&binding).await.map_err(|_|denied())?;
                     host.current(&scope,effective.revision).ok_or_else(denied)?;
                     if let Some(edit)=edit{
-                        let(generation,nonce)=cache_review(&mut cache,Kind::Models,&binding,effective.revision).await?;
+                        let(generation,nonce)=cache_review(&mut cache,Kind::Models,&binding,effective.revision,replace_expired,host.current(&scope,effective.revision).ok_or_else(denied)?).await?;
                         let proposed=upstream::Review{snapshot:s.fingerprint(),artifact:edit.artifact,publisher:edit.publisher,
                             license:edit.license,architecture:edit.architecture,quantization:edit.quantization,
                             provenance:edit.provenance,standalone_verified:true};
@@ -194,13 +231,16 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
                                 artifacts.iter().find(|a|a.name==proposed.artifact).ok_or_else(denied)?,
                             _=>return Err(denied().into()),
                         };
-                        let description=format!("Attest independent provenance/license and standalone GGUF; save inert catalog card at generation {generation}: {:?}, {:?}, {:?}, {:?}, {:?}, bytes {}, SHA-256 {}, provenance {}",
+                        let description=format!("Attest independent provenance/license and standalone GGUF; save inert catalog card at generation {generation}; replace entire expired catalog={replace_expired} (if true, all other old cards omitted; installed models and marks unchanged): {:?}, {:?}, {:?}, {:?}, {:?}, bytes {}, SHA-256 {}, provenance {}",
                             proposed.artifact,proposed.publisher,proposed.license,proposed.architecture,proposed.quantization,
                             artifact.bytes,artifact.digest,hex(proposed.provenance));
                         let t=approve_cache(&mut host,&effective,&scope,fingerprint,&description,deadline).await?;
                         let candidate=s.review(cache.owner(),proposed,t,true).map_err(|_|denied())?;
-                        let next=catalog_cache::models::merge_reviewed(&mut cache,generation,&[candidate],t,true).await
-                            .map_err(|_|io::Error::other("catalog write rejected or uncertain; inspect saved catalog before retrying"))?;
+                        let next=if replace_expired{
+                            catalog_cache::models::replace_expired_reviewed(&mut cache,generation,&[candidate],t,true).await
+                        }else{
+                            catalog_cache::models::merge_reviewed(&mut cache,generation,&[candidate],t,true).await
+                        }.map_err(|_|io::Error::other("catalog write rejected or uncertain; inspect saved catalog before retrying"))?;
                         println!("cache_generation={} saved=true trust_restored=false",next);
                     }else{
                         println!("snapshot={} source={} online={} payload={:?}",
@@ -214,7 +254,7 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
                     db.verify_marketplace_session(uid,owner,&binding).await.map_err(|_|denied())?;
                     host.current(&scope,effective.revision).ok_or_else(denied)?;
                     if let Some(edit)=edit{
-                        let(generation,nonce)=cache_review(&mut cache,Kind::Connectors,&binding,effective.revision).await?;
+                        let(generation,nonce)=cache_review(&mut cache,Kind::Connectors,&binding,effective.revision,replace_expired,host.current(&scope,effective.revision).ok_or_else(denied)?).await?;
                         let record=s.records(&scope).map_err(|_|denied())?.find(|r|r.key==edit.key).ok_or_else(denied)?;
                         let endpoint=record.remote.as_deref().ok_or_else(denied)?;
                         let t=host.current(&scope,effective.revision).ok_or_else(denied)?;
@@ -222,13 +262,16 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
                         let mut review=registry_sync::RemoteReview{discovery:record.digest,endpoint,publisher:&edit.publisher,
                             license:&edit.license,manifest:candidate.manifest_sha256,evidence:edit.evidence,confirmed:false};
                         let fingerprint=s.remote_review_fingerprint(&scope,&edit.key,&review,nonce,t).map_err(|_|denied())?;
-                        let description=format!("Attest independent publisher/endpoint/license review; save only selected inert connector card at generation {generation}: {:?}@{:?}, endpoint {:?}, publisher {:?}, license {:?}, manifest {}, evidence {}",
+                        let description=format!("Attest independent publisher/endpoint/license review; save selected inert connector card at generation {generation}; replace entire expired catalog={replace_expired} (if true, all other old cards omitted; installed connectors unchanged): {:?}@{:?}, endpoint {:?}, publisher {:?}, license {:?}, manifest {}, evidence {}",
                             edit.key.name,edit.key.version,endpoint,edit.publisher,edit.license,hex(review.manifest),hex(review.evidence));
                         let t=approve_cache(&mut host,&effective,&scope,fingerprint,&description,deadline.min(s.expires())).await?;
                         review.confirmed=true;
                         let reviewed=s.review_remote(&scope,&edit.key,review,t).map_err(|_|denied())?;
-                        let next=catalog_cache::connectors::merge_registry_selected(&mut cache,&scope,generation,&s,vec![reviewed],t,true).await
-                            .map_err(|_|io::Error::other("catalog write rejected or uncertain; inspect saved catalog before retrying"))?;
+                        let next=if replace_expired{
+                            catalog_cache::connectors::replace_expired_registry(&mut cache,&scope,generation,&s,vec![reviewed],t,true).await
+                        }else{
+                            catalog_cache::connectors::merge_registry_selected(&mut cache,&scope,generation,&s,vec![reviewed],t,true).await
+                        }.map_err(|_|io::Error::other("catalog write rejected or uncertain; inspect saved catalog before retrying"))?;
                         println!("cache_generation={} saved=true trust_restored=false",next);
                     }else{
                         println!("snapshot={} expires_ms={}",hex(s.digest()),s.expires());
@@ -238,6 +281,7 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
                         }
                     }
                 },
+                Selection::Custom(_)=>return Err(denied().into()),
             }
             println!("publisher_verified=false download_authorized=false installation_performed=false");
             Ok(())

@@ -141,6 +141,7 @@ impl Catalog{
         Ok(Self{scope,epoch,revision:0,observed:0,expires:0,entries:BTreeMap::new(),installed:BTreeMap::new(),history:BTreeMap::new()})
     }
     pub fn revision(&self)->u64{self.revision}
+    pub fn expires_ms(&self)->u64{self.expires}
     fn check(&self,scope:&Scope,expected:u64,now:u64)->Result<(),Error>{
         if scope!=&self.scope{return Err(Error::Denied);}
         if expected!=self.revision{return Err(Error::Stale);}

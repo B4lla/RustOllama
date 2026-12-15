@@ -12,6 +12,25 @@ fn check(a:&Acquisition<'_>)->Result<()>{
     if a.hash==[0;32]||a.fetched==0||a.fetched>a.now||a.expires<=a.fetched{return Err(Error::Invalid);}Ok(())
 }
 pub struct Restored<T>{pub catalog:T,pub generation:u64,pub fetched:u64,pub expires:u64,pub hash:Hash}
+fn check_replacement(prior:Option<&Snapshot>,now:u64,replace_expired:bool)->Result<()>{
+    match prior{
+        Some(p) if p.fetched_ms<now&&p.expired(now)==replace_expired=>Ok(()),
+        None if !replace_expired=>Ok(()),
+        _=>Err(Error::Stale),
+    }
+}
+/// Re-read committed inert metadata. On mismatch, do not report a saved
+/// catalog or automatically repeat the potentially committed write.
+async fn put_checked(cache:&mut LocalMarketplaceCache<'_>,kind:Kind,expected:u64,bytes:&[u8],
+    hash:Hash,fetched:u64,expires:u64)->Result<u64>{
+    let next=cache.put(kind,expected,bytes,hash,fetched,expires).await?;
+    let actual=cache.load(kind).await?.ok_or(Error::Stale)?;
+    if next!=expected.checked_add(1).ok_or(Error::Invalid)?||actual.generation!=next
+        ||actual.hash!=hash||actual.fetched_ms!=fetched||actual.expires_ms!=expires||actual.bytes!=bytes{
+        return Err(Error::Stale);
+    }
+    Ok(next)
+}
 fn restored<T>(catalog:T,s:Snapshot)->Restored<T>{
     Restored{catalog,generation:s.generation,fetched:s.fetched_ms,expires:s.expires_ms,hash:s.hash}
 }
@@ -42,21 +61,32 @@ pub mod models{
     /// entries' expiry. The saved fetched time is assembly time.
     pub async fn merge_reviewed(cache:&mut LocalMarketplaceCache<'_>,expected:u64,
         candidates:&[ai_model_store::upstream::Candidate],now:u64,confirmed:bool)->Result<u64>{
+        merge_reviewed_inner(cache,expected,candidates,now,confirmed,false).await
+    }
+    pub async fn replace_expired_reviewed(cache:&mut LocalMarketplaceCache<'_>,expected:u64,
+        candidates:&[ai_model_store::upstream::Candidate],now:u64,confirmed:bool)->Result<u64>{
+        merge_reviewed_inner(cache,expected,candidates,now,confirmed,true).await
+    }
+    async fn merge_reviewed_inner(cache:&mut LocalMarketplaceCache<'_>,expected:u64,
+        candidates:&[ai_model_store::upstream::Candidate],now:u64,confirmed:bool,replace_expired:bool)->Result<u64>{
         if !confirmed||now==0{return Err(Error::Invalid);}
         let owner=cache.owner();
         let prior=cache.load(Kind::Models).await?;
         if prior.as_ref().map_or(0,|p|p.generation)!=expected{return Err(Error::Stale);}
+        check_replacement(prior.as_ref(),now,replace_expired)?;
         let mut c=Catalog::new(owner,prior.as_ref().map_or(owner,|p|p.hash)).map_err(err)?;
         let mut expiry=u64::MAX;
         if let Some(p)=prior{
-            if p.expired(now)||p.fetched_ms>=now{return Err(Error::Stale);}
-            expiry=p.expires_ms;
+            if p.fetched_ms>=now{return Err(Error::Stale);}
+            // Validate even an expired snapshot before replacing it.
             c.restore_offline(owner,0,&p.bytes,p.hash,p.fetched_ms,p.expires_ms,now).map_err(err)?;
+            if replace_expired{c=Catalog::new(owner,p.hash).map_err(err)?;}
+            else{expiry=p.expires_ms;}
         }
         let rev=c.merge_upstream(owner,c.revision(),candidates,now,true).map_err(err)?;
         let bytes=c.cache_bytes(owner,rev).map_err(err)?;
         let digest=ai_persistence::marketplace_cache::payload_digest(&bytes);
-        Ok(cache.put(Kind::Models,expected,&bytes,digest,now,expiry.min(c.expires_ms())).await?)
+        put_checked(cache,Kind::Models,expected,&bytes,digest,now,expiry.min(c.expires_ms())).await
     }
     /// Marks are inert owner-local UI metadata. Match both saved
     /// generations and the exact entry digest before replacing the blob.
@@ -97,7 +127,7 @@ pub mod connectors{
     pub async fn merge_registry(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,expected:u64,
         snapshot:&ai_tool_broker::registry_sync::Snapshot,reviewed:Vec<ai_tool_broker::registry_sync::ReviewedRemote>,
         now:u64,confirmed:bool)->Result<u64>{
-        merge_registry_inner(cache,scope,expected,snapshot,reviewed,now,confirmed,false).await
+        merge_registry_inner(cache,scope,expected,snapshot,reviewed,now,confirmed,false,false).await
     }
     /// A single explicit selection is not a reconciliation of the whole
     /// search. Preserve every unrelated record, even another observed one.
@@ -105,11 +135,19 @@ pub mod connectors{
         snapshot:&ai_tool_broker::registry_sync::Snapshot,reviewed:Vec<ai_tool_broker::registry_sync::ReviewedRemote>,
         now:u64,confirmed:bool)->Result<u64>{
         if reviewed.len()!=1{return Err(Error::Invalid);}
-        merge_registry_inner(cache,scope,expected,snapshot,reviewed,now,confirmed,true).await
+        merge_registry_inner(cache,scope,expected,snapshot,reviewed,now,confirmed,true,false).await
+    }
+    /// Explicit replacement of an expired cache with a newly reviewed
+    /// selection; unrelated expired cards are omitted, not re-dated.
+    pub async fn replace_expired_registry(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,expected:u64,
+        snapshot:&ai_tool_broker::registry_sync::Snapshot,reviewed:Vec<ai_tool_broker::registry_sync::ReviewedRemote>,
+        now:u64,confirmed:bool)->Result<u64>{
+        if reviewed.len()!=1{return Err(Error::Invalid);}
+        merge_registry_inner(cache,scope,expected,snapshot,reviewed,now,confirmed,true,true).await
     }
     async fn merge_registry_inner(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,expected:u64,
         snapshot:&ai_tool_broker::registry_sync::Snapshot,reviewed:Vec<ai_tool_broker::registry_sync::ReviewedRemote>,
-        now:u64,confirmed:bool,selected_only:bool)->Result<u64>{
+        now:u64,confirmed:bool,selected_only:bool,replace_expired:bool)->Result<u64>{
         use ai_tool_broker::marketplace_catalog::{self as m,Filter,Key,Origin};
         if !confirmed||!cache.matches_owner(scope.owner.as_str())||now==0{return Err(Error::Invalid);}
         let entries=snapshot.cache_entries(scope,reviewed,now).map_err(|_|Error::Stale)?;
@@ -121,11 +159,11 @@ pub mod connectors{
         };
         let prior=cache.load(Kind::Connectors).await?;
         if prior.as_ref().map_or(0,|p|p.generation)!=expected{return Err(Error::Stale);}
+        check_replacement(prior.as_ref(),now,replace_expired)?;
         let mut merged=std::collections::BTreeMap::new();
         let mut expires=snapshot.expires();
         if let Some(p)=prior{
-            if p.expired(now)||p.fetched_ms>=now{return Err(Error::Stale);}
-            expires=expires.min(p.expires_ms);
+            if !replace_expired{expires=expires.min(p.expires_ms);}
             let mut c=Catalog::new(scope.clone(),p.hash).map_err(err)?;
             let rev=c.restore_offline(scope,0,&p.bytes,p.hash,p.fetched_ms,p.expires_ms,now).map_err(err)?;
             let mut cursor=None;
@@ -133,7 +171,7 @@ pub mod connectors{
                 let page=c.page(scope,rev,&Filter::default(),cursor.as_ref(),100,now).map_err(err)?;
                 for card in page.cards{
                     let e=card.entry;
-                    if e.source!=Origin::Registry||!observed.contains(&e.key){merged.insert(e.key.clone(),e);}
+                    if !replace_expired&&(e.source!=Origin::Registry||!observed.contains(&e.key)){merged.insert(e.key.clone(),e);}
                 }
                 cursor=page.next;if cursor.is_none(){break;}
             }
@@ -144,7 +182,48 @@ pub mod connectors{
         }
         let bytes=m::encode(merged.into_values().collect()).map_err(err)?;
         let hash=ai_persistence::marketplace_cache::payload_digest(&bytes);
-        Ok(cache.put(Kind::Connectors,expected,&bytes,hash,now,expires).await?)
+        put_checked(cache,Kind::Connectors,expected,&bytes,hash,now,expires).await
+    }
+    /// Custom endpoint review uses the existing catalog implementation.
+    /// The saved projection intentionally discards process-local trust.
+    pub struct CustomPending{
+        catalog:Catalog,review:ai_tool_broker::marketplace_catalog::custom::Review,
+        generation:u64,prior_hash:Option<Hash>,owner:Hash,
+    }
+    impl CustomPending{
+        pub fn request(&self)->&ai_tool_broker::Request{self.review.request()}
+        pub fn expires_ms(&self)->u64{self.review.expires_ms()}
+        pub fn entry(&self)->&ai_tool_broker::marketplace_catalog::Entry{self.review.entry()}
+    }
+    pub async fn preview_custom(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,expected:u64,
+        draft:&ai_tool_broker::marketplace_catalog::custom::Draft,nonce:Hash,now:u64,expires:u64,
+        confirmed:bool)->Result<CustomPending>{
+        if !confirmed||!cache.matches_owner(scope.owner.as_str()){return Err(Error::Invalid);}
+        let prior=cache.load(Kind::Connectors).await?;
+        if prior.as_ref().map_or(0,|p|p.generation)!=expected{return Err(Error::Stale);}
+        check_replacement(prior.as_ref(),now,false)?;
+        let owner=cache.owner();
+        let mut catalog=Catalog::new(scope.clone(),prior.as_ref().map_or(owner,|p|p.hash)).map_err(err)?;
+        if let Some(p)=&prior{
+            catalog.restore_offline(scope,0,&p.bytes,p.hash,p.fetched_ms,p.expires_ms,now).map_err(err)?;
+        }
+        let rev=catalog.revision();
+        let review=catalog.preview_custom_remote(scope,rev,draft,nonce,now,expires,true).map_err(err)?;
+        Ok(CustomPending{catalog,review,generation:expected,prior_hash:prior.map(|p|p.hash),owner})
+    }
+    pub async fn apply_custom(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,mut pending:CustomPending,
+        policy:&ai_tool_broker::Policy,approval:ai_tool_broker::Approval,now:u64,confirmed:bool)->Result<u64>{
+        if !confirmed||cache.owner()!=pending.owner||!cache.matches_owner(scope.owner.as_str()){
+            return Err(Error::Invalid);
+        }
+        let prior=cache.load(Kind::Connectors).await?;
+        if prior.as_ref().map_or(0,|p|p.generation)!=pending.generation
+            ||prior.as_ref().map(|p|p.hash)!=pending.prior_hash{return Err(Error::Stale);}
+        check_replacement(prior.as_ref(),now,false)?;
+        let rev=pending.catalog.apply_custom_remote(scope,pending.review,policy,approval,now,true).map_err(err)?;
+        let bytes=pending.catalog.cache_bytes(scope,rev).map_err(err)?;
+        let hash=ai_persistence::marketplace_cache::payload_digest(&bytes);
+        put_checked(cache,Kind::Connectors,pending.generation,&bytes,hash,now,pending.catalog.expires_ms()).await
     }
     pub async fn load(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,now:u64)->Result<Restored<Catalog>>{
         if !cache.matches_owner(scope.owner.as_str()){return Err(Error::Invalid);}
@@ -152,5 +231,21 @@ pub mod connectors{
         let mut c=Catalog::new(scope.clone(),s.hash).map_err(err)?;
         c.restore_offline(scope,0,&s.bytes,s.hash,s.fetched_ms,s.expires_ms,now).map_err(err)?;
         Ok(restored(c,s))
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests{
+    use super::*;
+    #[test]
+    fn only_explicit_expired_replacement_and_no_clock_regression(){
+        let prior=Snapshot{generation:1,fetched_ms:10,expires_ms:20,hash:[1;32],bytes:vec![1]};
+        assert!(check_replacement(None,19,false).is_ok());
+        assert!(check_replacement(None,20,true).is_err());
+        assert!(check_replacement(Some(&prior),19,false).is_ok());
+        assert!(check_replacement(Some(&prior),19,true).is_err());
+        assert!(check_replacement(Some(&prior),20,false).is_err());
+        assert!(check_replacement(Some(&prior),20,true).is_ok());
+        assert!(check_replacement(Some(&prior),10,false).is_err());
     }
 }
