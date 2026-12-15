@@ -460,7 +460,98 @@ impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
 /// A completed turn has not yet been committed to F01.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriveExit { TerminalReady, Stopped }
+/// Final result of one supervised turn; no automatic successor.
+pub enum TurnEnd {
+    Published { history: provider::ImportedHistory, inventory_fault: bool },
+    ReviewDeclined { inventory_fault: bool },
+    Stopped { exit: process::DirectExit, inventory_fault: bool },
+}
+/// Preserve the original failure separately from shutdown and physical
+/// cleanup. Even a successful direct exit does not release the journal hold.
+pub struct TurnFailure {
+    pub cause: HostError,
+    pub broker: Option<super::Error>,
+    pub physical: Option<Result<process::DirectExit, HostError>>,
+    pub stop_requested: bool,
+    pub inventory_fault: bool,
+}
 impl<'a> ProductRuntime<'a> {
+    /// The full reviewed turn on the retained product owner. Shutdown is
+    /// sampled between complete native effects, including during human
+    /// review. No worker or authority is dropped on a rejected publication.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn supervise_turn<A: wire_v2::journal_host::Authority>(
+        &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
+        decoder: &mut wire_v2::Decoder, terminal: &mut Terminal, store_text: bool,
+        stop: impl std::future::Future<Output = ()>,
+        exit_review: impl FnOnce(&process::ExitScope, process::DirectExit, u64)
+            -> Result<process::ExitReview, process::Error>,
+    ) -> Result<TurnEnd, TurnFailure> {
+        use std::{cell::Cell, future::{Future,poll_fn}, task::Poll};
+        let claim = if Arc::ptr_eq(&self.instance, &owner.instance)
+            && Arc::ptr_eq(&self.instance, &active.instance) && self.worker == active.run.worker() {
+            self.hosted.claim_supervision(&self.instance, &active.run)
+        } else { Err(provider::Error::Binding.into()) };
+        if let Err(cause) = claim {
+            return Err(TurnFailure { cause, broker: None, physical: None,
+                stop_requested: false, inventory_fault: false });
+        }
+        let stopped = Cell::new(false);
+        let inventory_fault = Cell::new(false);
+        let key = active.run.segment().thread.binding().selection().account.clone();
+        let physical = &active.physical;
+        let instance = &self.instance;
+        let inventory = &self.inventory;
+        tokio::pin!(stop);
+        let mut gate = async || -> Result<(), HostError> {
+            if stopped.get() || poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx).is_ready())).await {
+                stopped.set(true);
+                return Err(provider::Error::Busy.into());
+            }
+            physical.check().map_err(|_| provider::Error::Binding)?;
+            owner.native_gate(instance, &key).await?;
+            if inventory.serve_once(owner).await.is_err() { inventory_fault.set(true); }
+            if poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx).is_ready())).await {
+                stopped.set(true);
+                return Err(provider::Error::Busy.into());
+            }
+            Ok(())
+        };
+        let result = async {
+            let mut ticks = tokio::time::interval(Duration::from_millis(20));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                self.hosted.drive_active_terminal_guarded(instance, &mut active.run,
+                    decoder, terminal, clock, &mut gate).await?;
+                if let Some(outcome) = active.run.terminal() {
+                    if outcome == codex::Outcome::Unknown {
+                        return Err(provider::Error::ReconciliationRequired.into());
+                    }
+                    if active.run.native_reply_pending() { continue; }
+                    let saved = self.hosted.finish_terminal_guarded(instance, &mut active.run, decoder,
+                        store_text && outcome == codex::Outcome::Completed, terminal, clock, &mut gate).await?;
+                    return Ok::<_,HostError>(match saved {
+                        Some(history) => TurnEnd::Published { history, inventory_fault: inventory_fault.get() },
+                        None => TurnEnd::ReviewDeclined { inventory_fault: inventory_fault.get() },
+                    });
+                }
+            }
+        }.await;
+        drop(gate);
+        let cause = match result { Ok(end) => return Ok(end), Err(error) => error };
+        self.hosted.seal();
+        let broker = owner.suspend().await.err();
+        let physical = self.hosted.stop_owned(&mut active.run, true, clock, exit_review).await;
+        match (stopped.get(), broker, physical) {
+            (true, None, Ok(exit)) => Ok(TurnEnd::Stopped { exit, inventory_fault: inventory_fault.get() }),
+            (stop_requested, broker, physical) => Err(TurnFailure {
+                cause, broker, physical: Some(physical), stop_requested,
+                inventory_fault: inventory_fault.get(),
+            }),
+        }
+    }
+
     /// Serve the already admitted native run. Never select on a physical
     /// read/write future: finish each bounded cycle before checking stop.
     /// On stop/error retain both owners for explicit physical cleanup.
