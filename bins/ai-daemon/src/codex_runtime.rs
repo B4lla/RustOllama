@@ -500,6 +500,26 @@ impl<B: OsStore> Runtime<B> {
             .await.map_err(Error::Driver)
     }
 
+    /// Concrete local foreground route for a fixed independently reviewed
+    /// authorization. No host observer implementation is required from
+    /// the UI. The trusted IPC/host layer must create the Intent and own
+    /// the cancellation sender; the caller cannot renew a permit.
+    pub async fn send_with_fixed_lease<A,H>(&mut self,session:&SessionId,correlation:CorrelationId,
+        intent:codex_runner::Intent,authority:&mut A,driver:&mut H,
+        startup_decoder:&mut wire_startup::Decoder,decoder:&mut wire_v2::Decoder,
+        clock:&impl Clock,registration_evidence:EvidenceId,
+        cancel:tokio::sync::watch::Receiver<bool>,
+    )->Result<codex_runner::Completed,Error>
+    where A:admission::Authority+journal_host::Authority+retirement::RetainedExitAuthority,
+        H:turn_driver::Host,
+    {
+        self.principal().await?;
+        let mut observer=codex_runner::FixedObserver::from_intent(&intent,clock,cancel)
+            .map_err(|e|Error::Driver(crate::codex_driver::Error::Driver(e)))?;
+        self.send(session,correlation,intent,authority,driver,startup_decoder,decoder,
+            &mut observer,clock,registration_evidence).await
+    }
+
     /// Close never implicitly activates or removes credentials.
     pub async fn shutdown(self, clock: &impl Clock) -> Result<(), Error> {
         let Self { service, registry, journal, profile_anchor, pool, book, db, .. } = self;

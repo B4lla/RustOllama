@@ -12,6 +12,7 @@ pub mod admission;
 pub mod managed;
 #[cfg(any(target_os = "linux", windows))]
 pub mod turn_driver;
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) mod session_monitor;
 #[cfg(target_os = "linux")]
 pub mod cgroup;

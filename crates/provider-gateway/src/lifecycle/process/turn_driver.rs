@@ -17,6 +17,10 @@ use sha2::{Digest, Sha256};
 pub type Containment = process::cgroup::Group;
 #[cfg(windows)]
 pub type Containment = process::job::Group;
+#[cfg(target_os = "linux")]
+type PhysicalProfile = super::linux_enrollment::LinuxRunProfile;
+#[cfg(windows)]
+type PhysicalProfile = super::windows_enrollment::WindowsRunProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -192,8 +196,10 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
     active: &mut managed::ActiveRun<'_, A, S>, host: &mut impl Host,
     decoder: &mut wire_v2::Decoder, clock: &impl Clock, connection: &codex::ConnectionId,
     resumed: bool, text: &str, timeout: u64, physical: &mut session_monitor::Driver,
+    profile: &mut PhysicalProfile,
 ) -> Result<Report, Error> {
     physical.check(clock.now_ms()?)?;
+    profile.check_live(clock.now_ms()?)?;
     let plan = host.thread_plan(active.lease(), active.segment(), connection, clock.now_ms()?)?;
     let auto = matches!(&plan.mode, ThreadMode::Auto { .. });
     match plan.mode {
@@ -227,6 +233,7 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
     }
 
     physical.check(clock.now_ms()?)?;
+    profile.check_live(clock.now_ms()?)?;
     if auto { active.send_text_auto(text, decoder, timeout, || stamp(clock)).await?; }
     else { active.send_text(text, decoder, timeout, || stamp(clock)).await?; }
     loop {
@@ -239,6 +246,10 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
             let answer = active.wait_brokered(tokio::time::timeout(
                 std::time::Duration::from_millis(budget), host.approval(&challenge, now)))
                 .await?.map_err(|_| Error::Review)??;
+            // The decision may have taken time. Recheck the actual profile
+            // and containment before sending any effectful approval.
+            physical.check(clock.now_ms()?)?;
+            profile.check_live(clock.now_ms()?)?;
             active.answer_approval(&challenge, answer.decision, &answer.policy, answer.grant,
                 decoder, timeout, || stamp(clock)).await?;
             continue;
@@ -246,6 +257,7 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
         if let Some(outcome) = active.terminal() {
             if !active.pending() && !active.approvals_unresolved() {
                 let _ = clean_outcome(outcome)?;
+                profile.check_live(clock.now_ms()?)?;
                 let usage = active.telemetry().and_then(|ledger| ledger.tokens()).cloned();
                 let completion = host.completion(active.segment(), active.lease(), outcome,
                     usage.as_ref(), clock.now_ms()?)?;
@@ -343,7 +355,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         .map_err(|rejected| Error::Managed(rejected.error))?;
     if request.capture_response { active.enable_chat_capture()?; }
     let report = match drive_active(&mut active, host, decoder, clock, &request.connection,
-        resumed, &text, request.timeout_ms, &mut physical).await {
+        resumed, &text, request.timeout_ms, &mut physical, &mut physical_profile).await {
         Ok(report) => report,
         Err(error) => {
             let _ = active.stop(|| stamp(clock), |s, d, n| host.review_exit(s, d, n)).await;
