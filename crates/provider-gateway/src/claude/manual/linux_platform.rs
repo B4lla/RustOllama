@@ -4,7 +4,7 @@
 //! automatic login, shell, headless mode, or model-facing terminal route.
 use super::host::Platform;
 use super::journal::{CustodyJournal, Lifecycle};
-use super::linux_cgroup::{Custody, Population};
+use super::linux_cgroup::{Custody, ParentPin, Population};
 use super::live_surface::{
     Clock, Phase, WriteProgress,
     linux_pty::{Master, Pair, Size, Slave},
@@ -80,6 +80,7 @@ pub struct LinuxPlatform<L: AtomicLauncher, C: Clock + Clone, V: Painter> {
     active: Option<Active<C>>,
     absence: Option<terminal::Observation>,
     released: Option<ReleaseProof>,
+    parent_pin: Option<ParentPin>,
 }
 impl<L: AtomicLauncher, C: Clock + Clone, V: Painter> LinuxPlatform<L, C, V> {
     pub fn new(launcher: L, clock: C, painter: V, parent: PathBuf, size: Size) -> Self {
@@ -92,6 +93,7 @@ impl<L: AtomicLauncher, C: Clock + Clone, V: Painter> LinuxPlatform<L, C, V> {
             active: None,
             absence: None,
             released: None,
+            parent_pin: None,
         }
     }
     fn now(&self) -> u64 {
@@ -176,7 +178,17 @@ impl<L: AtomicLauncher, C: Clock + Clone, V: Painter> Platform for LinuxPlatform
         reviewed
             .check(self.now())
             .map_err(|_| BackendError::Unavailable)?;
+        // Keep the first observed parent across preview/confirmation and
+        // physical creation; replacement of the pathname cannot silently
+        // change the delegation. Independent launcher attestation remains.
+        if self.parent_pin.is_none() {
+            self.parent_pin =
+                Some(ParentPin::open(&self.parent).map_err(|_| BackendError::Unavailable)?);
+        }
+        let pin = self.parent_pin.as_ref().ok_or(BackendError::Unavailable)?;
+        pin.revalidate().map_err(|_| BackendError::Unavailable)?;
         let result = self.launcher.attest(prepared, reviewed, &self.parent)?;
+        pin.revalidate().map_err(|_| BackendError::Unavailable)?;
         if &result.verified != reviewed || !result.valid() {
             return Err(BackendError::Unavailable);
         }
@@ -228,7 +240,8 @@ impl<L: AtomicLauncher, C: Clock + Clone, V: Painter> Platform for LinuxPlatform
         let (master, slave) = Pair::allocate(self.clock.clone(), self.size)
             .map_err(|_| BackendError::Unavailable)?
             .split();
-        let group = Custody::create(&self.parent, review, journal)
+        let pin = self.parent_pin.as_ref().ok_or(BackendError::Unavailable)?;
+        let group = Custody::create_pinned(pin, review, journal)
             .map_err(|_| BackendError::UnknownEffect)?;
         self.active = Some(Active {
             review: review.clone(),
