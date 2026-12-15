@@ -192,6 +192,8 @@ pub struct Profiles {
     values: Vec<Profile>,
     #[cfg(target_os="linux")]
     private_uid:Option<u32>,
+    #[cfg(all(windows,feature="claude-windows-acl-lab"))]
+    private_windows:Option<ai_domain::OwnerId>,
 }
 impl Default for Profiles {
     fn default() -> Self { Self::new() }
@@ -200,9 +202,13 @@ impl Profiles {
     pub fn new() -> Self { Self { values: Vec::new(),
         #[cfg(target_os="linux")]
         private_uid:None,
+        #[cfg(all(windows,feature="claude-windows-acl-lab"))]
+        private_windows:None,
     } }
     #[cfg(target_os="linux")]
     fn require_private(&mut self,uid:u32){self.private_uid=Some(uid);}
+    #[cfg(all(windows,feature="claude-windows-acl-lab"))]
+    fn require_windows_private(&mut self,owner:ai_domain::OwnerId){self.private_windows=Some(owner);}
     pub fn register(&mut self, profile: Profile) -> Result<(), Error> {
         profile.check()?;
         self.restore(profile)
@@ -220,6 +226,18 @@ impl Profiles {
         p.check()?;
         #[cfg(target_os="linux")]
         if let Some(uid)=self.private_uid{p.check_private(uid)?;}
+        #[cfg(all(windows,feature="claude-windows-acl-lab"))]
+        if let Some(owner)=&self.private_windows{
+            if &account.owner!=owner{return Err(Error::Account);}
+            for path in [&p.home,&p.config,&p.temp]{
+                catalog::windows::acl::check_private_directory(owner,path).map_err(|_|Error::Path)?;
+            }
+            for path in [p.home.join("AppData"),p.home.join("AppData").join("Local"),p.home.join("AppData").join("Roaming")]{
+                let path=canonical(&path,false)?;
+                if !within(&path,&p.home)||overlap(&path,&p.config)||overlap(&path,&p.temp){return Err(Error::Overlap);}
+                catalog::windows::acl::check_private_directory(owner,&path).map_err(|_|Error::Path)?;
+            }
+        }
         Ok(p)
     }
 }

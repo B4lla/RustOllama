@@ -140,6 +140,8 @@ pub struct Journal {
     root_handle: File,
     lock_path: PathBuf,
     owned: Option<[u8; 32]>,
+    #[cfg(windows)]
+    windows_flush: Option<Box<dyn Fn(&Path)->Result<(),Error>+Send+Sync>>,
 }
 impl Journal {
     pub(super) fn root(&self) -> &Path { &self.root }
@@ -153,7 +155,10 @@ impl Journal {
             .open(&lock_path).map_err(|_| Error::Io)?;
         checked_open(&lock,&lock_path)?;
         FileExt::try_lock_exclusive(&lock).map_err(|_| Error::Busy)?;
-        let journal=Self { root: root.into(), marker, lifecycle, _lock: lock, root_handle, lock_path, owned: None };
+        let journal=Self { root: root.into(), marker, lifecycle, _lock: lock, root_handle, lock_path, owned: None,
+            #[cfg(windows)]
+            windows_flush:None,
+        };
         journal.check_root()?;
         Ok(journal)
     }
@@ -163,11 +168,28 @@ impl Journal {
         checked_file(&self.marker)?;
         checked_file(&self.lifecycle)
     }
+    /// Require a real durable barrier for managed Windows ownership. The
+    /// trusted host must implement it and prove it works before selection.
+    #[cfg(windows)]
+    pub(super) fn require_windows_flush(&mut self,flush:impl Fn(&Path)->Result<(),Error>+Send+Sync+'static)
+        ->Result<(),Error>{
+        if self.windows_flush.is_some(){return Err(Error::Pending);}
+        self.check_root()?;flush(&self.root)?;self.check_root()?;
+        self.windows_flush=Some(Box::new(flush));Ok(())
+    }
     pub(super) fn sync_parent(&self) -> Result<(), Error> {
         #[cfg(unix)]
         { self.root_handle.sync_all().map_err(|_| Error::Io) }
-        #[cfg(not(unix))]
-        { Ok(()) } // directory flush not established on Windows
+        #[cfg(windows)]
+        {
+            // Legacy offline callers retain their separate explicit barrier.
+            if let Some(flush)=&self.windows_flush{
+                self.check_root()?;flush(&self.root)?;self.check_root()?;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix,windows)))]
+        { Err(Error::Io) }
     }
     /// Bounded read under the cooperative lock. V1 remains readable for
     /// reconciliation with an independently supplied exact review.

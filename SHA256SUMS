@@ -237,7 +237,7 @@ ae6bb74ef41f2c4d4391f999ec8225f934c9a9d437e50ab53e14cf831b3fbd9d  crates/provide
 5a7cee399263e42ecb40f84682d27edd888b5ea9045b65a64735a97215aca185  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker/windows.rs
 997c24b50c55081e983a7b59bd9b5227e0d3939367de416ec50619f9029ff9e6  crates/provider-gateway/src/claude/manual/dispatch/tests.rs
 71395fa854a0df1c346f5a1a8c55e4c2e4096ddf8774db7f395d2d09c15f263f  crates/provider-gateway/src/claude/manual/host.rs
-214bda2fec6803e478b9c88c4d3b0fccb13a60985a3ea93b9278ecf4d2867898  crates/provider-gateway/src/claude/manual/journal.rs
+5f6718d5fe31ba22cc7b23e622a5bb955438884f7f4803810a520ba5801e3c5b  crates/provider-gateway/src/claude/manual/journal.rs
 72fb48956c144bef27eb81bc2620f8bdd71127011e6de6a2d5a3c7c774a54ba1  crates/provider-gateway/src/claude/manual/journal/lifecycle.rs
 46224f9630f4a3161c9f26bbe50294e20d35e2c9d5851a01457e67bc5eacac29  crates/provider-gateway/src/claude/manual/journal/record.rs
 da66df4254d17db5080c34e296181deaee8c6753c1a8fb6c79d041a87b159b10  crates/provider-gateway/src/claude/manual/linux_cgroup.rs
@@ -246,7 +246,7 @@ a8a79080874207adbe0fc367432dd9834cfa3df7c9421dafa3d46ddcc197fe5c  crates/provide
 726b31acd0872121f537551178a9dc19adede2cda1ec8c7d121cada92cf3ac19  crates/provider-gateway/src/claude/manual/live_surface/linux_pty.rs
 1a36b374280f0df660c5a7b45bcff14d7b32dd158a7cdb0345851f0fc60abc56  crates/provider-gateway/src/claude/manual/live_surface/local_panel.rs
 cc83eb4c42aeb2df1c90207f193fba31e7b9089c64bd785fb90fc0523a99e1ca  crates/provider-gateway/src/claude/manual/live_surface/screen.rs
-bec936d29ee7222ea6ab7973df1d107e58e20c4e5f6d6b0a1bdbef1ddd332f79  crates/provider-gateway/src/claude/manual/native.rs
+07ae47cfffd531fb5a45cd03cb82c1d5daef7a64b0f7818693198cd39e930837  crates/provider-gateway/src/claude/manual/native.rs
 9945f6d0a9601eabc0d70fbdc035d1cb4d7a0d7a52c16d6f7f2643099b4d6179  crates/provider-gateway/src/claude/manual/native/catalog.rs
 e4cf7f01c975bcbb9b807c60092c3fd5ef1c6d3c48261088796b82bdb31354a8  crates/provider-gateway/src/claude/manual/observed.rs
 94958b104aef2d735a6dcf837da49e46847dfa8b08abfcabe1bfad08bec78f1e  crates/provider-gateway/src/claude/manual/os_identity.rs
@@ -667,7 +667,7 @@ e1e0002bcd58d479ec8f904772a57d23fe48d8c7ad1d52bf81fe6fa2487a025a  docs/evidence/
 75b2a4d2ec913cf6ac78367ce520229757bb5bc504b7562da6788efc4a340283  docs/evidence/f14-claude-ipc-wire/external-launch-preview.md
 3765dbe3415f9282ef4c4ec260b147b9bb75237c9526f59db19d17df57b8757b  docs/evidence/f14-claude-ipc-wire/external-foreground-run.md
 fce13b4880abad387337b330350f15617bab24cb7e3c3f1c52c550e3940af23a  docs/evidence/f14-claude-ipc-wire/external-run-fence.md
-96e7f42ac1ef00ed71e05263dfef1c5db290bdb1fae841b4d1a005ac24f7cfaf  crates/provider-gateway/src/claude/manual/native/catalog/windows.rs
+e5eddb94943cc342ed32ac7d55c8e044d747978c2b92b9ce7328624bb73e961f  crates/provider-gateway/src/claude/manual/native/catalog/windows.rs
 017bb8163cc6612b155b9ad5e584e8bce3d78deda2c5a2d007a93df8a988b22c  docs/evidence/f14-claude-ipc-wire/windows-external-profile.md
 3756d32d309f20df8e5f9118075c97d29c3c5707ef23d1b5c4f40d7ef67c4554  docs/evidence/f14-claude-ipc-wire/cancellation-safe-owner-close.md
 b825d83700334b46c3331fbfabe3327afde0df7e2e86207c5699c1d271aa8fc2  crates/provider-gateway/src/claude/manual/native/catalog/windows/principal.rs
@@ -682,3 +682,4 @@ f6739d065b824b1469099867758a445a02d94ad874538df9a404a6ab0392678f  crates/provide
 504e470e1f74c9ed175fd9282b085293508318173f9401865548d3ed122a906b  docs/evidence/f14-claude-ipc-wire/windows-private-pipe-provision.md
 2cc1e0dff167822a9c12fd40277f70404b0fcfd9375bf46607ec9a01f2e2f8a6  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker/windows/broker.rs
 7533f1c257ad19dcc4b6d96f31e585421f3c730977b34345890d5d0ecd604e21  docs/evidence/f14-claude-ipc-wire/windows-pinned-human-broker.md
+15da9ef2936e063b05c50f78d79b003c152aed0c4740eb70d081fe61cabd41bb  docs/evidence/f14-claude-ipc-wire/windows-managed-selection.md

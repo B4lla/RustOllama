@@ -150,6 +150,11 @@ impl<A:Access> WindowsCatalog<A>{
             principal,
         })
     }
+    /// Check the real owner/ACL before opening the database or journal.
+    #[cfg(feature="claude-windows-acl-lab")]
+    pub fn check_store_before_open(root:&Path,access:&mut A,owner:&OwnerId)->Result<(),Error>{
+        store(access,root,owner)
+    }
     fn check(&mut self)->Result<(),Error>{
         #[cfg(feature="claude-windows-principal-lab")]
         self.principal.recheck()?;
@@ -183,7 +188,7 @@ impl<A:Access> WindowsCatalog<A>{
         private(&mut self.access,&p,&self.catalog.owner)?;
         self.check()?;
         self.catalog.register(p)?;
-        self.access.flush_store(self.catalog.journal.root())?;
+        if let Err(e)=self.access.flush_store(self.catalog.journal.root()){self.catalog.fault=true;return Err(e);}
         self.check()
     }
     /// Provision a genuinely new Windows profile below the private store.
@@ -234,16 +239,14 @@ impl<A:Access> WindowsCatalog<A>{
         self.check()?;
         let profile=Profile::new(key,&home,&config,&temp)?;
         self.catalog.register(profile)?;
-        // Windows Journal cannot itself establish directory durability.
-        // On uncertainty refuse success; never delete the new directories.
-        self.access.flush_store(&root)?;
+        if let Err(e)=self.access.flush_store(&root){self.catalog.fault=true;return Err(e);}
         self.check()
     }
     /// Forget registration only. Missing native paths do not prevent removal.
     pub fn remove(&mut self,id:AccountId)->Result<(),Error>{
         self.check()?;
         self.catalog.remove(&account(&self.catalog.owner,id)?)?;
-        self.access.flush_store(self.catalog.journal.root())?;
+        if let Err(e)=self.access.flush_store(self.catalog.journal.root()){self.catalog.fault=true;return Err(e);}
         self.check()
     }
     pub fn auth_report(&mut self,id:AccountId,raw:&[u8],exit:i32)->Result<status::Report,Error>{
@@ -336,6 +339,54 @@ impl<A:Access> WindowsCatalog<A>{
         // A shared Windows credential store is not isolated by environment
         // variables. The user must verify identity and billing in Claude.
         review.command().status().map_err(|_|Error::Io)
+    }
+}
+
+/// Read-only inventory retaining the selected store's native owner.
+#[cfg(feature="claude-windows-acl-lab")]
+pub struct ManagedInventory{
+    owner:OwnerId,profiles:super::Profiles,root:PathBuf,principal:principal::Principal,
+}
+#[cfg(feature="claude-windows-acl-lab")]
+impl ManagedInventory{
+    pub fn check(&self,key:&AccountKey)->Result<(),Error>{
+        self.principal.recheck()?;
+        if key.owner!=self.owner||key.provider.as_str()!="claude"{return Err(Error::Identity);}
+        acl::check_store(&self.principal,&self.root)?;
+        self.profiles.select(key)?;
+        self.principal.recheck()
+    }
+    pub fn status(&self)->Vec<ProfileStatus>{
+        self.profiles.values.iter().map(|p|ProfileStatus{account:p.account.clone(),
+            paths_available:self.check(&p.account).is_ok()}).collect()
+    }
+}
+#[cfg(feature="claude-windows-acl-lab")]
+impl<A:Access+Send+'static> WindowsCatalog<A>{
+    /// Move the catalog into a strict managed selection, retaining the
+    /// durable-store authority in the journal for its entire lifetime.
+    pub fn select_managed<B:super::Authority>(mut self,key:&AccountKey,scope:&crate::Scope,
+        authority:B,clock:impl FnMut()->Result<u64,Error>)
+        ->Result<(super::Selection<B>,ManagedInventory),Error>{
+        self.check()?;
+        if key.owner!=self.catalog.owner||scope.owner!=self.catalog.owner{return Err(Error::Identity);}
+        self.profile(key.account.clone())?;
+        self.catalog.profiles.require_windows_private(self.catalog.owner.clone());
+        let inventory=ManagedInventory{owner:self.catalog.owner.clone(),
+            profiles:self.catalog.profiles.clone(),root:self.catalog.journal.root().to_owned(),
+            principal:self.principal};
+        inventory.check(key)?;
+        let owner=inventory.owner.clone();
+        let access=std::sync::Mutex::new(self.access);
+        self.catalog.journal.require_windows_flush(move |root|{
+            let mut access=access.lock().map_err(|_|super::journal::Error::Io)?;
+            store(&mut *access,root,&owner).map_err(|_|super::journal::Error::Io)?;
+            access.flush_store(root).map_err(|_|super::journal::Error::Io)?;
+            store(&mut *access,root,&owner).map_err(|_|super::journal::Error::Io)
+        }).map_err(|_|Error::Uncertain)?;
+        let selection=self.catalog.select(key,scope,authority,clock)?;
+        inventory.check(key)?;
+        Ok((selection,inventory))
     }
 }
 
