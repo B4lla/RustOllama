@@ -89,6 +89,7 @@ impl Library{
         self.recheck(instance,host).await?;
         self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,&mut cancelled)?;
         let issued_ms=download_now()?;
+        let nonce=download::offline::library_pause_nonce(nonce,self.snapshot.binding.library,self.snapshot.revision)?;
         let review=self.store.preview_offline_pause(self.identity.owner,job,max,issued_ms,nonce,true,&mut cancelled)?;
         self.recheck(instance,host).await?;
         let now=download_now()?;
@@ -108,6 +109,7 @@ impl Library{
         if self.snapshot.revision!=expected_revision{return Err(Error::Stale);}
         self.recheck(instance,host).await?;
         self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,&mut cancelled)?;
+        let nonce=download::offline::library_pause_nonce(nonce,self.snapshot.binding.library,self.snapshot.revision)?;
         let review=self.store.preview_offline_pause(self.identity.owner,job,max,issued_ms,nonce,true,&mut cancelled)?;
         if review.fingerprint()!=confirmed{return Err(Error::Denied);}
         self.recheck(instance,host).await?;

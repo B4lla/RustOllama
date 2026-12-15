@@ -59,3 +59,30 @@ impl PauseReview{
         Ok(p)
     }
 }
+
+
+/// Domain-separated review nonce for a registered library. A review from
+/// another library or policy revision cannot be replayed as a new preview.
+/// The original operator nonce still must be fresh and nonzero.
+pub fn library_pause_nonce(nonce:Hash,library:Hash,revision:u64)->Result<Hash>{
+    if nonce==[0;32]||library==[0;32]||revision==0{return Err(Error::Denied);}
+    let mut h=Sha256::new();
+    h.update(b"f17-registered-library-pause-v1");
+    h.update(nonce);
+    h.update(library);
+    h.update(revision.to_le_bytes());
+    Ok(h.finalize().into())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn library_pause_nonce_binds_revision_and_library()->Result<()>{
+        let first=library_pause_nonce([1;32],[2;32],1)?;
+        assert_ne!(first,library_pause_nonce([1;32],[2;32],2)?);
+        assert_ne!(first,library_pause_nonce([1;32],[3;32],1)?);
+        assert!(library_pause_nonce([0;32],[2;32],1).is_err());
+        Ok(())
+    }
+}
