@@ -481,7 +481,7 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
     }
     pub(crate) fn review_feed(&self)->Result<(claude_observations::ReviewPublisher,claude_observations::ReviewFeed),Error>{
         if self.stopping(){return Err(Error::Unresolved);}
-        claude_observations::review_feed(self.binding.session(),self.binding.pin()).map_err(Error::Observation)
+        claude_observations::review_feed(self.binding.session(),self.binding.pin(),self.runtime_attempt().cloned()).map_err(Error::Observation)
     }
     pub(crate) fn account_id(&self) -> &str {
         self.binding.pin().verified().account.key.account.as_str()
