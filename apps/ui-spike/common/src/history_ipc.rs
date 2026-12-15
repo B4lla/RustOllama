@@ -625,7 +625,7 @@ impl Outbox{
     #[cfg(test)]
     pub(crate) fn test_running(chat:&str)->(Self,mpsc::SyncSender<Result<u64,Failure>>){
         let(tx,rx)=mpsc::sync_channel(1);
-        let frozen=Frozen{token:None,request:Request{version:history::VERSION,operation:Operation::Append as i32,
+        let frozen=Frozen{token:None,request:Request{version:history::VERSION,operation:Operation::AppendUser as i32,
             chat:chat.into(),message_id:"ui-test".into(),body:"frozen".into(),..Default::default()}};
         (Self{phase:Phase::Running(frozen,rx),..Self::default()},tx)
     }

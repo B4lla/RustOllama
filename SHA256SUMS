@@ -43,7 +43,7 @@ eab176d61792d789f7594faff40aa035e6d0fe65b8a99cdd0bad56e4071c00cf  apps/ui-spike/
 98afdc942e05f9f9d57bde6ebf102b7e7cf3ebbf2317bed2e14ba4bded5adb42  apps/ui-spike/common/src/explorer.rs
 36d4ad47b2cb3266bfb26fa10e02fded371ab494d2f26dc124f3b1e32a76be88  apps/ui-spike/common/src/git_capture.rs
 2922742c2f1ec2a4bfb28cec7554bc398afe0632c5041da688f5861c3fa43e29  apps/ui-spike/common/src/history_capture.rs
-ced9c27d2c4cf845059f781f81b1bc972d426c3e2feb5e392f2f6db38d574fe6  apps/ui-spike/common/src/history_ipc.rs
+080c7a6cb47235455a816d7fc1db5c40c405aa0c87595b0d7a2cdcd5022b5073  apps/ui-spike/common/src/history_ipc.rs
 46836dd241354f6e91e0a8884157b02efb0fe3c1e3b1a871ccc9fcf05d044ab6  apps/ui-spike/common/src/history_ipc/admin.rs
 79618b9f2a161268d653f1e70d2da0e0862e740590f90eca4423dfc7f6f5fc6c  apps/ui-spike/common/src/history_ipc/journal.rs
 cbcf5d8bf84aa9653ef8ca60242569057201e6c76b07d53cbab27db2ceb53d6a  apps/ui-spike/common/src/input.rs
