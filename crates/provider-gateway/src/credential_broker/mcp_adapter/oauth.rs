@@ -33,12 +33,16 @@ fn matches(op:&McpOperation,r:&Record)->bool{
 struct Consumer<'a,C>{stage:&'a Stage,clock:&'a C}
 impl<C:Clock> Custody for Consumer<'_,C>{
     fn stage(&mut self,op:&McpOperation,secret:&[u8],stop:StopObservation)->Result<(),()>{
-        let now=self.clock.now_ms().map_err(|_|())?;
-        if stop.stopped()||!matches(op,self.stage.record()){return Err(());}
-        self.stage.stage(secret,op.fingerprint(),now,
-            stop.deadline_ms().min(op.deadline_ms())).map_err(|_|())?;
-        if stop.stopped(){self.stage.clear();return Err(());}
-        Ok(())
+        let result=(||{
+            let now=self.clock.now_ms().map_err(|_|())?;
+            if stop.stopped()||!matches(op,self.stage.record()){return Err(());}
+            self.stage.stage(secret,op.fingerprint(),now,
+                stop.deadline_ms().min(op.deadline_ms())).map_err(|_|())?;
+            if stop.stopped(){return Err(());}
+            Ok(())
+        })();
+        if result.is_err(){self.stage.clear();}
+        result
     }
 }
 /// Host must supply genuinely fresh authenticated observations, not
@@ -103,20 +107,26 @@ pub async fn register<B:OsStore>(service:&mut Service<B>,clock:&impl Clock,
     observations:&mut impl Observations,op:McpOperation,access:Access,
     stage:Stage,route:RouteSlot,evidence:EvidenceId,nonce:[u8;32],confirmed:bool)
     ->Result<Registered,Error>{
-    let before=clock.now_ms()?;
-    if !confirmed||!matches(&op,stage.record())||!op.valid_access(&access,before){
-        return Err(Error::Recovery);
-    }
-    let live=observations.live(&access,before)?;
-    let now=clock.now_ms()?;
-    if now<before||now>=op.deadline_ms(){return Err(Error::Recovery);}
-    let ttl=op.deadline_ms()-now;
-    let review=service.review(now,access.clone(),&live,evidence,ttl).await?;
-    let before=clock.now_ms()?;
-    let live=observations.live(&access,before)?;
-    let now=clock.now_ms()?;
-    if now<before{return Err(Error::Recovery);}
-    let grant=service.issue(now,review,&live,nonce,confirmed,false).await?;
+    let admission=async{
+        let before=clock.now_ms()?;
+        if !confirmed||!matches(&op,stage.record())||!op.valid_access(&access,before){
+            return Err(Error::Recovery);
+        }
+        let live=observations.live(&access,before)?;
+        let now=clock.now_ms()?;
+        if now<before||now>=op.deadline_ms(){return Err(Error::Recovery);}
+        let ttl=op.deadline_ms()-now;
+        let review=service.review(now,access.clone(),&live,evidence,ttl).await?;
+        let before=clock.now_ms()?;
+        let live=observations.live(&access,before)?;
+        let now=clock.now_ms()?;
+        if now<before||now>=op.deadline_ms(){return Err(Error::Recovery);}
+        service.issue(now,review,&live,nonce,confirmed,false).await
+    }.await;
+    let grant=match admission{
+        Ok(grant)=>grant,
+        Err(e)=>{stage.clear();route.close();return Err(e);}
+    };
     let result=async{
         let before=clock.now_ms()?;
         let live=observations.live(&access,before)?;

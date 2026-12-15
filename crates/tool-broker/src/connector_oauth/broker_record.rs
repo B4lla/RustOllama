@@ -131,7 +131,10 @@ impl Stage{
     /// A mismatch retires the supplied staging attempt; no replacement.
     pub fn stage(&self,raw:&[u8],fingerprint:Hash,now:u64,deadline:u64)->Result<(),Error>{
         let mut slot=self.inner.try_borrow_mut().map_err(|_|Error::Denied)?;
-        if slot.is_some()||fingerprint==[0;32]||deadline<=now||deadline>self.record.expires
+        // A second staging attempt must never leave the old bearer
+        // available, even when the new request has the same fingerprint.
+        if slot.take().is_some(){return Err(Error::Denied);}
+        if fingerprint==[0;32]||deadline<=now||deadline>self.record.expires
             ||deadline-now>60_000{return Err(Error::Denied);}
         self.record.bearer(raw,now)?;
         let until=std::time::Instant::now().checked_add(std::time::Duration::from_millis(deadline-now)).ok_or(Error::Capacity)?;
@@ -217,11 +220,24 @@ mod tests{
         let (r,raw)=sealed();let stage=Stage::new(r,2).unwrap();
         stage.stage(&raw,[5;32],3,100).unwrap();
         assert!(stage.stage(&raw,[5;32],3,100).is_err());
-        assert!(stage.take([6;32],4,90).is_err());
         assert!(stage.take([5;32],4,90).is_err());
+        stage.stage(&raw,[6;32],4,100).unwrap();
+        assert!(stage.take([5;32],4,90).is_err());
+        assert!(stage.take([6;32],4,90).is_err());
         stage.stage(&raw,[7;32],5,100).unwrap();
         assert!(stage.take([7;32],6,90).is_ok());
         assert!(stage.take([7;32],7,90).is_err());
+    }
+    #[test]
+    fn rejected_restage_clears_previous_bytes_for_all_clones(){
+        let (r,raw)=sealed();let stage=Stage::new(r,2).unwrap();
+        let other=stage.clone();
+        stage.stage(&raw,[5;32],3,100).unwrap();
+        assert!(other.stage(&[],[0;32],4,4).is_err());
+        assert!(stage.take([5;32],4,90).is_err());
+        stage.stage(&raw,[6;32],5,100).unwrap();
+        other.clear();
+        assert!(stage.take([6;32],6,90).is_err());
     }
     #[test]
     fn deadline_cannot_extend_or_be_expired(){

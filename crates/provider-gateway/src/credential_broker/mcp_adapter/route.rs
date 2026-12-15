@@ -16,6 +16,9 @@ impl Slot {
     pub fn install(&self,flight:Flight,now:u64)->Result<(),Error>{
         let mut state=self.0.try_borrow_mut().map_err(|_|Error::Stale)?;
         if !matches!(&*state,State::Empty)||!flight.arm.matches(&flight.dispatch,&flight.operation,now){
+            // Retire any previously installed arm, never leave it usable
+            // after a conflicting admission. Drop requests registered stop.
+            *state=State::Closed;
             return Err(Error::Stale);
         }
         *state=State::Armed(Box::new(flight));Ok(())
@@ -25,11 +28,15 @@ impl Slot {
     pub fn take_terminal(&self,fingerprint:[u8;32])->Result<Flight,Error>{
         let mut state=self.0.try_borrow_mut().map_err(|_|Error::Stale)?;
         if !matches!(&*state,State::Returned(f) if f.operation.fingerprint()==fingerprint){
+            *state=State::Closed;
             return Err(Error::Stale);
         }
         match std::mem::replace(&mut *state,State::Empty){
             State::Returned(f)=>Ok(*f),_=>Err(Error::Stale)
         }
+    }
+    fn closed(&self)->bool{
+        self.0.try_borrow().map(|state|matches!(&*state,State::Closed)).unwrap_or(true)
     }
     pub fn close(&self){
         if let Ok(mut state)=self.0.try_borrow_mut(){*state=State::Closed;}
@@ -48,11 +55,12 @@ impl<S:SdkSession,C:Clock> Route<S,C>{
 }
 impl<S:SdkSession,C:Clock> SdkSession for Route<S,C>{
     fn live(&self)->Result<Session,Error>{
-        if self.closed{Err(Error::Closed)}else{self.sdk.live()}
+        if self.closed||self.slot.closed(){Err(Error::Closed)}else{self.sdk.live()}
     }
     fn call_once(&mut self,call:Call<'_>)->Result<Reply,Error>{
         let id=call.request_id;
         if self.closed{return Err(Error::Closed);}
+        if self.slot.closed(){return Err(self.fail(id));}
         let selected={
             let mut state=self.slot.0.try_borrow_mut().map_err(|_|Error::Stale)?;
             match std::mem::replace(&mut *state,State::Running){
@@ -76,3 +84,16 @@ impl<S:SdkSession,C:Clock> SdkSession for Route<S,C>{
     fn quarantine(&mut self,id:[u8;32]){let _=self.fail(id);}
 }
 impl<S,C> Drop for Route<S,C>{fn drop(&mut self){self.slot.close();}}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn invalid_terminal_retires_shared_route(){
+        let slot=Slot::new();let clone=slot.clone();
+        assert!(!slot.closed());
+        assert!(slot.take_terminal([1;32]).is_err());
+        assert!(clone.closed());
+        assert!(clone.take_terminal([1;32]).is_err());
+    }
+}

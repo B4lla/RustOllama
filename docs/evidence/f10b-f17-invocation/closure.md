@@ -51,3 +51,7 @@ Corrección de regresiones: el historial usa sequence INTEGER PRIMARY KEY AUTOIN
 ## Diagnóstico CI independiente
 
 Diagnóstico CI separado, limitado al push de feature/f10b-f17-tool-invocation: Rust 1.85.1, resolución candidata en checkout efímero, contrato SQLite, tests/clippy ai-tool-broker y artefacto Cargo.lock no revisado (7 días), permisos contents:read y sin push. No reemplaza .github/workflows/ci.yml, no cuenta como aceptación, no se modifica lockfile del repo. Resultado aún no observado; retirar workflow diagnóstico antes de integrar si no se adopta. Revisar resolución, seguridad, licencia y MSRV de todo workspace antes de aprobar el lockfile.
+
+## Cierre de staging y registro F18
+
+El staging temporal borra el bearer anterior ante cualquier segundo intento, incluso con fingerprint idéntico o argumentos inválidos; los clones comparten la retirada. El consumidor F18 limpia staging ante fallo de reloj, binding o stop; la admisión inicial fallida retira también la ruta, y vuelve a comprobar deadline antes de issue. El slot del router se cierra ante instalación conflictiva o terminal no correlacionado, y deja de anunciar sesión viva; no se reconstruye un arm. Dos regresiones escritas y una ampliada, no ejecutadas. Sin nuevo mecanismo de custodia, dependencias, migraciones ni llamada externa. No equivale a cancelación física remota, renovación, identidad de host o aceptación de producto.
