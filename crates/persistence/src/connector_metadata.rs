@@ -85,6 +85,43 @@ impl Instance {
         if changed!=1{return Err(StoreError::ExtensionTransition);}
         tx.commit().await?;Ok(())
     }
+    /// Verify that the exact historical F01 account was revoked and that
+    /// its credential reference is no longer live anywhere in the owner.
+    /// The historical binding, NOT connector_call_current (which hides
+    /// revoked accounts), is used to detect unresolved effects.
+    pub async fn connector_cleanup_ready(&self,uid:u32,scope:&PreferenceScope,
+        k:&ConnectorAccountKey,expected_owner:&OwnerId,expected_ref:&str,now:u64)->Result<()> {
+        if !key_ok(k)||!valid_id(expected_ref)||matches!(scope,PreferenceScope::Session(_)){
+            return Err(StoreError::ExtensionTransition);
+        }
+        let mut tx=self.pool.begin().await?;
+        let owner_id=owner(&mut tx,uid,scope).await?;
+        if owner_id!=expected_owner.as_str(){return Err(StoreError::OwnerBinding);}
+        let (kind,scope_id)=scope.parts();
+        // A retired extension can still own historical credentials.
+        let exact:i64=sqlx::query_scalar("SELECT EXISTS(
+            SELECT 1 FROM connector_account a JOIN extension_installation x USING(owner_id,installation_id)
+            WHERE a.owner_id=? AND a.installation_id=? AND a.account_id=? AND a.epoch=?
+            AND a.credential_ref=? AND a.revoked_ms IS NOT NULL AND a.revoked_ms<=?
+            AND x.scope_kind=? AND x.scope_id=?)")
+            .bind(&owner_id).bind(&k.installation).bind(&k.account).bind(int(k.epoch)?)
+            .bind(expected_ref).bind(int(now)?).bind(kind).bind(scope_id)
+            .fetch_one(&mut *tx).await?;
+        if exact!=1{return Err(StoreError::ExtensionTransition);}
+        let active:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM connector_account
+            WHERE owner_id=? AND credential_ref=? AND revoked_ms IS NULL)")
+            .bind(&owner_id).bind(expected_ref).fetch_one(&mut *tx).await?;
+        let unresolved:i64=sqlx::query_scalar("SELECT EXISTS(
+            SELECT 1 FROM tool_call_intent i JOIN tool_call_status s USING(owner_id,call_id)
+            LEFT JOIN connector_call_binding b USING(owner_id,call_id)
+            LEFT JOIN connector_account a ON a.owner_id=b.owner_id AND a.installation_id=b.installation_id
+                AND a.account_id=b.account_id AND a.epoch=b.epoch
+            WHERE i.owner_id=? AND s.state IN ('pending','dispatch_intent','unknown')
+            AND (a.credential_ref=? OR (i.account_epoch IS NOT NULL AND b.call_id IS NULL)))")
+            .bind(&owner_id).bind(expected_ref).fetch_one(&mut *tx).await?;
+        if active!=0||unresolved!=0{return Err(StoreError::AuthorityTransition);}
+        tx.commit().await?;Ok(())
+    }
     pub async fn revoke_connector_account(&mut self,uid:u32,scope:&PreferenceScope,k:&ConnectorAccountKey,now:u64)->Result<()> {
         if !key_ok(k) {return Err(StoreError::ExtensionTransition);}
         let mut tx=self.pool.begin().await?;

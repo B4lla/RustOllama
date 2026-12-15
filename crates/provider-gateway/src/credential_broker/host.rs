@@ -250,6 +250,9 @@ impl<B: OsStore> Service<B> {
         account: &AccountKey,
     ) -> Result<AccountCleanup, Error> {
         let inventory = self.account_inventory(now, account, 0).await?;
+        // A terminal/stop registration can outlive the durable dispatch.
+        // Do not remove any credential until that exact registration closes.
+        self.require_idle_registry()?;
         if !inventory.revoked || self.broker.dispatch_held() || self.vault.pending().is_some() {
             return Err(JournalError::Busy.into());
         }

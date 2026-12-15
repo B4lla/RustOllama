@@ -269,3 +269,83 @@ impl<B:OsStore> Runtime<B>{
         Ok(McpRevocation{stopped_grants})
     }
 }
+
+
+/// Linear second review after local revocation. No token material; the
+/// existing F18 plan binds the vault and broker revisions. Not serializable.
+#[cfg(feature="credential-mcp-oauth")]
+pub struct McpCleanup {
+    uid:u32,
+    scope:ai_persistence::PreferenceScope,
+    key:ai_persistence::ConnectorAccountKey,
+    credential:ai_provider_gateway::credential_broker::CredentialRef,
+    plan:host::AccountCleanup,
+    reviewed_ms:u64,
+    until:std::time::Instant,
+}
+#[cfg(feature="credential-mcp-oauth")]
+impl McpCleanup {
+    pub fn slots(&self)->&[ai_provider_gateway::credential_vault::Slot]{self.plan.slots()}
+}
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore> Runtime<B>{
+    /// Explicit second review of the original local OAuth slot. Reuses
+    /// F18 account cleanup, but never expands an exact connector removal
+    /// into other purposes or credential generations. Multiple slots
+    /// require the existing principal-wide operator cleanup workflow.
+    pub async fn plan_oauth_mcp_cleanup(&self,uid:u32,scope:&ai_persistence::PreferenceScope,
+        key:&ai_persistence::ConnectorAccountKey,
+        credential:&ai_provider_gateway::credential_broker::CredentialRef,
+        clock:&impl host::Clock)->std::result::Result<McpCleanup,McpRevocationError>{
+        use ai_provider_gateway::{credential_broker::Service as PurposeService,credential_vault::Purpose};
+        use crate::connector_dispatch_backend::credential_ref;
+        use McpRevocationError as E;
+        if credential.service!=PurposeService::Connector||credential.id==[0;32]||credential.generation==0{
+            return Err(E::Denied);
+        }
+        let before=clock.now_ms().map_err(E::Authority)?;
+        let service=&mut *self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<before{return Err(E::Denied);}
+        self.instance.connector_cleanup_ready(uid,scope,key,&credential.account.owner,
+            &credential_ref(credential),now).await.map_err(E::Storage)?;
+        let inventory=service.account_inventory(now,&credential.account,0).await.map_err(E::Authority)?;
+        let exact=|slot:&ai_provider_gateway::credential_vault::Slot|slot.locator==credential.id
+            &&slot.generation==credential.generation&&slot.account==credential.account
+            &&slot.purpose==Purpose::Connector;
+        if !inventory.revoked||!inventory.slots.iter().any(|status|exact(&status.slot)){
+            return Err(E::Denied);
+        }
+        let plan=service.plan_account_cleanup(now,&credential.account).await.map_err(E::Authority)?;
+        if plan.slots().iter().any(|slot|!exact(slot)){return Err(E::Denied);}
+        let reviewed_ms=clock.now_ms().map_err(E::Authority)?;
+        if reviewed_ms<now{return Err(E::Denied);}
+        let until=std::time::Instant::now().checked_add(std::time::Duration::from_secs(60)).ok_or(E::Denied)?;
+        Ok(McpCleanup{uid,scope:scope.clone(),key:key.clone(),credential:credential.clone(),
+            plan,reviewed_ms,until})
+    }
+
+    /// The same authenticated UID must confirm the linear plan. Recheck
+    /// F01's historical reference, pending effects and F18 CAS while
+    /// holding the canonical service lock. No remote OAuth operation,
+    /// automatic retry or rollback. The F18 vault records and verifies
+    /// physical deletion; a partial/uncertain result stays revoked.
+    pub async fn cleanup_oauth_mcp_account(&self,uid:u32,review:McpCleanup,
+        clock:&impl host::Clock,confirmed:bool)->std::result::Result<usize,McpRevocationError>{
+        use crate::connector_dispatch_backend::credential_ref;
+        use McpRevocationError as E;
+        if !confirmed||uid!=review.uid||std::time::Instant::now()>=review.until{return Err(E::Denied);}
+        let service=&mut *self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<review.reviewed_ms||now-review.reviewed_ms>=60_000||std::time::Instant::now()>=review.until{
+            return Err(E::Denied);
+        }
+        self.instance.connector_cleanup_ready(uid,&review.scope,&review.key,&review.credential.account.owner,
+            &credential_ref(&review.credential),now).await.map_err(E::Storage)?;
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<now||at-review.reviewed_ms>=60_000||std::time::Instant::now()>=review.until{
+            return Err(E::Denied);
+        }
+        service.cleanup_account(at,review.plan,true).await.map_err(E::Authority)
+    }
+}
