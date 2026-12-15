@@ -621,6 +621,51 @@ pub mod mcp_sessions {
             Ok(output)
         }
 
+        /// Persistent route: compare the full sealed selection before
+        /// dispatch and again before releasing the reviewed result.
+        /// Host must serialize external authority/account changes with
+        /// dispatch; the DB comparison alone is not a network fence.
+        pub async fn invoke_read_persisted<C,F>(
+            &mut self,db:&Instance,uid:u32,scope:&saved::SessionScope,
+            manager:&mut ConnectorManager,book:&mut Book,
+            target:&Target,discovery:&Discovery,exposure:Exposure,
+            arguments_json:&str,deadline:u64,cancel:F,
+        )->Result<mcp_call::Output,Error>
+        where A:CallAuthority,C:Future<Output=()>,F:FnMut()->C{
+            self.check_target(target)?;
+            let binding=self.host.binding;
+            if binding.scope.conversation.as_ref()!=Some(&scope.conversation)
+                ||binding.scope.workspace!=scope.workspace||binding.scope.project!=scope.project{
+                return Err(Error::Denied);
+            }
+            let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
+            let digest=discovery.snapshot().digest();
+            let catalog=saved::Catalog{installation:binding.connector.clone(),account:binding.account.clone(),
+                epoch:binding.account_epoch,digest,manifest:binding.manifest};
+            let mut fence=SelectionFence{manager,key:target.binding.key.clone(),armed:true};
+            let prior=db.read_remote_tool_preferences(uid,binding.scope.owner.as_str(),scope,&catalog,now)
+                .await.map_err(|_|Error::Stale)?;
+            let deadline=deadline.min(prior.expires_ms);
+            let (_,live)=self.selections(fence.manager,book,target)?;
+            let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
+            if !exact_saved_modes(&prior,&live.tools)
+                ||fence.manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?!=digest{
+                return Err(Error::Stale);
+            }
+            let output=self.invoke_read(fence.manager,book,target,discovery,exposure,arguments_json,deadline,cancel).await?;
+            let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
+            let after=db.read_remote_tool_preferences(uid,binding.scope.owner.as_str(),scope,&catalog,now)
+                .await.map_err(|_|Error::Stale)?;
+            let (_,live)=self.selections(fence.manager,book,target)?;
+            let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
+            if after!=prior||!exact_saved_modes(&after,&live.tools)
+                ||fence.manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?!=digest{
+                return Err(Error::Stale);
+            }
+            fence.armed=false;
+            Ok(output)
+        }
+
         /// Explicit retirement of the exact stateful session and its local
         /// credential. The caller must journal intent before invoking this
         /// operation and reconcile uncertain outcomes; no remote OAuth logout.
