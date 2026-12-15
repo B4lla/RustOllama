@@ -598,9 +598,18 @@ impl ClaudeRuntimeClient {
             snapshot: crate::claude_runtime::ClientSnapshot::new(session, account)?,
         })
     }
+    pub fn new_for_conversation(dir:&Path,session:String,account:String,conversation:String)->Result<Self,ControlError>{
+        Ok(Self{directory:checked_directory(dir)?,
+            snapshot:crate::claude_runtime::ClientSnapshot::new_for_conversation(session,account,conversation)?})
+    }
     pub fn select(&mut self, session: String, account: String) -> Result<(), ControlError> {
         self.snapshot.clear();
         self.snapshot = crate::claude_runtime::ClientSnapshot::new(session, account)?;
+        Ok(())
+    }
+    pub fn select_for_conversation(&mut self,session:String,account:String,conversation:String)->Result<(),ControlError>{
+        self.snapshot.clear();
+        self.snapshot=crate::claude_runtime::ClientSnapshot::new_for_conversation(session,account,conversation)?;
         Ok(())
     }
     pub fn disconnect(&mut self) {
