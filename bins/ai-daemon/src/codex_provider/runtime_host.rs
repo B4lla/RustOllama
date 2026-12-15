@@ -97,6 +97,26 @@ pub struct HostedRuntime<'a> {
     worker: Option<pg::lifecycle::WorkerId>,
 }
 impl<'a> HostedRuntime<'a> {
+    /// Change the lifetime of the attachment plan storage only when
+    /// there is no attachment controller to carry borrowed fragments.
+    /// Preserve the listener, history, revision and worker exactly.
+    pub fn rebind_attachment_storage<'b>(self)->Result<HostedRuntime<'b>,Self>{
+        if self.mode()==Mode::Attachments{return Err(self);}
+        let Self{listener,history,controller,expected,reconcile,published_terminal,closed,worker}=self;
+        let controller=match controller{
+            Controller::Active(e)=>Controller::Active(e),
+            Controller::Maintenance(e)=>Controller::Maintenance(e),
+            #[cfg(not(feature="codex-attachment-service"))]
+            Controller::Marker(_)=>Controller::Marker(std::marker::PhantomData),
+            #[cfg(feature="codex-attachment-service")]
+            Controller::Attachments(e)=>return Err(Self{
+                listener,history,controller:Controller::Attachments(e),expected,
+                reconcile,published_terminal,closed,worker,
+            }),
+        };
+        Ok(HostedRuntime{listener,history,controller,expected,reconcile,published_terminal,closed,worker})
+    }
+
     /// Bind under the existing instance lease, not an arbitrary supplied
     /// directory. A random nonzero initial revision fences a previous
     /// local endpoint lifetime; subsequent transitions never reset it.
