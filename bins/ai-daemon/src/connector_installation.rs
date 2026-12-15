@@ -51,6 +51,15 @@ pub trait Authority {
     async fn stage_manifest(
         &mut self, _scope: &Scope, _stage: &ManifestStage, _now: u64, _deadline: u64,
     ) -> Result<Vec<u8>, Error> { Err(Error::JournalUnavailable) }
+    /// Mandatory restrictive barrier before activation/retirement. The
+    /// host must drain all in-flight connector effects (including other
+    /// conversations and provider-broker handles), retain exact OS locators,
+    /// quarantine durable custody, and keep the fence through commit.
+    /// Even a fresh install needs evidence that no residual effects remain.
+    /// Missing integration fails closed, not "no accounts".
+    async fn fence_credentials(
+        &mut self,_scope:&Scope,_plan:&Plan,_now:u64,_deadline:u64,
+    )->Result<(),Error>{Err(Error::JournalUnavailable)}
     async fn commit(
         &mut self, scope: &Scope, plan: &Plan, now: u64, deadline: u64,
     ) -> Result<Committed, Error>;
@@ -285,6 +294,10 @@ async fn change_remote_inner(
     book.invalidate_connector(manager, &key.id, now, true).map_err(|_| Error::Denied)?;
     let result = async {
         let now = time.now(authority, scope, effective.revision)?;
+        tokio::time::timeout_at(time.until(now)?,authority.fence_credentials(scope,&plan,now,deadline))
+            .await.map_err(|_|Error::ReconciliationRequired)??;
+        let now = time.now(authority, scope, effective.revision)?;
+        catalog.check_authorized_remote(scope,&authorized,manager,now).map_err(Error::Catalog)?;
         let committed = tokio::time::timeout_at(time.until(now)?,
             authority.commit(scope, &plan, now, deadline))
             .await.map_err(|_| Error::ReconciliationRequired)??;

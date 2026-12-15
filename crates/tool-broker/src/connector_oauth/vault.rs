@@ -19,6 +19,11 @@ fn slot(b:&Binding)->Hash{
         b.scope.conversation.as_ref().map_or("",|c|c.as_str()),&b.connector,&b.account]{field(&mut h,s.as_bytes());}
     h.finalize().into()
 }
+/// Stable custody journal slot derived from an exact authenticated binding.
+    /// Does not expose a locator or authorize reading a credential.
+pub fn custody_slot(b:&Binding)->Result<Hash>{
+    if !b.valid(){return Err(Error::Denied);}Ok(slot(b))
+}
 /// Journal metadata only. Never a token, authorization or proof of OS
 /// presence. Restoring this from storage requires authenticated host state.
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]

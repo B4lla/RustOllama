@@ -2,7 +2,7 @@
 //! No new store, automatic login, token export or IPC endpoint. The caller
 //! must hold the OS principal and account fence throughout the operation.
 use crate::operational_policy::Effective;
-use ai_persistence::{Instance,connector_vault_journal as store};
+use ai_persistence::{Instance,PreferenceScope,connector_vault_journal as store};
 use ai_tool_broker::{
     Action, Approval, Decision, Request,
     connector_oauth::{Binding, Metadata, custody::{Book,View}, vault::{self,Plan,Reference,Vault}},
@@ -41,6 +41,23 @@ fn intent(i:vault::JournalIntent)->store::Intent{
         },issued_ms:i.issued_ms,deadline_ms:i.deadline_ms,token_expires_ms:i.token_expires_ms}
 }
 
+/// Restrict parked credentials for a connector transition across all
+/// affected conversations in the exact installation scope. The host must
+/// enumerate every retained binding and drain OS/network/provider effects.
+/// A missing binding cannot be inferred from a hash. No OS deletion occurs.
+pub async fn fence_installation_slots(db:&mut Instance,uid:u32,scope:&ai_tool_broker::Scope,
+    connector:&str,bindings:&[Binding],now:u64,host_quiescent:bool)->Result<usize,Error>{
+    if !host_quiescent||scope.conversation.is_none()||now==0||bindings.len()>4096{return Err(Error::Denied);}
+    let mut slots=std::collections::BTreeSet::new();
+    for b in bindings{
+        if b.scope.owner!=scope.owner||b.scope.workspace!=scope.workspace||b.scope.project!=scope.project
+            ||b.scope.conversation.is_none()||b.connector!=connector{return Err(Error::Denied);}
+        slots.insert(vault::custody_slot(b).map_err(Error::Vault)?);
+    }
+    db.invalidate_vault_slots(uid,Some(scope.owner.as_str()),&slots.into_iter().collect::<Vec<_>>(),now,true)
+        .await.map_err(Error::Journal)
+}
+
 pub struct Context<'a,A>{
     db:&'a mut Instance,
     uid:u32,
@@ -68,9 +85,25 @@ impl<'a,A:Authority> Context<'a,A>{
         }
         self.clock.sample(self.authority,self.binding,self.effective.revision)
     }
+    async fn require_active_manifest(&mut self)->Result<(),Error>{
+        self.current().await?;
+        let scope=&self.binding.scope;
+        let preference=match &scope.project{
+            Some(id)=>PreferenceScope::Project(id.clone()),
+            None=>PreferenceScope::Workspace(scope.workspace.clone()),
+        };
+        let head=self.db.remote_installation_head(self.uid,scope.owner.as_str(),&preference,&self.binding.connector)
+            .await.map_err(|_|Error::Denied)?;
+        if !head.is_some_and(|h|!h.retired&&h.active.is_some_and(|r|r.manifest_hash==self.binding.manifest)){
+            self.clock.blocked=true;return Err(Error::Denied);
+        }
+        self.current().await?;
+        Ok(())
+    }
     async fn authorize(&mut self,plan:Plan,expected:u64,description:&str)
         ->Result<(vault::Permit,store::Fence,u64),Error>{
         let i=intent(plan.journal_intent());
+        if i.operation!=store::Operation::Erase{self.require_active_manifest().await?;}
         let deadline=self.clock.deadline.min(i.deadline_ms);
         let now=self.current().await?;
         if now>=deadline||plan.request().scope!=self.binding.scope
@@ -89,6 +122,7 @@ impl<'a,A:Authority> Context<'a,A>{
         if now>=deadline{return Err(Error::Expired);}
         let fence=self.db.begin_vault_custody(self.uid,i,expected,now,true).await.map_err(Error::Journal)?;
         let dispatch=async{
+            if i.operation!=store::Operation::Erase{self.require_active_manifest().await?;}
             let now=self.current().await?;
             if !self.db.vault_fence_live(self.uid,&fence,&i,now,true).await.map_err(Error::Journal)?{
                 return Err(Error::Reconcile);
@@ -122,6 +156,8 @@ impl<'a,A:Authority> Context<'a,A>{
     pub async fn park(&mut self,manager:&mut ConnectorManager,book:&mut Book,vault:&mut Vault)
         ->Result<Reference,Error>{
         let now=self.current().await?;
+        self.require_active_manifest().await?;
+        let now=self.current().await?.max(now);
         let plan=book.preview_park(manager,self.binding,now,true).map_err(Error::Vault)?;
         let (permit,fence,at)=self.authorize(plan,0,"Store the reviewed account in the private OS credential store").await?;
         let result=book.stage_park(manager,self.binding,vault,permit,at);
@@ -134,10 +170,14 @@ impl<'a,A:Authority> Context<'a,A>{
     pub async fn resume(&mut self,manager:&mut ConnectorManager,book:&mut Book,vault:&mut Vault,
         metadata:&Metadata,reference:Reference,expected:u64)->Result<View,Error>{
         let now=self.current().await?;
+        self.require_active_manifest().await?;
+        let now=self.current().await?.max(now);
         let plan=Plan::take(self.binding,metadata,reference,now,true).map_err(Error::Vault)?;
         let (permit,fence,at)=self.authorize(plan,expected,"Resume the exact reviewed parked account").await?;
         let result=book.stage_resume_parked(manager,self.binding,metadata,vault,permit,at);
         let now=self.settle(fence,result.is_ok(),store::State::Retired).await?;
+        self.require_active_manifest().await?;
+        let now=self.current().await?.max(now);
         book.finish_staged_resume(manager,self.binding,result.map_err(Error::Vault)?,now,true).map_err(Error::Vault)
     }
 

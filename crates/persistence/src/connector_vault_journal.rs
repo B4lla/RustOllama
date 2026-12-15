@@ -181,12 +181,27 @@ impl Instance{
     /// Manifest/policy/owner invalidation after host has withdrawn tools
     /// and drained effects. Do not lose locator; only Erase can follow.
     pub async fn invalidate_vault_slot(&mut self,uid:u32,slot:Hash,now:u64,host_quiescent:bool)->Result<usize>{
-        if !host_quiescent||slot==[0;32]{return Err(Error::Denied);}
+        self.invalidate_vault_slots(uid,None,&[slot],now,host_quiescent).await
+    }
+    /// Atomic restrictive transition for exact host-resolved stable slots.
+    /// The caller must establish complete account inventory and quiescence;
+    /// this function cannot discover bindings from opaque slot hashes.
+    /// No locator is erased and no pending OS effect is acknowledged.
+    pub async fn invalidate_vault_slots(&mut self,uid:u32,expected_owner:Option<&str>,slots:&[Hash],
+        now:u64,host_quiescent:bool)->Result<usize>{
+        if !host_quiescent||now==0||slots.len()>MAX_ROWS{return Err(Error::Denied);}
+        let unique:std::collections::BTreeSet<_>=slots.iter().copied().collect();
+        if unique.len()!=slots.len()||unique.contains(&[0;32]){return Err(Error::Invalid);}
         int(now)?;let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid).await?;
+        if expected_owner.is_some_and(|id|id!=owner){return Err(Error::Denied);}
         let items=rows(&mut tx,&owner).await?;let mut count=0;
-        for x in items.iter().filter(|x|x.slot==slot&&(x.state.pending()||x.state==State::Parked)){
+        for x in items.iter().filter(|x|unique.contains(&x.slot)&&(x.state.pending()||x.state==State::Parked)){
             if now<x.observed_ms{return Err(Error::Stale);}
             transition(&mut tx,&owner,x,State::Uncertain,now).await?;count+=1;
+        }
+        let current=rows(&mut tx,&owner).await?;
+        if current.iter().any(|x|unique.contains(&x.slot)&&(x.state.pending()||x.state==State::Parked)){
+            return Err(Error::Stale);
         }
         tx.commit().await?;Ok(count)
     }
