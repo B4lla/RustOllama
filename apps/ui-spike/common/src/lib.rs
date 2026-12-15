@@ -515,6 +515,7 @@ impl Model {
     pub fn diagnostic_lines(&self) -> Vec<String> {
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
         lines.extend(self.service_review.lines(self.display.panel,self.locale()));
+        if self.display.panel==Panel::Chat&&self.service_review.offline_chat_configured()&&self.composer.has_draft(){lines.push(self.text(Text::OfflineChatDraftBlocked).into());}
         #[cfg(all(target_os="linux",feature="offline-db"))]
         if self.display.panel==Panel::Chat&&!self.service_review.message_confirmation_matches(self.composer.revision(),self.composer.body_text(),self.composer.confirming()){
             lines.push(self.text(Text::OfflineDraftChanged).into());
@@ -531,6 +532,7 @@ impl Model {
         controls.extend(self.service_review.controls(self.display.panel));
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
+            if self.composer.has_draft(){for control in &mut controls{if let Some(Action::ServiceReview{panel,command,..})=control.action{if self.service_review.changes_chat_scope(panel,command){control.action=None;}}}}
             if let Some(binding)=self.service_review.file_binding(self.display.panel){
                 if !self.can_activate_file_binding(binding){
                     for control in &mut controls{if control.id=="offline-activate-files"{control.action=None;}}
@@ -704,6 +706,10 @@ impl Model {
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
+                if self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command){return false;}
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                let before_chat=self.service_review.selected_chat_id();
+                #[cfg(all(target_os="linux",feature="offline-db"))]
                 if command==ServiceReviewCommand::ActivateFiles{
                     let Some(binding)=self.service_review.file_binding(panel)else{return false;};
                     if !self.can_activate_file_binding(binding){return false;}
@@ -750,6 +756,8 @@ impl Model {
                 let (changed,notice)=self.service_review.apply(panel,revision,command);
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 if let Some(saved)=self.service_review.take_saved_draft(){let _=self.composer.clear_saved(saved);}
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if before_chat!=self.service_review.selected_chat_id(){self.composer.reset_chat_scope();}
                 if let Some(n)=notice{self.notify(panel,match n{
                     service_review::Notice::Failed=>notifications::Kind::ServiceReviewFailed,
                     service_review::Notice::MetadataChanged=>notifications::Kind::ServiceMetadataChanged,
@@ -1246,6 +1254,12 @@ impl Model {
         } else {
             let tabs = &self.tabs;
             self.source_indexes.retain(|(source, _)| tabs.get(*source).is_some());
+        }
+        if panel==Panel::Chat&&self.service_review.offline_chat_configured(){
+            // Offline history has its own verified rows and controls. Do not load
+            // or display fixture messages, even if the fixture file is available.
+            self.reads.cancel();self.chat=None;self.diff=None;self.terminal_index=None;
+            self.display=Display::empty(Panel::Chat,0);return;
         }
         if self.background_reads && panel == Panel::Source {
             self.update_source_background(start, refresh);
