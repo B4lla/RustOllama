@@ -934,6 +934,33 @@ mod tests {
         assert_eq!(c.accounts().unwrap(), vec![key("second")]);
         assert!(root.join("first/config").is_dir());
     }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn external_preparation_retains_exact_catalog_lease_without_spawning(){
+        use std::os::unix::fs::PermissionsExt;
+        use super::super::external::{Mode,PreparedRun};
+        let d=root();
+        let base=fs::canonicalize(d.path()).unwrap();
+        let binary_dir=root();
+        let binary=fs::canonicalize(binary_dir.path()).unwrap().join("claude-fixture");
+        fs::write(&binary,b"fixture").unwrap();
+        fs::set_permissions(&binary,fs::Permissions::from_mode(0o700)).unwrap();
+        let workspace_dir=root();
+        let workspace=fs::canonicalize(workspace_dir.path()).unwrap();
+        let mut catalog=Catalog::open(Journal::open(&base).unwrap(),owner()).unwrap();
+        catalog.register(profile(&base,"first")).unwrap();
+        for path in [base.join("first"),base.join("first/config"),base.join("first/temp")]{
+            fs::set_permissions(path,fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let prepared=PreparedRun::new(catalog,key("first"),&binary,&workspace,Mode::AuthLogin).unwrap();
+        assert_eq!(prepared.mode(),Mode::AuthLogin);
+        assert_eq!(prepared.sha256_hex().len(),64);
+        assert!(Journal::open(&base).is_err());
+        assert!(!base.join(EXTERNAL).exists());
+        drop(prepared);
+        let catalog=Catalog::open(Journal::open(&base).unwrap(),owner()).unwrap();
+        assert_eq!(catalog.accounts().unwrap(),vec![key("first")]);
+    }
     #[test]
     fn foreign_owner_and_duplicate_profiles_are_rejected() {
         let d = root();
