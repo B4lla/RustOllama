@@ -22,6 +22,52 @@ use tokio::{sync::watch, task::JoinHandle};
 /// Opt-in, reviewed Linux cgroup v2 process-tree ownership.
 #[cfg(target_os = "linux")]
 pub mod linux_tree;
+/// Opt-in Windows Job Object ownership, using the same safe wrapper as F13.
+#[cfg(all(windows, feature = "windows-process-tree"))]
+pub mod windows_tree;
+
+// Platform facade: consumers use one physical task/report API, without
+// falling back to an uncontained DirectChild on unsupported targets.
+#[cfg(target_os = "linux")]
+pub use linux_tree::{Review as TreeReview, TreeTask as ContainedTask};
+#[cfg(all(windows, feature = "windows-process-tree"))]
+pub use windows_tree::{Review as TreeReview, TreeTask as ContainedTask};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeObservation {
+    Exited(ExitStatus),
+    Stopped(StopReason),
+    GateFailed,
+    WaitFailed,
+    TaskLost,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupCleanup {
+    /// Observed empty, without a group kill being needed.
+    Empty,
+    /// Group termination requested; then observed empty.
+    Terminated,
+    /// Windows kill-on-last-close requested; emptiness was not observed.
+    TerminationRequested,
+    Unconfirmed,
+}
+/// Physical evidence only: neither empty nor terminated is provider-side
+/// reconciliation, credential revocation or a broker Terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+    pub observation: TreeObservation,
+    pub child: Cleanup,
+    pub group: GroupCleanup,
+}
+
+impl Report {
+    /// Positive evidence of process-tree cleanup only. Never sufficient
+    /// on its own for effects_resolved or permission/credential cleanup.
+    pub fn tree_empty(&self) -> bool {
+        matches!(self.child, Cleanup::Reaped(_))
+            && matches!(self.group, GroupCleanup::Empty | GroupCleanup::Terminated)
+    }
+}
 
 const MAX_ARGS: usize = 128;
 const MAX_ARG_BYTES: usize = 8192;

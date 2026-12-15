@@ -242,30 +242,7 @@ impl Drop for Group {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TreeObservation {
-    Exited(ExitStatus),
-    Stopped(StopReason),
-    GateFailed,
-    WaitFailed,
-    TaskLost,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupCleanup {
-    /// Observed empty, without a group kill being needed.
-    Empty,
-    /// Group termination requested; then observed empty.
-    Terminated,
-    Unconfirmed,
-}
-/// Physical evidence only: neither empty nor terminated is provider-side
-/// reconciliation, credential revocation or a broker Terminal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Report {
-    pub observation: TreeObservation,
-    pub child: Cleanup,
-    pub group: GroupCleanup,
-}
+pub use super::{TreeObservation, GroupCleanup, Report};
 
 async fn release(child: &mut Child, group: &mut Group, handle: Hash) -> io::Result<()> {
     let mut output = child.stdout.take().ok_or_else(invalid)?;
