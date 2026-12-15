@@ -105,6 +105,35 @@ impl Gate {
             && self.account_evidence.as_ref() != Some(&observation.evidence)
             && self.model_evidence.as_ref() != Some(&observation.evidence)
     }
+    /// The launch observation is a reviewed seed, not proof the child
+    /// bootstrapped. Compose its evidence with the actual accepted account
+    /// and model responses only after all RPCs and the physical liveness
+    /// check have succeeded. Neither the seed nor a replayed account/model
+    /// proof can stand alone as the final Ready observation.
+    fn ready_observation(&self,mut seed:Observation,start:&crate::lifecycle::Start,
+        connection:&codex::ConnectionId,identity:Digest,now:u64)->Result<Observation,Error>{
+        if !self.complete(&seed)||seed.worker!=start.worker||seed.release!=start.release
+            ||seed.profile_root!=start.profile_root||seed.native_identity!=identity||identity==[0;32]
+            ||seed.policy_revision!=self.review.policy_revision||seed.sequence==0
+            ||now>=self.review.expires_ms||now>=start.deadline_ms{return Err(Error::Review);}
+        let account=self.account_evidence.as_ref().ok_or(Error::Review)?;
+        let model=self.model_evidence.as_ref().ok_or(Error::Review)?;
+        use sha2::{Digest as _,Sha256};
+        let mut h=Sha256::new();
+        h.update(b"rust-ai/codex-bootstrap-ready/v1");
+        for field in [start.worker.epoch.as_slice(),start.worker.id.to_le_bytes().as_slice(),
+            start.run.as_str().as_bytes(),connection.as_str().as_bytes(),start.release.as_slice(),
+            start.profile_root.as_slice(),identity.as_slice(),seed.policy_revision.as_slice(),
+            self.review.schema.as_slice(),self.review.evidence.as_str().as_bytes(),
+            seed.evidence.as_str().as_bytes(),seed.sequence.to_le_bytes().as_slice(),
+            account.as_str().as_bytes(),model.as_str().as_bytes(),now.to_le_bytes().as_slice(),
+            start.deadline_ms.to_le_bytes().as_slice()]{
+            h.update((field.len() as u64).to_le_bytes());h.update(field);
+        }
+        let proof=EvidenceId::parse(&format!("ready-{:x}",h.finalize())).map_err(|_|Error::Review)?;
+        if proof==seed.evidence||proof==self.review.evidence||&proof==account||&proof==model{return Err(Error::Review);}
+        seed.evidence=proof;Ok(seed)
+    }
 }
 
 /// Bounded buffer for startup requests. The caller cannot inject method or id.
@@ -332,6 +361,9 @@ impl Process {
             }
             let now = clock();
             self.bootstrap_live(pool, now, &gate, account, negotiated, &mut authorize)?;
+            let observation=if self.broker_permit.is_some(){
+                gate.ready_observation(observation,&self.start,&connection,identity,now)?
+            }else{observation};
             self.interrupted_io = false;
             let lease = self.ready(pool, now, observation, account, negotiated)?;
             self.connection = Some(connection);
@@ -396,6 +428,27 @@ mod tests {
         assert_eq!(g.accept(Step::Models, models(changed, true), [5;32], &n), Err(Error::Review));
         assert!(g.accept(Step::Models, models(n.clone(), true), [5;32], &n).is_ok());
         assert_eq!(g.accept(Step::Models, models(n.clone(), true), [5;32], &n), Err(Error::Review));
+    }
+    #[test]
+    fn ready_observation_binds_accepted_account_and_model_to_connection(){
+        let mut g=gate();
+        let n=negotiated();
+        let start=crate::lifecycle::Start{worker:crate::lifecycle::WorkerId{epoch:[7;32],id:1},
+            run:ai_domain::RunId::parse("run").unwrap(),deadline_ms:21,surface:Surface::CodexAppServer,
+            release:[1;32],profile_root:[3;32]};
+        let seed=Observation{worker:start.worker,release:start.release,profile_root:start.profile_root,
+            native_identity:[5;32],policy_revision:[4;32],sequence:1,evidence:ev("seed")};
+        let connection=codex::ConnectionId::parse("connection").unwrap();
+        assert!(g.ready_observation(seed.clone(),&start,&connection,[5;32],2).is_err());
+        g.accept(Step::Account,account(Billing::Subscription,[5;32]),[5;32],&n).unwrap();
+        assert!(g.ready_observation(seed.clone(),&start,&connection,[5;32],2).is_err());
+        g.accept(Step::Models,models(n,true),[5;32],&negotiated()).unwrap();
+        let ready=g.ready_observation(seed.clone(),&start,&connection,[5;32],3).unwrap();
+        assert_ne!(ready.evidence,seed.evidence);
+        assert_eq!(ready.native_identity,[5;32]);
+        assert_ne!(ready.evidence,g.ready_observation(seed.clone(),&start,&codex::ConnectionId::parse("other").unwrap(),[5;32],3).unwrap().evidence);
+        assert!(g.ready_observation(seed.clone(),&start,&connection,[6;32],3).is_err());
+        assert!(g.ready_observation(seed,&start,&connection,[5;32],20).is_err());
     }
     #[test]
     fn startup_requests_keep_ids_and_methods_host_owned() {
