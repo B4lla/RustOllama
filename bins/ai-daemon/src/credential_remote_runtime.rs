@@ -14,6 +14,16 @@ use ai_provider_gateway::{
 use std::{sync::Arc, time::{Duration, Instant}};
 use tokio::sync::{Mutex, watch};
 
+#[cfg(target_os = "linux")]
+use ai_provider_gateway::credential_broker::host::contained_git::{
+    ContainedGit,
+    staging::{ReadVerifier, graph::GraphAttestor,
+        cleanup::{BoundaryObserver, EphemeralCleanup, restart::Boundary}},
+};
+
+#[cfg(target_os = "linux")]
+pub type HttpsGit<B> = ContainedGit<ReadVerifier<GraphAttestor<EphemeralCleanup<B>>>>;
+
 #[derive(Debug)]
 pub enum Error { Scope, Clock, Recovery, Entropy, Control(control::Error),
     Pairing(credential_pairing::Error), Transport(transport::Error), Authority(host::Error) }
@@ -159,6 +169,26 @@ impl<B: OsStore> RemoteRuntime<B> {
             grant, grant.audience, &live, repository, request, observed, supervisor).await.map_err(Error::Authority)?;
         Ok(Run { inner, grant, session })
     }
+    /// Concrete credential-vault HTTPS clone/fetch. Authenticate the
+    /// same remote peer/heartbeat and use only the runtime's canonical
+    /// custody slot. The supervisor is built by trusted local review,
+    /// never deserialized from a worker request or arbitrary argv.
+    #[cfg(target_os = "linux")]
+    pub async fn start_git_https<C: BoundaryObserver>(
+        &mut self, session: Session, grant: Grant, mut live: Live,
+        repository: &git_adapter::Repository, request: &git_adapter::Request,
+        observed: &git_adapter::HostObservation, supervisor: HttpsGit<C>,
+        clock: &impl host::Clock,
+    ) -> Result<Run<B,HttpsGit<C>>, Error> {
+        if grant.audience != live.access.node { return Err(Error::Scope); }
+        let bounded = self.gate(session, &mut live, clock)?;
+        let custody = self.runtime.retained_git_custody();
+        let inner = supervisor.start_vault_read(self.runtime.service(), &bounded,
+            grant, grant.audience, &live, repository, request, observed, custody.slot())
+            .await.map_err(Error::Authority)?;
+        Ok(Run { inner, grant, session })
+    }
+
     pub async fn start_push<S: host::RegisteredCollector + supervised::PushSupervisor>(
         &mut self, session: Session, grant: Grant, mut live: Live,
         repository: &git_adapter::Repository, plan: &git_adapter::PushPlan,
@@ -218,6 +248,37 @@ impl<B: OsStore> RemoteRuntime<B> {
     pub async fn plan_registered_recovery(&self, clock: &impl host::Clock)
         -> Result<host::RegisteredRecoveryPlan, Error> {
         self.runtime.plan_registered_recovery(clock).await.map_err(Error::Authority)
+    }
+
+    /// Local recovery remains available after peer expiry. No remote
+    /// admission gate, no result publication, and no new Git execution.
+    #[cfg(target_os = "linux")]
+    pub async fn plan_unregistered_git_recovery(&self, grant: &Grant)
+        -> Result<host::UnregisteredGitRecoveryPlan, Error> {
+        if self.enabled { return Err(Error::Recovery); }
+        self.runtime.plan_unregistered_git_recovery(grant).await.map_err(Error::Authority)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn reconcile_unregistered_git(&self, clock: &impl host::Clock,
+        plan: host::UnregisteredGitRecoveryPlan, evidence: EvidenceId, confirmed: bool,
+        boundary: &mut impl Boundary,
+    ) -> Result<(), Error> {
+        if self.enabled { return Err(Error::Recovery); }
+        self.runtime.reconcile_unregistered_git(clock, plan, evidence, confirmed, boundary)
+            .await.map_err(Error::Authority)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn discard_unstarted_git(&self, grant: &Grant, confirmed: bool)
+        -> Result<(), Error> {
+        if self.enabled { return Err(Error::Recovery); }
+        self.runtime.discard_unstarted_git(grant, confirmed).await.map_err(Error::Authority)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn retained_git_custody(&self) -> crate::credential_runtime::RetainedGitCustody {
+        self.runtime.retained_git_custody()
     }
 
     pub async fn reconcile_registered(&self, clock: &impl host::Clock,
@@ -355,6 +416,15 @@ impl<B: OsStore,S: host::RegisteredCollector> Run<B,S> {
     }
     pub async fn collect(&mut self) -> Result<(), Error> {
         self.inner.collect().await.map_err(Error::Authority)
+    }
+
+    /// Explicit recovery by the actual registered supervisor, even
+    /// after the authenticated peer session has expired.
+    pub async fn recover_git(&mut self, clock: &impl host::Clock,
+        evidence: EvidenceId, confirmed: bool,
+    ) -> Result<(), Error>
+    where S: host::RegisteredGitRecovery {
+        self.inner.recover_git(clock, evidence, confirmed).await.map_err(Error::Authority)
     }
 }
 pub struct Connector<B,S> {

@@ -14,6 +14,27 @@ pub trait RegisteredCollector {
     ) -> impl std::future::Future<Output = Result<supervised::Observation, Error>> + '_;
 
     fn stop_signal(&self) -> Result<StopSignal, Error>;
+
+    /// After verified terminal/recovery evidence and before durable close,
+    /// retain a closure witness in the original daemon-owned custody.
+    fn prepare_durable_close(&mut self,_grant:&Grant,_handle:Hash)->Result<(),Error>{
+        Ok(())
+    }
+
+    /// Called only after durable closure and exact stop-registry release.
+    /// No new effects or secret use. Supervisors without external custody
+    /// have nothing further to release. Error suppresses the receipt.
+    fn release_after_close(&mut self,_grant:&Grant,_handle:Hash)->Result<(),Error>{
+        Ok(())
+    }
+}
+
+/// Trusted physical recovery route for Git only. A successful return
+/// means the exact stopped execution and all its effects were reconciled.
+/// No grant replay, process launch, new credential use or result receipt.
+pub trait RegisteredGitRecovery: RegisteredCollector {
+    fn recover_stopped<'a>(&'a mut self, plan: &'a RegisteredRecoveryPlan)
+        -> impl std::future::Future<Output = Result<(), Error>> + 'a;
 }
 
 /// Linear host-only session. The caller must await all journal operations.
@@ -145,6 +166,71 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         Ok(Self::assembled(service, dispatch, supervisor, registered))
     }
 
+    /// Explicit vault-backed Git read route. The durable Use intent
+    /// remains held until exact terminal publication or reconciliation.
+    pub async fn start_vault_git(
+        service: Arc<Mutex<Service<B>>>,
+        clock: &impl Clock,
+        grant: Grant,
+        peer: Node,
+        live: &Live,
+        repository: &git_adapter::Repository,
+        request: &git_adapter::Request,
+        host: &git_adapter::HostObservation,
+        mut supervisor: S,
+    ) -> Result<Self, Error>
+    where S: supervised::VaultGitSupervisor {
+        let mut authority = service.lock().await;
+        let (dispatch, now) = Self::begin(&mut authority, clock, grant, peer, live).await?;
+        let launch = authority.launch_vault_git(now, &dispatch, live, repository, request,
+            host, &mut supervisor).await;
+        let registered = Self::register(&mut authority, now, grant, launch, &supervisor).await?;
+        drop(authority);
+        Ok(Self::assembled(service, dispatch, supervisor, registered))
+    }
+
+    /// Internal route for the exact, authority-owned custody slot.
+    #[cfg(target_os = "linux")]
+    pub(in crate::credential_broker::host) async fn start_custodied_vault_git(
+        service:Arc<Mutex<Service<B>>>,clock:&impl Clock,grant:Grant,peer:Node,
+        live:&Live,repository:&git_adapter::Repository,request:&git_adapter::Request,
+        host:&git_adapter::HostObservation,mut supervisor:S,
+        slot:&super::contained_git::staging::cleanup::restart::CustodySlot,
+    )->Result<Self,Error>
+    where S:supervised::VaultGitSupervisor {
+        let mut authority=service.lock().await;
+        let now=Self::sample(&mut authority,clock)?;
+        let dispatch=authority.redeem_custodied_git(now,grant,peer,live,slot).await?;
+        let now=Self::sample(&mut authority,clock)?;
+        let launch=authority.launch_vault_git(now,&dispatch,live,repository,request,
+            host,&mut supervisor).await;
+        let registered=Self::register(&mut authority,now,grant,launch,&supervisor).await?;
+        drop(authority);
+        Ok(Self::assembled(service,dispatch,supervisor,registered))
+    }
+
+    /// Explicit vault-backed push, never a fallback for read operations.
+    pub async fn start_vault_push(
+        service: Arc<Mutex<Service<B>>>,
+        clock: &impl Clock,
+        grant: Grant,
+        peer: Node,
+        live: &Live,
+        repository: &git_adapter::Repository,
+        plan: &git_adapter::PushPlan,
+        host: &git_adapter::PushObservation,
+        mut supervisor: S,
+    ) -> Result<Self, Error>
+    where S: supervised::VaultPushSupervisor {
+        let mut authority = service.lock().await;
+        let (dispatch, now) = Self::begin(&mut authority, clock, grant, peer, live).await?;
+        let launch = authority.launch_vault_push(now, &dispatch, live, repository, plan,
+            host, &mut supervisor).await;
+        let registered = Self::register(&mut authority, now, grant, launch, &supervisor).await?;
+        drop(authority);
+        Ok(Self::assembled(service, dispatch, supervisor, registered))
+    }
+
     /// Only the already authenticated official provider session. No API
     /// credentials or alternate provider may be substituted by a collector.
     pub async fn start_native(
@@ -195,6 +281,45 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         }
     }
 
+    /// Explicit recovery while the original physical supervisor is still
+    /// owned by this run. Keep it on errors/cancelled waits. No service
+    /// mutex across physical cleanup; recheck journal revisions before
+    /// consuming the independently observed evidence.
+    pub async fn recover_git(
+        &mut self, clock: &impl Clock, evidence: EvidenceId, confirmed: bool,
+    ) -> Result<(), Error>
+    where S: RegisteredGitRecovery {
+        if !confirmed || !matches!(&self.dispatch.access().operation, Operation::Git(_)) {
+            return Err(Error::Configuration);
+        }
+        // Never subsequently publish a normal receipt from this run.
+        self.collection_failed = true;
+        self.terminal = None;
+        self.request_stop(clock).await?;
+        let plan = {
+            let mut authority = self.service.lock().await;
+            let now = Self::sample(&mut authority, clock)?;
+            authority.plan_registered_recovery(now).await?
+        };
+        if plan.grant() != self.dispatch.grant() || plan.handle() != self.ticket.handle {
+            return Err(Error::Recovery);
+        }
+        // Do not impose a new execution deadline or retry the Git effect.
+        // Recovery can occur after the old grant has expired. The physical
+        // collector must bound its own cleanup and observations.
+        self.supervisor.recover_stopped(&plan).await?;
+        let mut authority = self.service.lock().await;
+        let now = Self::sample(&mut authority, clock)?;
+        self.supervisor.prepare_durable_close(&self.dispatch.grant(),self.ticket.handle)?;
+        authority.reconcile_registered_checked(now, plan, evidence, confirmed, true, false, true).await?;
+        self.stop.disarm();
+        if let Err(error)=self.supervisor.release_after_close(&self.dispatch.grant(),self.ticket.handle){
+            authority.fail_closed();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Revalidate the fresh host observation and derive native usage from
     /// the exact terminal that the broker verifies. The caller cannot
     /// replace usage, cleanup or cost evidence after collecting a result.
@@ -204,7 +329,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         live: &Live,
         evidence: EvidenceId,
     ) -> Result<remote_result::PendingReceipt, Error> {
-        let Self { mut stop, service, dispatch, ticket, supervisor: _supervisor,
+        let Self { mut stop, service, dispatch, ticket, mut supervisor,
             terminal, collection_failed, registry } = self;
         let mut authority = service.lock().await;
         let now = Self::sample(&mut authority, clock)?;
@@ -224,6 +349,10 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         };
         let handle = ticket.handle;
         let outcome = authority.accept_terminal(now, &dispatch, live, ticket, event).await?;
+        if let Err(error)=supervisor.prepare_durable_close(&grant,handle){
+            authority.fail_closed();
+            return Err(error);
+        }
         let now = Self::sample(&mut authority, clock)?;
         let receipt = authority.complete(now, dispatch, evidence, remote_result::Completion {
             outcome, tokens, zero_additional_cost, effects_resolved: true,
@@ -233,6 +362,10 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
             return Err(error);
         }
         stop.disarm();
+        if let Err(error)=supervisor.release_after_close(&grant,handle){
+            authority.fail_closed();
+            return Err(error);
+        }
         Ok(receipt)
     }
 }

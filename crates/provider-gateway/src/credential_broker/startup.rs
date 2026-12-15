@@ -129,6 +129,77 @@ pub enum Started<B> {
     Recovery(recovery::Session<LeasedStore<B>>),
 }
 
+impl<B:OsStore> Started<B> {
+    /// Local management can inspect the anchored pending recovery without
+    /// enabling the service or relinquishing the canonical writer lease.
+    pub async fn recovery_plan(&self) -> Result<Option<recovery::Plan>,Error>{
+        match self {
+            Self::Suspended(_) => Ok(None),
+            Self::Recovery(session) => session.plan().await.map(Some).map_err(Error::Recovery),
+        }
+    }
+
+    /// Recover a reservation interrupted BEFORE a durable redemption.
+    /// This path is only for a suspended startup with no pending hold or
+    /// vault intent. The original slot must be unclaimed and empty of
+    /// secret bytes; an ambiguous claimed slot is never discarded.
+    #[cfg(target_os="linux")]
+    pub async fn discard_unstarted_git_slot(
+        &mut self,slot:&host::contained_git::staging::cleanup::restart::CustodySlot,
+        grant:&super::Grant,confirmed:bool,
+    )->Result<(),Error>{
+        let Self::Suspended(service)=self else {return Err(Error::Invalid);};
+        service.restore_unstarted_git_custody(slot,grant,confirmed)
+            .await.map_err(Error::Host)
+    }
+
+    /// Finish a physically verified close if its final journal CAS
+    /// committed but in-memory release failed. The original slot must
+    /// survive; unsealed claims or pending journals remain blocked.
+    #[cfg(target_os="linux")]
+    pub async fn release_closed_git_slot(
+        &mut self,slot:&host::contained_git::staging::cleanup::restart::CustodySlot,
+        grant:&super::Grant,confirmed:bool,
+    )->Result<(),Error>{
+        let Self::Suspended(service)=self else {return Err(Error::Invalid);};
+        service.restore_closed_git_custody(slot,grant,confirmed)
+            .await.map_err(Error::Host)
+    }
+
+    /// Daemon-facing single-slot recovery. Retain the slot on error or
+    /// cancellation; only a successfully reconciled suspended service
+    /// allows it to be reused. No release of the original writer lease
+    /// during the awaited recovery.
+    #[cfg(target_os="linux")]
+    pub async fn reconcile_git_slot(
+        self,clock:&impl host::Clock,approval:recovery::Approval,
+        slot:&host::contained_git::staging::cleanup::restart::CustodySlot,
+        boundary:&mut impl host::contained_git::staging::cleanup::restart::Boundary,
+    )->Result<Self,Error>{
+        let Self::Recovery(session)=self else {return Err(Error::Invalid);};
+        let now=clock.now_ms().map_err(Error::Host)?;
+        let service=slot.reconcile(session,now,approval,boundary).await.map_err(Error::Recovery)?;
+        Ok(Self::Suspended(service))
+    }
+
+    /// Compose retained Git custody with startup recovery; on success
+    /// return the same leased store in a suspended service. This is not
+    /// a way to recreate custody after the owning daemon has exited.
+    #[cfg(target_os="linux")]
+    pub async fn reconcile_retained_git(
+        self, clock:&impl host::Clock, approval:recovery::Approval,
+        custody:&mut host::contained_git::staging::cleanup::restart::Custody,
+        boundary:&mut impl host::contained_git::staging::cleanup::restart::Boundary,
+    ) -> Result<Self,Error>{
+        let Self::Recovery(session)=self else {return Err(Error::Invalid);};
+        let now=clock.now_ms().map_err(Error::Host)?;
+        let mut observer=custody.observer(boundary);
+        let service=session.reconcile_git_inventory(now,approval,&mut observer)
+            .await.map_err(Error::Recovery)?;
+        Ok(Self::Suspended(service))
+    }
+}
+
 pub struct Configuration {
     pool: SqlitePool,
     owner: OwnerId,

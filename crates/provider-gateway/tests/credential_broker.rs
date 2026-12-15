@@ -4153,6 +4153,46 @@ mod durable_vault_tests {
         };
         (a, repo, plan, observation)
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn contained_git_rejects_mismatched_target_before_redeem() {
+        use c::host::contained_git::{Completed, ContainedGit, Postcondition,
+            PostconditionVerifier, Target};
+        use c::local_process::TreeReview;
+        struct NeverVerify;
+        impl PostconditionVerifier for NeverVerify {
+            async fn verify<'a>(&'a mut self, _: &'a Completed) -> Result<Postcondition, c::host::Error> {
+                panic!("unexpected physical collection")
+            }
+        }
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let mut h = anchored_service(&p, &anchor, Store::default()).await;
+        let (a, repo, req, host) = git_target();
+        let l = live(&a);
+        h.create(1, slot(&a), secret(), true).await.unwrap();
+        let r = h.review(2, a.clone(), &l, ev("review"), 20).await.unwrap();
+        let g = h.issue(2, r, &l, [11;32], true, false).await.unwrap();
+        let shared = h.shared();
+        let review = TreeReview {
+            group: "/sys/fs/cgroup/fixture".into(), gate: "/fixture/gate".into(),
+            gate_digest: [1;32], program: "/fixture/git".into(), program_digest: [2;32],
+            cwd: "/fixture/staging".into(), args: vec![], dedicated: true,
+            migration_restricted: true, immutable_paths_verified: true,
+            non_secret_arguments_verified: true,
+        };
+        let mut wrong = a.clone();
+        wrong.credential.generation += 1;
+        let target = Target::new(wrong, [42;32], review).unwrap();
+        assert!(ContainedGit::new(target, NeverVerify)
+            .start_read(shared.clone(), &HostClock(3), g, a.node, &l, &repo, &req, &host)
+            .await.is_err());
+        let mut h = shared.lock().await;
+        assert!(!h.dispatch_held());
+        // The rejected concrete target did not consume the valid grant.
+        assert!(h.redeem(4, g, a.node, &l).await.is_ok());
+    }
+
     #[derive(Default)]
     struct PushLaunch {
         calls: usize,
@@ -4580,6 +4620,62 @@ mod durable_vault_tests {
         }
         fn stop_signal(&self) -> Result<c::host::StopSignal, c::host::Error> {
             self.signal.clone().ok_or(c::host::Error::StopFailed)
+        }
+    }
+
+    impl c::supervised::VaultGitSupervisor for RegisteredGitFixture {
+        fn launch_with_secret(&mut self, grant: &c::Grant, prepared: &c::git_adapter::Prepared,
+            secret: &[u8], control: c::supervised::Control)
+            -> Result<c::Hash, c::supervised::LaunchError> {
+            assert_eq!(secret, b"fixture-only-secret");
+            c::supervised::GitSupervisor::launch(self, grant, prepared, control)
+        }
+    }
+
+    #[tokio::test]
+    async fn vault_git_registered_hold_closes_only_after_terminal_or_reconciliation() {
+        use c::host::{RegisteredRun, Stopper};
+        for drop_run in [false, true] {
+            let p = pool().await;
+            let anchor = AnchorFixture::default();
+            let mut h = anchored_service(&p, &anchor, Store::default()).await;
+            let (mut a, repo, req, mut host) = git_target();
+            a.job.deadline_ms = 20_000;
+            a.limits.effect_ms = 10_000;
+            let mut l = live(&a);
+            l.valid_until_ms = 20_000;
+            host.valid_until_ms = 20_000;
+            let mut s = slot(&a);
+            s.expires_ms = 20_000;
+            h.create(1, s, secret(), true).await.unwrap();
+            let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+            let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+            let shared = h.shared();
+            let registry = shared.lock().await.stop_registry();
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            let mut run = RegisteredRun::start_vault_git(
+                shared.clone(), &HostClock(3), g, a.node, &l, &repo, &req, &host,
+                RegisteredGitFixture { inner: GitLaunch::default(), signal: None, sender },
+            ).await.unwrap();
+            assert!(shared.lock().await.reconciliation_required());
+            if drop_run {
+                drop(run);
+                assert!(*receiver.borrow());
+                let mut h = shared.lock().await;
+                assert!(h.dispatch_held());
+                let plan = h.plan_registered_recovery(4).await.unwrap();
+                assert_eq!(plan.grant(), g);
+                h.reconcile_registered(5, plan, ev("recovery"), true, true, false).await.unwrap();
+                assert!(!h.reconciliation_required());
+            } else {
+                run.collect().await.unwrap();
+                let receipt = run.finish(&HostClock(5), &l, ev("done")).await.unwrap();
+                let mut h = shared.lock().await;
+                assert!(!h.reconciliation_required());
+                assert!(registry.clone().request_stop(&g).is_err());
+                assert_eq!(h.publish(6, receipt, a.node, &l).await.unwrap(),
+                    br#"{"version":1,"action":"git_fetch","status":"completed"}"#);
+            }
         }
     }
 

@@ -32,6 +32,38 @@ pub trait PushSupervisor {
         control: Control,
     ) -> Result<Hash, LaunchError>;
 }
+/// Vault-backed HTTPS clone/fetch. Separate from an already logged-in
+/// local Git mechanism. The borrowed secret is available only within
+/// the persisted Use intent; never pass it in argv, env, logs or IPC.
+/// The principal must own a private, scoped, one-shot delivery mechanism
+/// and include every temporary copy in physical cleanup/recovery.
+pub trait VaultGitSupervisor {
+    /// Physical supervisors that create temporary files return the exact
+    /// non-secret inventory before the Use journal is persisted. An
+    /// in-memory adapter with no filesystem credential copy may omit it.
+    fn recovery_inventory(&self, _grant: &Grant, _prepared: &git_adapter::Prepared)
+        -> Result<Option<super::recovery::LinuxGitInventory>, LaunchError>
+    { Ok(None) }
+
+    fn launch_with_secret(
+        &mut self,
+        grant: &Grant,
+        prepared: &git_adapter::Prepared,
+        secret: &[u8],
+        control: Control,
+    ) -> Result<Hash, LaunchError>;
+}
+/// Mutation remains a separately reviewed path with the exact push lease.
+/// No fallback to a local session, API call, or another credential.
+pub trait VaultPushSupervisor {
+    fn launch_with_secret(
+        &mut self,
+        grant: &Grant,
+        prepared: &git_adapter::PreparedPush,
+        secret: &[u8],
+        control: Control,
+    ) -> Result<Hash, LaunchError>;
+}
 pub trait ConnectorSupervisor {
     /// Secret is borrowed for local launch only. The supervisor must never
     /// place it in arguments, environment, logs, SQLite or worker messages.
@@ -67,13 +99,27 @@ pub struct Control {
     deadline_ms: u64,
     deadline: std::time::Instant,
     receiver: watch::Receiver<bool>,
+    registered: Option<watch::Receiver<bool>>,
 }
 impl Control {
+    /// Additional observation of the original authority, without renewing
+    /// either the absolute or monotonic deadline.
+    pub(super) fn fork(&self) -> Self {
+        Self { deadline_ms: self.deadline_ms, deadline: self.deadline,
+            receiver: self.receiver.clone(), registered: self.registered.clone() }
+    }
+
+    pub(super) fn bind_registered(mut self, stop: watch::Receiver<bool>) -> Self {
+        self.registered = Some(stop);
+        self
+    }
+
     pub fn deadline_ms(&self) -> u64 {
         self.deadline_ms
     }
     pub fn stop_reason(&self) -> Option<StopReason> {
-        if *self.receiver.borrow() || self.receiver.has_changed().is_err() {
+        if *self.receiver.borrow() || self.receiver.has_changed().is_err()
+            || self.registered.as_ref().is_some_and(|r| *r.borrow() || r.has_changed().is_err()) {
             Some(StopReason::Requested)
         } else if std::time::Instant::now() >= self.deadline {
             Some(StopReason::Deadline)
@@ -95,6 +141,12 @@ impl Control {
             tokio::select! {
                 biased;
                 _ = self.receiver.changed() => {},
+                _ = async {
+                    match self.registered.as_mut() {
+                        Some(r) => { let _ = r.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {},
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(self.deadline)) => {},
             }
         }
@@ -147,6 +199,7 @@ impl StopSource {
                 deadline_ms,
                 deadline,
                 receiver,
+                registered: None,
             },
         )
     }

@@ -21,7 +21,10 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
 
 mod registered;
-pub use registered::{RegisteredCollector, RegisteredRun};
+pub use registered::{RegisteredCollector, RegisteredGitRecovery, RegisteredRun};
+
+#[cfg(any(target_os = "linux", all(windows, feature = "windows-process-tree")))]
+pub mod contained_git;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -85,6 +88,22 @@ impl RegisteredRecoveryPlan {
     }
 }
 
+/// Exact revision-bound plan for a custodied Git dispatch whose launch
+/// did not yield a registered physical handle. Local management only.
+#[cfg(target_os = "linux")]
+#[derive(Clone,PartialEq,Eq)]
+pub struct UnregisteredGitRecoveryPlan {
+    grant: Grant,
+    revisions: (u64,u64),
+    effect: super::recovery::Effect,
+}
+#[cfg(target_os = "linux")]
+impl UnregisteredGitRecoveryPlan {
+    pub fn grant(&self)->Grant { self.grant }
+    pub fn revisions(&self)->(u64,u64) { self.revisions }
+    pub fn effect(&self)->&super::recovery::Effect { &self.effect }
+}
+
 /// No mutable journal references are exposed. A single host lock serializes
 /// maintenance, grants, revocations and adapter effects in this process.
 pub struct Service<B> {
@@ -94,6 +113,8 @@ pub struct Service<B> {
     requested: Vec<Grant>,
     git_outcome: Option<(Grant, Outcome)>,
     stop_registry: StopRegistry,
+    #[cfg(target_os = "linux")]
+    git_custody: contained_git::staging::cleanup::restart::CustodySlot,
 }
 
 impl<B: OsStore> Service<B> {
@@ -112,6 +133,8 @@ impl<B: OsStore> Service<B> {
             requested: Vec::new(),
             git_outcome: None,
             stop_registry: StopRegistry::default(),
+            #[cfg(target_os = "linux")]
+            git_custody: contained_git::staging::cleanup::restart::CustodySlot::new(),
         })
     }
 
@@ -122,6 +145,34 @@ impl<B: OsStore> Service<B> {
     /// the exact signal slot; never construct a second registry for it.
     pub fn stop_registry(&self) -> StopRegistry {
         self.stop_registry.clone()
+    }
+
+    /// The one custody slot owned by the authority. The outer daemon
+    /// keeps a clone across service restarts; it cannot substitute a
+    /// different slot on launch.
+    #[cfg(target_os = "linux")]
+    pub fn git_custody(&self) -> contained_git::staging::cleanup::restart::CustodySlot {
+        self.git_custody.clone()
+    }
+
+    /// Reattach the exact slot after successful anchored startup recovery.
+    /// No replacement while a physical execution or journal is pending.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restore_git_custody(
+        &mut self, slot: &contained_git::staging::cleanup::restart::CustodySlot,
+    ) -> Result<(), Error> {
+        if self.available() || self.reconciliation_required() || slot.occupied() {
+            return Err(Error::Recovery);
+        }
+        self.git_custody = slot.clone();
+        Ok(())
+    }
+
+    fn custody_occupied(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        { self.git_custody.occupied() }
+        #[cfg(not(target_os = "linux"))]
+        { false }
     }
 
     pub fn available(&self) -> bool {
@@ -138,6 +189,7 @@ impl<B: OsStore> Service<B> {
         self.dispatch_held()
             || self.vault.pending().is_some()
             || !self.stop_registry.empty().unwrap_or(false)
+            || self.custody_occupied()
     }
 
     /// Verify the suspended authority and both journals before releasing
@@ -311,7 +363,7 @@ impl<B: OsStore> Service<B> {
     }
 
     fn require_idle_registry(&self) -> Result<(), Error> {
-        if self.stop_registry.empty()? {
+        if self.stop_registry.empty()? && !self.custody_occupied() {
             Ok(())
         } else {
             Err(Error::Recovery)
@@ -414,6 +466,73 @@ impl<B: OsStore> Service<B> {
         // A reconciled journal does not by itself clear the physical stop
         // registration. Every redemption path must respect that barrier.
         self.require_idle_registry()?;
+        self.redeem_checked(now, grant, peer, live).await
+    }
+
+    // Only the registered physical HTTPS route may redeem with a retained
+    // but as-yet unclaimed inventory, and only for its exact grant/Access.
+    #[cfg(target_os = "linux")]
+    async fn redeem_custodied_git(
+        &mut self, now: u64, grant: Grant, peer: Node, live: &Live,
+        slot: &contained_git::staging::cleanup::restart::CustodySlot,
+    ) -> Result<Dispatch, Error> {
+        self.verify().await?;
+        if !self.stop_registry.empty()? || !self.git_custody.same_slot(slot) {
+            return Err(Error::Recovery);
+        }
+        self.admit(now,&live.access)?;
+        let inventory=slot.require_unclaimed(&grant,&live.access)?;
+        let dispatch=self.broker.redeem_with_inventory(now,grant,peer,live,Some(inventory)).await?;
+        self.git_outcome=None;
+        Ok(dispatch)
+    }
+
+    /// Discard a reservation only when BOTH anchored journals and the
+    /// physical registry confirm idle and the service is suspended.
+    /// No generic slot access can discard a redeemed inventory.
+    #[cfg(target_os="linux")]
+    pub async fn discard_unstarted_git(&mut self,grant:&Grant,confirmed:bool)->Result<(),Error>{
+        self.verify().await?;
+        if !confirmed || self.available() || self.dispatch_held()
+            || self.vault.pending().is_some() || !self.stop_registry.empty()?
+        {return Err(Error::Recovery);}
+        self.git_custody.discard_unclaimed(grant)
+    }
+
+    /// Startup may have failed before the redemption CAS. With no hold
+    /// on either authenticated journal, clear ONLY a never-claimed
+    /// reservation and reattach the same slot while suspended.
+    #[cfg(target_os="linux")]
+    pub(crate) async fn restore_unstarted_git_custody(
+        &mut self,slot:&contained_git::staging::cleanup::restart::CustodySlot,
+        grant:&Grant,confirmed:bool,
+    )->Result<(),Error>{
+        self.verify().await?;
+        if !confirmed || self.available() || self.reconciliation_required() {
+            return Err(Error::Recovery);
+        }
+        slot.discard_unclaimed(grant)?;
+        self.restore_git_custody(slot)
+    }
+
+    /// Retire a sealed residual only after authenticated reopen with
+    /// both journals idle and no live stop registry. Never replays Git.
+    #[cfg(target_os="linux")]
+    pub(crate) async fn restore_closed_git_custody(
+        &mut self,slot:&contained_git::staging::cleanup::restart::CustodySlot,
+        grant:&Grant,confirmed:bool,
+    )->Result<(),Error>{
+        self.verify().await?;
+        if !confirmed || self.available() || self.reconciliation_required() {
+            return Err(Error::Recovery);
+        }
+        slot.release_sealed(grant)?;
+        self.restore_git_custody(slot)
+    }
+
+    async fn redeem_checked(
+        &mut self, now:u64, grant:Grant, peer:Node, live:&Live,
+    ) -> Result<Dispatch,Error> {
         self.admit(now, &live.access)?;
         let dispatch = self.broker.redeem(now, grant, peer, live).await?;
         self.git_outcome = None;
@@ -516,6 +635,50 @@ impl<B: OsStore> Service<B> {
         let result = self
             .broker
             .launch_push(now, d, live, repo, plan, host, deadline, supervisor);
+        self.signal_registered_stops();
+        Ok(result?)
+    }
+
+    /// Vault-backed Git clone/fetch with a scoped local delivery
+    /// supervisor. No generic secret-returning host API.
+    pub async fn launch_vault_git(
+        &mut self,
+        now: u64,
+        d: &Dispatch,
+        live: &Live,
+        repo: &git_adapter::Repository,
+        request: &git_adapter::Request,
+        host: &git_adapter::HostObservation,
+        supervisor: &mut impl supervised::VaultGitSupervisor,
+    ) -> Result<supervised::Ticket, Error> {
+        self.verify().await?;
+        self.admit(now, d.access())?;
+        let deadline = self.vault.current_deadline(&d.access().credential, now)
+            .ok_or(JournalError::Vault)?;
+        let result = self.broker.launch_vault_git(&mut self.vault, now, d, live,
+            repo, request, host, deadline, supervisor).await;
+        self.signal_registered_stops();
+        Ok(result?)
+    }
+
+    /// Vault-backed push. The broker still checks the exact lease,
+    /// confirmation, credential generation and remote terminal separately.
+    pub async fn launch_vault_push(
+        &mut self,
+        now: u64,
+        d: &Dispatch,
+        live: &Live,
+        repo: &git_adapter::Repository,
+        plan: &git_adapter::PushPlan,
+        host: &git_adapter::PushObservation,
+        supervisor: &mut impl supervised::VaultPushSupervisor,
+    ) -> Result<supervised::Ticket, Error> {
+        self.verify().await?;
+        self.admit(now, d.access())?;
+        let deadline = self.vault.current_deadline(&d.access().credential, now)
+            .ok_or(JournalError::Vault)?;
+        let result = self.broker.launch_vault_push(&mut self.vault, now, d, live,
+            repo, plan, host, deadline, supervisor).await;
         self.signal_registered_stops();
         Ok(result?)
     }
@@ -734,15 +897,28 @@ impl<B: OsStore> Service<B> {
         effects_resolved: bool,
         zero_additional_cost: bool,
     ) -> Result<(), Error> {
+        self.reconcile_checked(now,grant,evidence,confirmed,effects_resolved,
+            zero_additional_cost,false).await
+    }
+
+    async fn reconcile_checked(
+        &mut self, now:u64, grant:&Grant, evidence:EvidenceId,
+        confirmed:bool, effects_resolved:bool, zero_additional_cost:bool,
+        physical_git_recovered:bool,
+    )->Result<(),Error>{
         self.verify().await?;
+        if self.custody_occupied() && !physical_git_recovered {
+            return Err(Error::Recovery);
+        }
         let result = self.broker
-            .reconcile_live(
+            .reconcile_live_checked(
                 now,
                 grant,
                 evidence,
                 confirmed,
                 effects_resolved,
                 zero_additional_cost,
+                physical_git_recovered,
             )
             .await;
         self.signal_registered_stops();
@@ -840,6 +1016,62 @@ impl<B: OsStore> Service<B> {
         })
     }
 
+    /// Review the exact interrupted dispatch if no physical handle was
+    /// registered. Suspend first (this moves any Dispatched grant to
+    /// Unknown). A live registry entry must use registered recovery.
+    #[cfg(target_os = "linux")]
+    pub async fn plan_unregistered_git_recovery(
+        &mut self,grant:&Grant,
+    )->Result<UnregisteredGitRecoveryPlan,Error>{
+        self.verify().await?;
+        if self.available() || !self.stop_registry.empty()?{
+            return Err(Error::Recovery);
+        }
+        let effect=self.broker.unregistered_git_effect(grant)?;
+        if effect.vault_use {
+            // A Use dependency with no matching live vault intent cannot
+            // take the live release path. Reopen through startup recovery.
+            if !self.vault.matches_interrupted_git_use(grant,&effect){
+                return Err(Error::Recovery);
+            }
+        } else if self.vault.pending().is_some(){
+            return Err(Error::Recovery);
+        }
+        self.git_custody.review_unregistered(grant,&effect)?;
+        Ok(UnregisteredGitRecoveryPlan{grant:*grant,revisions:self.revisions(),effect})
+    }
+
+    /// Physical cleanup without a registered process handle. The
+    /// authenticated host keeps the service mutex throughout this
+    /// bounded recovery; Boundary must not re-enter this service.
+    /// No new execution, network call or vault secret read. Retire the
+    /// exact interrupted locator if the token Use dependency was set.
+    #[cfg(target_os = "linux")]
+    pub async fn reconcile_unregistered_git(
+        &mut self,now:u64,plan:UnregisteredGitRecoveryPlan,evidence:EvidenceId,
+        confirmed:bool,
+        boundary:&mut impl contained_git::staging::cleanup::restart::Boundary,
+    )->Result<(),Error>{
+        if !confirmed{return Err(Error::Configuration);}
+        let current=self.plan_unregistered_git_recovery(&plan.grant).await?;
+        if current!=plan{return Err(JournalError::Stale.into());}
+        if !self.broker.recovery_evidence_available(&evidence){
+            return Err(Error::Recovery);
+        }
+        self.git_custody.clear_unregistered(&plan.grant,&plan.effect,boundary).await?;
+        // Never allow another operation to use a potentially exposed
+        // credential. Metadata revocation precedes release; no OS delete.
+        if plan.effect.vault_use && !self.broker.locator_revoked(plan.effect.locator){
+            self.broker.revoke_credential(now,plan.effect.locator).await?;
+        }
+        self.reconcile_checked(now,&plan.grant,evidence,confirmed,true,false,true).await?;
+        if let Err(error)=self.git_custody.release_unregistered(&plan.grant,&plan.effect){
+            self.fail_closed();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Trusted host/operator only. Revalidate the exact plan before
     /// consuming cleanup evidence; never infer cleanup from a stop bit
     /// or from a direct child exit. Keep the registry on any failure.
@@ -852,17 +1084,27 @@ impl<B: OsStore> Service<B> {
         effects_resolved: bool,
         zero_additional_cost: bool,
     ) -> Result<(), Error> {
+        self.reconcile_registered_checked(now,plan,evidence,confirmed,effects_resolved,
+            zero_additional_cost,false).await
+    }
+
+    async fn reconcile_registered_checked(
+        &mut self,now:u64,plan:RegisteredRecoveryPlan,evidence:EvidenceId,
+        confirmed:bool,effects_resolved:bool,zero_additional_cost:bool,
+        physical_git_recovered:bool,
+    )->Result<(),Error>{
         let current = self.plan_registered_recovery(now).await?;
         if current != plan {
             return Err(JournalError::Stale.into());
         }
-        self.reconcile(
+        self.reconcile_checked(
             now,
             &plan.grant,
             evidence,
             confirmed,
             effects_resolved,
             zero_additional_cost,
+            physical_git_recovered,
         ).await?;
         let registry = self.stop_registry();
         if let Err(error) = registry.clear_reconciled(self, &plan.grant, plan.handle).await {

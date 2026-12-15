@@ -2,7 +2,7 @@
 //! opaque operation IDs. A trusted registry resolves the reviewed target.
 //! This module does not spawn a process, handle Git credentials, or perform
 //! network I/O. F05/F08 host must implement the isolated LocalGitAdapter.
-use super::{AccountKey, Dispatch, GitAction, GitOperation, Hash, Operation, Outcome};
+use super::{Access, AccountKey, Dispatch, GitAction, GitOperation, Hash, Operation, Outcome};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,10 @@ impl Repository {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Branch(String);
 impl Branch {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn new(name: &str) -> Result<Self, Error> {
         if name.is_empty()
             || name.len() > 200
@@ -190,6 +194,7 @@ pub enum Invocation {
 }
 
 pub struct Prepared {
+    access: Access,
     invocation: Invocation,
     account: AccountKey,
     deadline_ms: u64,
@@ -197,6 +202,9 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
     pub fn invocation(&self) -> &Invocation {
         &self.invocation
     }
@@ -347,9 +355,10 @@ pub(super) fn prepare(
         }
     };
     Ok(Prepared {
+        access: d.access().clone(),
         invocation,
         account: host.account.clone(),
-        deadline_ms: d.deadline_ms(),
+        deadline_ms: d.deadline_ms().min(host.valid_until_ms),
         max_result_bytes: d.access().limits.max_result_bytes,
     })
 }
@@ -443,6 +452,7 @@ pub struct PushObservation {
 }
 
 pub struct PreparedPush {
+    access: Access,
     operation: GitOperation,
     plan: PushPlan,
     account: AccountKey,
@@ -450,6 +460,9 @@ pub struct PreparedPush {
     deadline_ms: u64,
 }
 impl PreparedPush {
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
     pub fn operation(&self) -> &GitOperation {
         &self.operation
     }
@@ -559,6 +572,7 @@ pub(super) fn prepare_push(
         format!("{}:{destination}", plan.source.as_str()),
     ]);
     Ok(PreparedPush {
+        access: d.access().clone(),
         operation: op.clone(),
         plan: plan.clone(),
         account: host.account.clone(),
