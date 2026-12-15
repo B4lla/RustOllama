@@ -18,6 +18,8 @@ pub const BROWSER_SOCKET_NAME: &str = "browser-v1.sock";
 pub const HISTORY_SOCKET_NAME: &str = "history-v1.sock";
 pub const PROVIDER_RUNTIME_SOCKET_NAME: &str = "provider-runtime-v1.sock";
 pub const PROVIDER_AUTH_SOCKET_NAME: &str = "provider-auth-v1.sock";
+pub const CLAUDE_RUNTIME_SOCKET_NAME: &str = "claude-runtime-v1.sock";
+pub const CLAUDE_CATALOG_SOCKET_NAME: &str = "claude-catalog-v1.sock";
 pub const PRODUCT_CREDENTIALS_SOCKET_NAME: &str = "product-credentials-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -163,6 +165,12 @@ impl Listener {
         Self::bind_named(dir, PROVIDER_AUTH_SOCKET_NAME)
     }
 
+    pub fn bind_claude_runtime(dir: &Path) -> Result<Self, ControlError> {
+        Self::bind_named(dir, CLAUDE_RUNTIME_SOCKET_NAME)
+    }
+    pub fn bind_claude_catalog(dir: &Path) -> Result<Self, ControlError> {
+        Self::bind_named(dir, CLAUDE_CATALOG_SOCKET_NAME)
+    }
     /// Separate read-only credential status and account inventory endpoint.
     pub fn bind_product_credentials(dir: &Path) -> Result<Self, ControlError> {
         Self::bind_named(dir, PRODUCT_CREDENTIALS_SOCKET_NAME)
@@ -488,6 +496,172 @@ pub async fn provider_auth_request(
         control::send(&mut stream, &request).await?;
         let reply = control::receive(&mut stream).await?;
         crate::provider_auth::validate_reply(request.sequence, &reply)?;
+        Ok(reply)
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
+}
+
+pub async fn claude_runtime_session(
+    peer: AuthenticatedPeer,
+    dispatch: impl FnOnce(u32, crate::claude_runtime::Request) -> crate::claude_runtime::Reply,
+) -> Result<(), ControlError> {
+    let uid = peer.uid();
+    let mut stream = peer.0;
+    timeout(SESSION_DEADLINE, async {
+        let request: crate::claude_runtime::Request = control::receive(&mut stream).await?;
+        crate::claude_runtime::validate_request(&request)?;
+        let reply = dispatch(uid, request.clone());
+        crate::claude_runtime::validate_exchange(&request, &reply)?;
+        control::send(&mut stream, &reply).await
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
+}
+pub async fn claude_runtime_request(
+    dir: &Path,
+    request: crate::claude_runtime::Request,
+) -> Result<crate::claude_runtime::Reply, ControlError> {
+    crate::claude_runtime::validate_request(&request)?;
+    timeout(SESSION_DEADLINE, async {
+        let uid = local_uid()?;
+        let path = checked_directory(dir)?.join(CLAUDE_RUNTIME_SOCKET_NAME);
+        check_socket(&path, uid)?;
+        let mut stream = UnixStream::connect(path).await?;
+        verify_peer(&stream, uid)?;
+        control::send(&mut stream, &request).await?;
+        let reply = control::receive(&mut stream).await?;
+        crate::claude_runtime::validate_exchange(&request, &reply)?;
+        Ok(reply)
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
+}
+
+/// Selection-bound Linux transport for the graphical client. Clock values
+/// must come from the daemon's monotonic time domain, not wall time.
+pub struct ClaudeRuntimeClient {
+    directory: std::path::PathBuf,
+    snapshot: crate::claude_runtime::ClientSnapshot,
+}
+impl ClaudeRuntimeClient {
+    pub fn new(dir: &Path, session: String, account: String) -> Result<Self, ControlError> {
+        Ok(Self {
+            directory: checked_directory(dir)?,
+            snapshot: crate::claude_runtime::ClientSnapshot::new(session, account)?,
+        })
+    }
+    pub fn new_for_conversation(dir:&Path,session:String,account:String,conversation:String)->Result<Self,ControlError>{
+        Ok(Self{directory:checked_directory(dir)?,
+            snapshot:crate::claude_runtime::ClientSnapshot::new_for_conversation(session,account,conversation)?})
+    }
+    pub fn select(&mut self, session: String, account: String) -> Result<(), ControlError> {
+        self.snapshot.clear();
+        self.snapshot = crate::claude_runtime::ClientSnapshot::new(session, account)?;
+        Ok(())
+    }
+    pub fn select_for_conversation(&mut self,session:String,account:String,conversation:String)->Result<(),ControlError>{
+        self.snapshot.clear();
+        self.snapshot=crate::claude_runtime::ClientSnapshot::new_for_conversation(session,account,conversation)?;
+        Ok(())
+    }
+    pub fn disconnect(&mut self) {
+        self.snapshot.clear();
+    }
+    pub fn presentation(&mut self, now: u64) -> Option<crate::claude_runtime::Presentation> {
+        self.snapshot.presentation(now)
+    }
+    pub fn status(&mut self, now: u64) -> Option<&crate::claude_runtime::Reply> {
+        self.snapshot.status(now)
+    }
+    pub fn observation(&mut self, now: u64) -> Option<&crate::claude_runtime::Observation> {
+        self.snapshot.observation(now)
+    }
+    async fn exchange(
+        &mut self,
+        op: crate::claude_runtime::Operation,
+        clock: &mut impl FnMut() -> u64,
+    ) -> Result<(), ControlError> {
+        let q = match self.snapshot.request(op, clock()) {
+            Ok(q) => q,
+            Err(e) => {
+                self.snapshot.clear();
+                return Err(e);
+            }
+        };
+        let r = match claude_runtime_request(&self.directory, q.clone()).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.snapshot.clear();
+                return Err(e);
+            }
+        };
+        self.snapshot.accept(&q, r, clock())
+    }
+    /// At most two exchanges; no background loop or provider action.
+    pub async fn refresh(&mut self, mut clock: impl FnMut() -> u64) -> Result<(), ControlError> {
+        use crate::claude_runtime::Operation;
+        self.exchange(Operation::Status, &mut clock).await?;
+        if self
+            .snapshot
+            .status(clock())
+            .is_some_and(|r| r.observation_available)
+        {
+            self.exchange(Operation::ReadObservation, &mut clock)
+                .await?;
+        }
+        Ok(())
+    }
+    pub async fn propose_stop(
+        &mut self,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<(), ControlError> {
+        self.exchange(crate::claude_runtime::Operation::ProposeStop, &mut clock)
+            .await
+    }
+    pub async fn withdraw_stop(
+        &mut self,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<(), ControlError> {
+        self.exchange(crate::claude_runtime::Operation::WithdrawStop, &mut clock)
+            .await
+    }
+}
+
+pub async fn claude_catalog_session<F, Fut>(
+    peer: AuthenticatedPeer,
+    dispatch: F,
+) -> Result<(), ControlError>
+where
+    F: FnOnce(u32, crate::claude_runtime::CatalogRequest) -> Fut,
+    Fut: Future<Output = crate::claude_runtime::CatalogReply>,
+{
+    let uid = peer.uid();
+    let mut stream = peer.0;
+    timeout(SESSION_DEADLINE, async {
+        let request: crate::claude_runtime::CatalogRequest = control::receive(&mut stream).await?;
+        crate::claude_runtime::validate_catalog_request(&request)?;
+        let reply = dispatch(uid, request.clone()).await;
+        crate::claude_runtime::validate_catalog_exchange(&request, &reply)?;
+        control::send(&mut stream, &reply).await
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
+}
+pub async fn claude_catalog_request(
+    dir: &Path,
+    request: crate::claude_runtime::CatalogRequest,
+) -> Result<crate::claude_runtime::CatalogReply, ControlError> {
+    crate::claude_runtime::validate_catalog_request(&request)?;
+    timeout(SESSION_DEADLINE, async {
+        let uid = local_uid()?;
+        let path = checked_directory(dir)?.join(CLAUDE_CATALOG_SOCKET_NAME);
+        check_socket(&path, uid)?;
+        let mut stream = UnixStream::connect(path).await?;
+        verify_peer(&stream, uid)?;
+        control::send(&mut stream, &request).await?;
+        let reply = control::receive(&mut stream).await?;
+        crate::claude_runtime::validate_catalog_exchange(&request, &reply)?;
         Ok(reply)
     })
     .await
