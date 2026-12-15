@@ -48,6 +48,9 @@ pub enum WorkspaceCommand {
     ToggleCodeView, ToggleCodeFold(usize), SetCodeFolds(bool),
 }
 impl WorkspaceCommand{
+    pub(crate) fn needs_fresh_scope(self)->bool{
+        matches!(self,Self::Load|Self::Parent|Self::Root|Self::Entry(_)|Self::BrowseFiles|Self::Recheck|Self::SubmitGlobalSearch|Self::OpenSearchHit(_)|Self::ReviewSave|Self::ReviewRollback|Self::ConfirmWrite)
+    }
     pub fn focuses_editor(self)->bool{
         matches!(self,Self::FindDraft|Self::GotoDraft|Self::ReplaceDraft|Self::SubmitInput|Self::CancelInput|Self::SearchNext|Self::SearchPrevious|Self::ReplaceOne|Self::ReplaceAll|Self::FocusSpan(_)|Self::BeginGlobalSearch|Self::ToggleGlobalAsciiCase|Self::ToggleGlobalWholeWord|Self::ToggleGlobalDrafts|Self::BeginBatch|Self::EditBatch|Self::ToggleCodeView|Self::ToggleCodeFold(_)|Self::SetCodeFolds(_))
     }
@@ -556,6 +559,7 @@ impl WorkspaceView{
         }
         self.draft=Some(next);self.recovery=Some(recovery);self.resolution=None;self.extra=None;self.start=0;true
     }
+    pub(crate) fn draft_enter_reads_disk(&self)->bool{self.global_input.is_some()}
     pub(crate) fn draft_token(&self)->Option<u64>{
         if self.active&&!self.busy()&&(self.global_input.is_some()||self.batch.as_ref().is_some_and(|b|b.review.is_none()))&&self.revision<u64::MAX{return Some(self.revision);}
         (self.active&&!self.busy()&&self.write_review.is_none()&&self.resolution.is_none()&&!self.forget_recovery&&self.extra.is_none()&&self.revision<u64::MAX&&self.draft.as_ref().is_some_and(|d|!d.show_original&&!d.discard_review)).then_some(self.revision)
