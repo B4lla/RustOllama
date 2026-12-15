@@ -278,7 +278,7 @@ impl Catalog{
             if review.snapshot!=snapshot.digest()||review.evidence==[0;32]||entry_digest(&review.entry)?!=review.digest
                 ||!seen.insert(review.entry.key.clone())||next_entries.contains_key(&review.entry.key){return Err(Error::Stale);}
             let key=review.entry.key.clone();
-            if self.journal_entries.get(&key).is_some_and(|e|entry_digest(e).ok()==Some(review.digest)){
+            if self.journal_entries.get(&key).is_none_or(|e|entry_digest(e).ok()==Some(review.digest)){
                 journal_blocked.remove(&key);
             }
             next_entries.insert(key,(review.entry,review.digest,Trust::PublisherReviewed));
@@ -367,6 +367,13 @@ impl Catalog{
         if self.entries.get(key).is_some_and(|(_,d,_)|*d!=old.digest){return Err(Error::Stale);}
         Ok((e.clone(),old.clone()))
     }
+    /// Manual historical manifests do not depend on catalog TTL. Registry
+    /// history requires an exact live review throughout the operation.
+    pub fn journal_rollback_expiry(&self,scope:&Scope,expected:u64,key:&Key,now:u64)->Result<Option<u64>,Error>{
+        self.check(scope,expected,now)?;
+        let (entry,_)=self.journal_target(key,now)?;
+        Ok((entry.source==Origin::Registry).then_some(self.expires))
+    }
     pub fn prepare_journal_rollback_fresh(&mut self,scope:&Scope,expected:u64,key:&Key,now:u64)->Result<Change,Error>{
         let mut nonce=[0;32];getrandom::fill(&mut nonce).map_err(|_|Error::Invalid)?;
         self.prepare_inner(scope,expected,Operation::Rollback,key,nonce,now,true)
@@ -396,7 +403,8 @@ impl Catalog{
         }else{
             if now>=self.expires{return Err(Error::Expired);}
             let(e,d,trust)=self.entries.get(key).ok_or(Error::Missing)?;
-            if *trust==Trust::Unverified||(e.channel==Channel::LocalStdio&&*trust!=Trust::SignatureVerified){return Err(Error::Denied);}
+            if *trust==Trust::Unverified||(e.channel==Channel::LocalStdio&&*trust!=Trust::SignatureVerified)
+                ||(e.source==Origin::Registry&&self.journal_blocked.contains(key)){return Err(Error::Denied);}
             let n=Installed{key:key.clone(),digest:*d,manifest:e.manifest_sha256};
             match op{
                 Operation::Install if previous.is_none()=>{if self.installed.len()>=MAX_INSTALLS{return Err(Error::Capacity);}},
@@ -482,6 +490,7 @@ impl Catalog{
                 }else{
                     let (_,d,t)=self.entries.get(&n.key).ok_or(Error::Stale)?;
                     if *d!=n.digest||*t==Trust::Unverified||(entry.channel==Channel::LocalStdio&&*t!=Trust::SignatureVerified)
+                        ||(entry.source==Origin::Registry&&self.journal_blocked.contains(&n.key))
                         ||entry_digest(entry)?!=*d{return Err(Error::Stale);}
                 }
             },
@@ -497,7 +506,8 @@ impl Catalog{
         policy:&Policy,approval:Approval,now:u64,deadline:u64)->Result<AuthorizedRemote,Error>{
         let id=self.validate_change(scope,&change,manager,now,true)?;
         if deadline.checked_sub(now).is_none_or(|n|n==0||n>MAX_REVIEW)
-            ||(change.op!=Operation::Remove&&!change.journal_rollback&&deadline>self.expires)
+            ||(change.op!=Operation::Remove&&(!change.journal_rollback
+                ||change.entry().is_some_and(|e|e.source==Origin::Registry))&&deadline>self.expires)
             ||change.entry().is_some_and(|e|e.channel!=Channel::RemoteHttp)
             ||change.previous().is_some()&&!manager.installed().any(|m|m.connector==id&&m.transport==Transport::RemoteHttp)
             ||deadline>approval.expires_ms()||policy.decide(&change.request)!=Decision::Ask{return Err(Error::Denied);}

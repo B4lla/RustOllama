@@ -216,6 +216,37 @@ pub mod connectors{
         let hash=ai_persistence::marketplace_cache::payload_digest(&bytes);
         put_checked(cache,Kind::Connectors,expected,&bytes,hash,now,expires).await
     }
+    /// Persist restrictive observations from a live reconciled catalog
+    /// without overwriting cards, promoting trust or extending their TTL.
+    /// Caller holds the owner cache lease and has verified the live source.
+    /// An expired cache requires explicit replacement that retains its blocks.
+    pub async fn persist_registry_blocks(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,
+        expected:u64,catalog:&Catalog,now:u64,confirmed:bool)->Result<u64>{
+        use ai_tool_broker::marketplace_catalog::{self as m,Filter};
+        if !confirmed||!cache.matches_owner(scope.owner.as_str())||now==0{return Err(Error::Invalid);}
+        let prior=cache.load(Kind::Connectors).await?.ok_or(Error::Missing)?;
+        if prior.generation!=expected||prior.fetched_ms>now{return Err(Error::Stale);}
+        let mut old=Catalog::new(scope.clone(),prior.hash).map_err(err)?;
+        let rev=old.restore_offline(scope,0,&prior.bytes,prior.hash,prior.fetched_ms,prior.expires_ms,now).map_err(err)?;
+        let mut blocks=old.registry_blocks(scope).map_err(err)?;
+        let before=blocks.len();
+        blocks.extend(catalog.registry_blocks(scope).map_err(err)?);
+        if blocks.len()==before{return Ok(expected);}
+        let mut entries=Vec::new();let mut cursor=None;
+        loop{
+            let page=old.page(scope,rev,&Filter::default(),cursor.as_ref(),100,now).map_err(err)?;
+            entries.extend(page.cards.into_iter().map(|c|c.entry));
+            cursor=page.next;if cursor.is_none(){break;}
+        }
+        let bytes=m::encode_with_registry_blocks(entries,blocks).map_err(err)?;
+        let hash=ai_persistence::marketplace_cache::payload_digest(&bytes);
+        // Existing cache generation enforces distinct acquisition time for
+        // new bytes. Keep the original expiry; no TTL renewal or resurrection.
+        // Expired snapshots cannot change bytes with an acquisition timestamp
+        // later than expiry, so the caller must use an explicit replacement.
+        if now>=prior.expires_ms||now<=prior.fetched_ms{return Err(Error::Stale);}
+        put_checked(cache,Kind::Connectors,expected,&bytes,hash,now,prior.expires_ms).await
+    }
     /// Custom endpoint review uses the existing catalog implementation.
     /// The saved projection intentionally discards process-local trust.
     pub struct CustomPending{

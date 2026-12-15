@@ -209,7 +209,12 @@ async fn change_remote_inner(
     let now = time.now(authority, scope, effective.revision)?;
     // Durable rollback resolves the previous activated manifest from the
     // journal, never from a fresh search or operator-trusted cache card.
-    let deadline=if matches!(operation,Operation::Remove|Operation::Rollback){time.deadline}else{time.deadline.min(catalog.expires_ms())};
+    let deadline=match operation{
+        Operation::Remove=>time.deadline,
+        Operation::Rollback=>time.deadline.min(catalog.journal_rollback_expiry(scope,expected,key,now)
+            .map_err(Error::Catalog)?.unwrap_or(time.deadline)),
+        _=>time.deadline.min(catalog.expires_ms()),
+    };
     time.narrow(deadline,now)?;
     let change=if operation==Operation::Rollback{
         catalog.prepare_journal_rollback_fresh(scope,expected,key,now)
