@@ -315,6 +315,8 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
         mut clock: impl FnMut() -> u64,
     ) -> Result<Self, Error> {
         let before = clock();
+        let durable = crate::native_registration::Registry::open(db).await.map_err(Error::Registry)?;
+        durable.ensure_fresh(&prepared.review().account).map_err(Error::Registry)?;
         crate::canonical_auth::scope(db, &prepared.review().account, &scope).await?;
         crate::canonical_auth::check_native_broker(broker, &prepared.review().account, before)
             .await?;
@@ -328,6 +330,7 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
         crate::canonical_auth::scope(db, &prepared.review().account, &scope).await?;
         crate::canonical_auth::check_native_broker(broker, &prepared.review().account, after)
             .await?;
+        durable.ensure_fresh(&prepared.review().account).map_err(Error::Registry)?;
         let current = clock();
         if current < after || current >= prepared.review().expires_ms {
             return Err(Error::Denied);
@@ -484,6 +487,12 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
         };
         let mut approved = effect_allowed(intent.step(), human, live);
         let mut selection = None;
+        let durable = if approved && matches!(intent.step(), Step::FinishNative | Step::PublishAccount) {
+            match crate::native_registration::Registry::open(self.db).await {
+                Ok(registry) => Some(registry),
+                Err(_) => { approved = false; None }
+            }
+        } else { None };
         if approved && intent.step() == Step::PublishAccount {
             let observed = clock();
             let staged = self.endpoint.activated_receipt(observed)?;
@@ -493,8 +502,16 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
                 &staged,
                 observed,
             ) {
-                Ok(r) => selection = Some(r),
-                Err(_) => approved = false,
+                Ok(r) if r.observed_ms >= observed
+                    && &r.snapshot.key == self.endpoint.account_key()
+                    && &r.scope == self.endpoint.scope()
+                    && durable.as_ref().is_some_and(|d| d.validate_selection(&r, &staged).is_ok()) => {
+                    let checked = clock();
+                    if checked < observed || r.observed_ms > checked || checked >= r.expires_ms {
+                        approved = false;
+                    } else { selection = Some(r); }
+                }
+                _ => approved = false,
             }
         }
         // A registry selection is a separate observation and may take
@@ -533,7 +550,12 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
                 &mut confirmation,
                 IO_MS,
                 &mut clock,
-                |r, now| registry.stage(r, now),
+                |r, now| {
+                    let actual = durable.as_ref().ok_or(process::Error::Review)?.stage(r, now)?;
+                    let reported = registry.stage(r, now)?;
+                    if reported != actual { return Err(process::Error::Review); }
+                    Ok(actual)
+                },
                 selection.as_ref(),
             )
             .await;
