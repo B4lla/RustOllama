@@ -10,8 +10,10 @@ pub enum Operation {
     Unknown = 0,
     Status = 1,
     Accounts = 2,
+    /// Latest epoch per account, compatible with the PR32 catalogue.
+    CurrentAccounts = 3,
     /// Exact historical account lookup, never activation.
-    Account = 3,
+    Account = 4,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
@@ -77,6 +79,7 @@ pub fn validate_request(r: &Request) -> Result<Operation, ControlError> {
     match op {
         Operation::Status if empty => Ok(op),
         Operation::Accounts if empty || (valid_id(&r.after_id) && r.after_epoch > 0) => Ok(op),
+        Operation::CurrentAccounts if empty || (valid_id(&r.after_id) && r.after_epoch == 0) => Ok(op),
         Operation::Account if valid_id(&r.after_id) && r.after_epoch > 0 => Ok(op),
         _ => Err(ControlError::Invalid),
     }
@@ -104,6 +107,8 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
             || a.epoch == 0
             || if op == Operation::Account {
                 a.id != request.after_id || a.epoch != request.after_epoch
+            } else if op == Operation::CurrentAccounts {
+                a.id.as_str() <= previous.0
             } else {
                 (a.id.as_str(), a.epoch) <= previous
             }
@@ -120,6 +125,18 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_catalogue_is_compatible_and_rejects_duplicate_ids() {
+        let q = Request { version: VERSION, sequence: 1, operation: 3, ..Default::default() };
+        assert_eq!(validate_request(&q).ok(), Some(Operation::CurrentAccounts));
+        let old_exact = Request { after_id: "a".into(), after_epoch: 2, ..q.clone() };
+        assert!(validate_request(&old_exact).is_err());
+        let row = Account { id: "a".into(), epoch: 2, provider: "codex".into(), billing: "subscription".into(), bound_ms: 10, revoked_ms: None };
+        let mut r = Reply { version: VERSION, sequence: 1, state: State::Ready as i32, accounts: vec![row.clone()], more: false };
+        assert!(validate_reply(&q, &r).is_ok());
+        r.accounts.push(Account { epoch: 3, ..row });
+        assert!(validate_reply(&q, &r).is_err());
+    }
     #[test]
     fn ready_inventory_remains_metadata_only() {
         let q = Request { version: VERSION, sequence: 1, operation: Operation::Status as i32, ..Default::default() };
