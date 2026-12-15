@@ -619,6 +619,27 @@ impl DurableBroker {
         if !self.recovery_required() {
             return None;
         }
+        self.held_effect()
+    }
+
+    /// The interrupted local launch may not have returned a handle or
+    /// registered a stop signal. Still correlate the anchored hold to
+    /// the exact live grant, never manufacture a supervisor identity.
+    #[cfg(target_os = "linux")]
+    pub(super) fn unregistered_git_effect(&self,grant:&Grant)
+        -> Result<super::recovery::Effect,JournalError>{
+        self.same_live(grant)?;
+        if self.broker.phase(grant)!=Some(Phase::Unknown) || self.accepted.is_some(){
+            return Err(JournalError::Recovery);
+        }
+        let effect=self.held_effect().ok_or(JournalError::Recovery)?;
+        if effect.git_inventory.is_none() || effect.service!=Service::Git
+            || effect.epoch!=grant.broker_epoch || effect.grant_id!=grant.id
+        {return Err(JournalError::Recovery);}
+        Ok(effect)
+    }
+
+    fn held_effect(&self)->Option<super::recovery::Effect>{
         let h = self.hold.as_ref()?;
         let (account, service, generation) = self.broker.locator_accounts.get(&h.locator)?;
         if account != &h.account || *service != h.service.service() {

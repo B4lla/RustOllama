@@ -267,6 +267,54 @@ impl CustodySlot {
         Ok(())
     }
 
+    /// Review exact identity without inventing a registered handle.
+    /// A slot that has not been claimed may be recovered only before
+    /// the journal has recorded the Use dependency.
+    pub(crate) fn review_unregistered(&self,grant:&Grant,effect:&Effect)->Result<(),Error>{
+        let slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        let pending=slot.as_ref().ok_or(Error::Recovery)?;
+        let inventory=effect.git_inventory.as_ref().ok_or(Error::Recovery)?;
+        if pending.custody.grant!=*grant || !pending.custody.exact(effect,inventory)
+            || (effect.vault_use && !pending.claimed)
+        {return Err(Error::Recovery);}
+        Ok(())
+    }
+
+    /// Only the suspended authority may call this, after checking the
+    /// exact hold and both anchored journals. Retain all original fds
+    /// on cancellation or partial cleanup; never restart the process.
+    pub(crate) async fn clear_unregistered(
+        &self,grant:&Grant,effect:&Effect,boundary:&mut impl Boundary,
+    )->Result<(),Error>{
+        let mut slot=self.inner.lock().await;
+        let pending=slot.as_mut().ok_or(Error::Recovery)?;
+        let inventory=effect.git_inventory.as_ref().ok_or(Error::Recovery)?;
+        if pending.custody.grant!=*grant || !pending.custody.exact(effect,inventory)
+            || (effect.vault_use && !pending.claimed)
+        {return Err(Error::Recovery);}
+        // Seal the slot even if physical cleanup subsequently fails.
+        pending.claimed=true;
+        let mut observer=pending.custody.observer(boundary);
+        clear(effect,inventory,&mut observer).await
+    }
+
+    /// The host calls this only after live reconciliation closed both
+    /// journals. No scope/identity may be supplied by a worker.
+    pub(crate) fn release_unregistered(&self,grant:&Grant,effect:&Effect)->Result<(),Error>{
+        let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        let pending=slot.as_mut().ok_or(Error::Recovery)?;
+        let inventory=effect.git_inventory.as_ref().ok_or(Error::Recovery)?;
+        if !pending.claimed || pending.custody.grant!=*grant
+            || !pending.custody.exact(effect,inventory)
+        {return Err(Error::Recovery);}
+        pending.custody.check_physical(inventory)?;
+        if pending.custody.credential.is_some() || pending.custody.marker.is_some()
+            || !list(Path::new(&inventory.root),Instant::now()+BUDGET)?.is_empty()
+        {return Err(Error::Recovery);}
+        *slot=None;
+        Ok(())
+    }
+
     /// Hold the single slot during the asynchronous recovery. Cancellation
     /// or an error does not remove its original custody. The recovery
     /// session owns the canonical F01 writer lease throughout this call.

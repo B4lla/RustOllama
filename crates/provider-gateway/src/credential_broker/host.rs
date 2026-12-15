@@ -88,6 +88,22 @@ impl RegisteredRecoveryPlan {
     }
 }
 
+/// Exact revision-bound plan for a custodied Git dispatch whose launch
+/// did not yield a registered physical handle. Local management only.
+#[cfg(target_os = "linux")]
+#[derive(Clone,PartialEq,Eq)]
+pub struct UnregisteredGitRecoveryPlan {
+    grant: Grant,
+    revisions: (u64,u64),
+    effect: super::recovery::Effect,
+}
+#[cfg(target_os = "linux")]
+impl UnregisteredGitRecoveryPlan {
+    pub fn grant(&self)->Grant { self.grant }
+    pub fn revisions(&self)->(u64,u64) { self.revisions }
+    pub fn effect(&self)->&super::recovery::Effect { &self.effect }
+}
+
 /// No mutable journal references are exposed. A single host lock serializes
 /// maintenance, grants, revocations and adapter effects in this process.
 pub struct Service<B> {
@@ -983,6 +999,62 @@ impl<B: OsStore> Service<B> {
             handle,
             revisions: self.revisions(),
         })
+    }
+
+    /// Review the exact interrupted dispatch if no physical handle was
+    /// registered. Suspend first (this moves any Dispatched grant to
+    /// Unknown). A live registry entry must use registered recovery.
+    #[cfg(target_os = "linux")]
+    pub async fn plan_unregistered_git_recovery(
+        &mut self,grant:&Grant,
+    )->Result<UnregisteredGitRecoveryPlan,Error>{
+        self.verify().await?;
+        if self.available() || !self.stop_registry.empty()?{
+            return Err(Error::Recovery);
+        }
+        let effect=self.broker.unregistered_git_effect(grant)?;
+        if effect.vault_use {
+            // A Use dependency with no matching live vault intent cannot
+            // take the live release path. Reopen through startup recovery.
+            if !self.vault.matches_interrupted_git_use(grant,&effect){
+                return Err(Error::Recovery);
+            }
+        } else if self.vault.pending().is_some(){
+            return Err(Error::Recovery);
+        }
+        self.git_custody.review_unregistered(grant,&effect)?;
+        Ok(UnregisteredGitRecoveryPlan{grant:*grant,revisions:self.revisions(),effect})
+    }
+
+    /// Physical cleanup without a registered process handle. The
+    /// authenticated host keeps the service mutex throughout this
+    /// bounded recovery; Boundary must not re-enter this service.
+    /// No new execution, network call or vault secret read. Retire the
+    /// exact interrupted locator if the token Use dependency was set.
+    #[cfg(target_os = "linux")]
+    pub async fn reconcile_unregistered_git(
+        &mut self,now:u64,plan:UnregisteredGitRecoveryPlan,evidence:EvidenceId,
+        confirmed:bool,
+        boundary:&mut impl contained_git::staging::cleanup::restart::Boundary,
+    )->Result<(),Error>{
+        if !confirmed{return Err(Error::Configuration);}
+        let current=self.plan_unregistered_git_recovery(&plan.grant).await?;
+        if current!=plan{return Err(JournalError::Stale.into());}
+        if !self.broker.recovery_evidence_available(&evidence){
+            return Err(Error::Recovery);
+        }
+        self.git_custody.clear_unregistered(&plan.grant,&plan.effect,boundary).await?;
+        // Never allow another operation to use a potentially exposed
+        // credential. Metadata revocation precedes release; no OS delete.
+        if plan.effect.vault_use && !self.broker.locator_revoked(plan.effect.locator){
+            self.broker.revoke_credential(now,plan.effect.locator).await?;
+        }
+        self.reconcile_checked(now,&plan.grant,evidence,confirmed,true,false,true).await?;
+        if let Err(error)=self.git_custody.release_unregistered(&plan.grant,&plan.effect){
+            self.fail_closed();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Trusted host/operator only. Revalidate the exact plan before

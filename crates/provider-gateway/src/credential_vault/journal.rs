@@ -622,6 +622,24 @@ impl<B: OsStore> DurableVault<B> {
     pub fn pending(&self) -> Option<IntentKind> {
         self.pending.as_ref().map(|i| i.kind)
     }
+
+    /// Recovery, unlike ordinary completion, must also work for an
+    /// expired or revoked credential. Correlate the actual live intent
+    /// without reading the OS store or revalidating it for new use.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_interrupted_git_use(
+        &self,grant:&Grant,effect:&crate::credential_broker::recovery::Effect,
+    )->bool{
+        if self.poisoned || self.recovered || self.live_grant.as_ref()!=Some(grant) {
+            return false;
+        }
+        self.pending.as_ref().is_some_and(|intent| {
+            intent.kind==IntentKind::Use &&
+                intent.slot.checked(&self.journal.owner).is_ok_and(|slot|
+                    slot.locator==effect.locator && slot.generation==effect.generation
+                    && slot.account==effect.account && slot.purpose==crate::credential_vault::Purpose::Git)
+        })
+    }
     pub(crate) fn recovered_intent(
         &self,
     ) -> Result<Option<crate::credential_broker::recovery::Intent>, Error> {
