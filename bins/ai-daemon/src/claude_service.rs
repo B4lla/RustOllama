@@ -485,6 +485,7 @@ pub mod canonical {
     pub enum CanonicalError {
         Service(Error),
         Auth(canonical_auth::Error),
+        Credential(ai_provider_gateway::credential_broker::host::Error),
     }
     /// Every native authority read must match the initial canonical pin.
     /// The existing AuthorizedHost additionally checks the actual platform clock.
@@ -574,6 +575,8 @@ pub mod canonical {
                     .map_err(|_| CanonicalError::Service(Error::Owner))?,
                 account: request.account.clone(),
             };
+            credentials.maintain_once(&SystemClock, 0).await
+                .map_err(CanonicalError::Credential)?;
             canonical_auth::scope(&instance, &key, &request.scope)
                 .await
                 .map_err(CanonicalError::Auth)?;
@@ -734,8 +737,22 @@ pub mod canonical {
             &mut self,
             credentials: &mut CredentialService<V>,
         ) -> Result<worker::Progress, CanonicalError> {
-            self.guard_shared(credentials).await?;
-            self.service.tick().map_err(CanonicalError::Service)
+            if !self.matches_broker(credentials) {
+                return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));
+            }
+            if let Err(e) = credentials.maintain_once(&SystemClock, 0).await {
+                return self.deny(CanonicalError::Credential(e));
+            }
+            let result = async {
+                self.guard_shared(credentials).await?;
+                self.service.tick().map_err(CanonicalError::Service)
+            }.await;
+            let maintenance = credentials.maintain_once(&SystemClock, 0).await;
+            if let Err(e) = maintenance {
+                let _ = self.service.stop_admission();
+                return result.and(Err(CanonicalError::Credential(e)));
+            }
+            result
         }
         pub async fn local_terminal(
             &mut self,
@@ -761,10 +778,23 @@ pub mod canonical {
             ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult,
             CanonicalError,
         > {
-            self.guard_shared(credentials).await?;
-            self.service
-                .local_terminal(key, sequence, action)
-                .map_err(CanonicalError::Service)
+            if !self.matches_broker(credentials) {
+                return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));
+            }
+            if let Err(e) = credentials.maintain_once(&SystemClock, 0).await {
+                return self.deny(CanonicalError::Credential(e));
+            }
+            let result = async {
+                self.guard_shared(credentials).await?;
+                self.service.local_terminal(key, sequence, action)
+                    .map_err(CanonicalError::Service)
+            }.await;
+            let maintenance = credentials.maintain_once(&SystemClock, 0).await;
+            if let Err(e) = maintenance {
+                let _ = self.service.stop_admission();
+                return result.and(Err(CanonicalError::Credential(e)));
+            }
+            result
         }
         pub fn stopping(&self) -> bool {
             self.service.stopping()
@@ -818,11 +848,14 @@ pub mod canonical {
                 return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));
             }
             let stopped = self.service.stop_admission();
-            let now = Self::storage_now()?;
-            if now < self.last_storage_ms {
-                return Err(CanonicalError::Service(Error::Clock));
-            }
-            canonical_auth::revoke_claude_with_broker(
+            let now = match Self::storage_now() {
+                Ok(now) if now >= self.last_storage_ms => now,
+                _ => {
+                    let _ = credentials.suspend_registered(&SystemClock).await;
+                    return Err(CanonicalError::Service(Error::Clock));
+                }
+            };
+            let revoked = canonical_auth::revoke_claude_with_broker(
                 &self.service.instance,
                 credentials,
                 &self.epoch,
@@ -831,7 +864,11 @@ pub mod canonical {
                 true,
             )
             .await
-            .map_err(CanonicalError::Auth)?;
+            .map_err(CanonicalError::Auth);
+            if revoked.is_err() || stopped.is_err() {
+                let _ = credentials.suspend_registered(&SystemClock).await;
+            }
+            revoked?;
             stopped.map_err(CanonicalError::Service)
         }
         pub async fn close(self) -> Result<(), Self> {
