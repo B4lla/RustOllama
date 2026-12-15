@@ -24,11 +24,18 @@ pub const PRODUCT_CREDENTIALS_SOCKET_NAME: &str = "product-credentials-v1.sock";
 pub const CONNECTOR_CONSENT_SOCKET_NAME: &str = "connector-consent-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
-/// Requires a Tokio runtime with I/O enabled.
+/// Ask the kernel for our UID via a socket pair; no environment claim.
+/// Blocking resident hosts have no Tokio context. Enter a short-lived
+/// I/O runtime only in that case; do not block_on a nested runtime.
 pub fn local_uid() -> Result<u32, ControlError> {
-    let (a, _b) = UnixStream::pair()?;
-    Ok(a.peer_cred()?.uid())
+    fn sample()->Result<u32,ControlError>{
+        let (a,_b)=UnixStream::pair()?;
+        Ok(a.peer_cred()?.uid())
+    }
+    if tokio::runtime::Handle::try_current().is_ok(){return sample();}
+    let runtime=tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    let _entered=runtime.enter();
+    sample()
 }
 
 /// A canonical private directory with only trusted/root-owned ancestors. A
@@ -748,6 +755,20 @@ pub struct ConnectorConsentPeer{
 impl ConnectorConsentPeer{
     pub fn new(peer:AuthenticatedPeer)->Self{Self{peer,next:1,closed:false}}
     pub fn uid(&self)->u32{self.peer.uid()}
+    /// Outside a challenge the UI must not send anything. EOF or an
+    /// unsolicited frame retires this peer, even if no review is pending.
+    /// No bytes consumed here may be used for a later approval.
+    pub async fn idle_input(&self)->Result<(),ControlError>{
+        loop{
+            self.peer.0.readable().await?;
+            let mut byte=[0u8;1];
+            match self.peer.0.try_read(&mut byte){
+                Ok(_)=>return Err(ControlError::Invalid),
+                Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>continue,
+                Err(e)=>return Err(e.into()),
+            }
+        }
+    }
     pub async fn review(&mut self,challenge:&crate::connector_consent::Challenge,remaining:Duration)
         ->Result<bool,ControlError>{
         use crate::connector_consent as wire;

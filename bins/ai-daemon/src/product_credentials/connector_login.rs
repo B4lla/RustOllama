@@ -258,3 +258,34 @@ impl ProductCredentials {
             catalog,target,discovery,network_policy,remote_policy,network_authority})
     }
 }
+
+/// Foreground IPC variant of the existing login pipeline. The UI receives
+/// the exact consent challenges, while the browser URL stays in the private
+/// browser handoff. No new login or discovery implementation.
+impl ProductCredentials{
+    pub async fn login_connector_with_consent<C,F,R,V,B>(&mut self,l:Login<'_>,
+        manager:&mut ConnectorManager,book:&mut Book,remote:&RemotePolicy,policy:&Policy,
+        current:V,browser:B,cancel:F,review_tools:R,limits:CasPhysicalLimits,
+    )->Result<Connected>
+    where C:Future<Output=()>,F:FnMut()->C,
+        R:FnOnce(&Target,&Discovery,u64)->Result<Vec<ReviewedToolSpec>>,
+        V:FnMut()->Option<u64>,B:FnMut(&str)->std::result::Result<(),connector_session::Error>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
+        let first=now(1,l.deadline)?;
+        // Initial consent must remain valid through this operation. IPC
+        // limits individual consent to 60 s; do not silently extend it.
+        if l.deadline-first>60_000{return Err(Error::Denied);}
+        let (entry,_)={
+            let (db,broker)=self.ready_parts().map_err(Error::Product)?;
+            context(db.as_ref(),uid,broker,&l,first).await?
+        };
+        let request=l.request();
+        let description=format!("Connect {} account {} at {}. Issuer: {}. OAuth client: {}. Requested scopes: {}. Read-only discovery; separate approval before local custody and publication.",
+            entry.key.id,l.binding.account,entry.endpoint.as_deref().ok_or(Error::Denied)?,
+            l.issuer,l.client_id,l.scopes.join(", "));
+        let mut consent=self.open_connector_consent(l.binding.scope.clone(),l.deadline).await.map_err(Error::Product)?;
+        let mut host=super::connector_consent::ConsentHost{channel:consent.channel(),policy,current,browser};
+        let approval=host.approve(&request,&description,l.deadline).map_err(Error::Protocol)?;
+        self.login_and_discover_connector(l,manager,book,remote,policy,approval,&mut host,cancel,review_tools,limits).await
+    }
+}

@@ -12,15 +12,17 @@ pub struct ConsentChannel{
 }
 pub struct ConsentWorker{
     peer:ConnectorConsentPeer,rx:tokio::sync::mpsc::Receiver<Pending>,closed:Arc<AtomicBool>,
+    instance:Arc<ai_persistence::Instance>,scope:Scope,
 }
-pub fn channel(peer:ConnectorConsentPeer,scope:Scope)->Result<(ConsentChannel,ConsentWorker),Error>{
+fn channel(peer:ConnectorConsentPeer,scope:Scope,instance:Arc<ai_persistence::Instance>)
+    ->Result<(ConsentChannel,ConsentWorker),Error>{
     // Construct only after resolving scope against the canonical F01
     // session at the product boundary, not from a UI claim.
     if scope.project.is_none()||scope.conversation.is_none()
         ||ai_ipc::linux::local_uid().ok()!=Some(peer.uid()){return Err(Error::Denied);}
     let (tx,rx)=tokio::sync::mpsc::channel(1);let closed=Arc::new(AtomicBool::new(false));
-    Ok((ConsentChannel{tx,closed:closed.clone(),next:1,scope},
-        ConsentWorker{peer,rx,closed}))
+    Ok((ConsentChannel{tx,closed:closed.clone(),next:1,scope:scope.clone()},
+        ConsentWorker{peer,rx,closed,instance,scope}))
 }
 impl Drop for ConsentWorker{fn drop(&mut self){self.closed.store(true,Ordering::Release);}}
 impl Drop for ConsentChannel{fn drop(&mut self){self.closed.store(true,Ordering::Release);}}
@@ -28,13 +30,21 @@ impl ConsentWorker{
     /// Run under the independently owned UI IPC task. Stop on disconnect,
     /// expiration or protocol mismatch. Never retry a consent.
     pub async fn run(mut self){
-        while let Some(p)=self.rx.recv().await{
+        loop{
+            let p=tokio::select!{
+                biased;
+                _=self.peer.idle_input()=>break,
+                pending=self.rx.recv()=>match pending{Some(p)=>p,None=>break},
+            };
             if self.closed.load(Ordering::Acquire){break;}
+            if self.instance.verify_live_tool_scope(self.peer.uid(),&self.scope).await.is_err(){break;}
             let Ok(now)=SystemClock.now_ms() else{break;};
             let Some(ms)=p.challenge.expires_ms.checked_sub(now).filter(|ms|*ms>0&&*ms<=60_000) else{break;};
             match self.peer.review(&p.challenge,Duration::from_millis(ms)).await{
                 Ok(approved)=>{
-                    if SystemClock.now_ms().ok().is_none_or(|at|at<now||at>=p.challenge.expires_ms)
+                    if self.closed.load(Ordering::Acquire)
+                        ||self.instance.verify_live_tool_scope(self.peer.uid(),&self.scope).await.is_err()
+                        ||SystemClock.now_ms().ok().is_none_or(|at|at<now||at>=p.challenge.expires_ms)
                         ||p.reply.send(approved).is_err(){break;}
                 },
                 Err(_)=>break,
@@ -107,6 +117,87 @@ impl super::ProductCredentials{
         let uid=peer.uid();
         let (db,_)=self.ready_parts()?;
         db.verify_live_tool_scope(uid,&scope).await.map_err(super::Error::Store)?;
-        channel(peer,scope).map_err(|_|super::Error::Denied)
+        channel(peer,scope,Arc::clone(db)).map_err(|_|super::Error::Denied)
+    }
+}
+
+/// The foreground listener and IPC worker live on one independently driven
+/// I/O runtime. The product owner never releases its existing F01 lease to
+/// open another DB, nor enables a suspended F18 broker to obtain consent.
+pub struct ScopedConsent{
+    channel:ConsentChannel,
+    worker:WorkerGuard,
+}
+impl ScopedConsent{
+    pub fn channel(&mut self)->&mut ConsentChannel{&mut self.channel}
+}
+struct WorkerGuard{
+    stop:tokio::sync::watch::Sender<bool>,
+    thread:Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for WorkerGuard{
+    fn drop(&mut self){
+        let _=self.stop.send(true);
+        if let Some(thread)=self.thread.take(){let _=thread.join();}
+    }
+}
+impl Drop for ScopedConsent{
+    fn drop(&mut self){
+        self.channel.closed.store(true,Ordering::Release);
+        let _=self.worker.stop.send(true);
+    }
+}
+impl super::ProductCredentials{
+    /// Bind exactly one peer for an explicitly initiated operation. The
+    /// read-only inventory daemon stays suspended and never opens this socket.
+    /// On cancellation or normal exit, stop the worker and remove its socket.
+    pub async fn open_connector_consent(&mut self,scope:Scope,accept_until:u64)
+        ->Result<ScopedConsent,super::Error>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|super::Error::Denied)?;
+        let at=SystemClock.now_ms().map_err(super::Error::Host)?;
+        let wait=accept_until.checked_sub(at).filter(|ms|*ms>0&&*ms<=60_000)
+            .ok_or(super::Error::Denied)?;
+        let (db,_)=self.ready_parts()?;
+        db.verify_live_tool_scope(uid,&scope).await.map_err(super::Error::Store)?;
+        let instance=Arc::clone(db);
+        let dir=instance.instance_directory().to_path_buf();
+        let (stop,mut stopped)=tokio::sync::watch::channel(false);
+        let (ready,rx)=tokio::sync::oneshot::channel::<ConsentChannel>();
+        let thread=std::thread::Builder::new().name("mcp-consent-ui".into()).spawn(move||{
+            let Ok(runtime)=tokio::runtime::Builder::new_current_thread().enable_all().build() else{return;};
+            runtime.block_on(async move{
+                let operation=async move{
+                    let listener=match ai_ipc::linux::Listener::bind_connector_consent(&dir){
+                        Ok(l)=>l,Err(_)=>return,
+                    };
+                    let deadline=tokio::time::Instant::now()+Duration::from_millis(wait);
+                    let peer=match tokio::time::timeout_at(deadline,listener.accept()).await{
+                        Ok(Ok(peer)) if peer.uid()==uid=>peer,_=>return,
+                    };
+                    if SystemClock.now_ms().ok().is_none_or(|n|n<at||n>=accept_until)
+                        ||instance.verify_live_tool_scope(uid,&scope).await.is_err(){return;}
+                    let Ok((channel,worker))=channel(ConnectorConsentPeer::new(peer),scope,instance) else{return;};
+                    if ready.send(channel).is_err(){return;}
+                    // Listener remains leased to this one worker; no second
+                    // accept or reconnection while consent is outstanding.
+                    worker.run().await;
+                    drop(listener);
+                };
+                if *stopped.borrow(){return;}
+                tokio::select!{biased;_=stopped.changed()=>{},_=operation=>{}}
+            });
+        }).map_err(|_|super::Error::Denied)?;
+        let worker=WorkerGuard{stop,thread:Some(thread)};
+        let remaining=accept_until.checked_sub(SystemClock.now_ms().map_err(super::Error::Host)?)
+            .filter(|ms|*ms>0).ok_or(super::Error::Denied)?;
+        let channel=tokio::time::timeout(Duration::from_millis(remaining),rx).await
+            .map_err(|_|super::Error::Denied)?.map_err(|_|super::Error::Denied)?;
+        // Recheck after the actual peer acceptance, before returning access.
+        let (db,_)=self.ready_parts()?;
+        db.verify_live_tool_scope(uid,&channel.scope).await.map_err(super::Error::Store)?;
+        if !channel.available()||SystemClock.now_ms().ok().is_none_or(|n|n<at||n>=accept_until){
+            return Err(super::Error::Denied);
+        }
+        Ok(ScopedConsent{channel,worker})
     }
 }
