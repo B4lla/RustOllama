@@ -1117,7 +1117,8 @@ impl DurableBroker {
             return Err(JournalError::Busy);
         }
         let (stop, control) = super::supervised::StopSource::pair(now, deadline);
-        let launched = supervisor.launch(&d.grant(), &prepared, request, control);
+        let launched = supervisor.launch(&d.grant(), &prepared, request,
+            control.bind_native(d.grant()));
         self.register_flight(
             now,
             d,

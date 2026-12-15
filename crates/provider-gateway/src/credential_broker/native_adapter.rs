@@ -1,7 +1,9 @@
 //! Principal-side native subscription adapter boundary. No OAuth token,
 //! cookie, provider home path, API key, generic subprocess or raw output
 //! crosses this interface. The actual official supervisor lives in F13/F14.
-use super::{AccountKey, Dispatch, Hash, Live, Operation, Outcome};
+use super::{AccountKey, Dispatch, Grant, Hash, Live, Operation, Outcome, supervised::Control};
+use ai_domain::RunId;
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{Billing, ThreadBinding};
 use sha2::{Digest, Sha256};
 
@@ -67,8 +69,28 @@ pub struct Prepared {
     max_result_bytes: u64,
     host_observed_ms: u64,
     host_valid_until_ms: u64,
+    grant: Grant,
+    run: RunId,
+    generation: u64,
+    policy: Hash,
+    permit_taken: AtomicBool,
 }
 impl Prepared {
+    /// Transfer the exact broker flight into its Codex process owner.
+    pub fn take_codex_permit(&self, control: Control) -> Result<CodexPermit, Error> {
+        if self.surface != Surface::CodexAppServer
+            || control.native_grant() != Some(self.grant)
+            || control.deadline_ms() > self.deadline_ms
+            || control.stop_requested()
+            || self.permit_taken.swap(true, Ordering::AcqRel)
+        {
+            return Err(Error::UntrustedHost);
+        }
+        Ok(CodexPermit { control, run: self.run.clone(), generation: self.generation,
+            thread: self.thread.clone(), policy: self.policy,
+            request_sha256: self.request_sha256, sent: false })
+    }
+
     pub fn surface(&self) -> Surface {
         self.surface
     }
@@ -123,6 +145,48 @@ impl Prepared {
     }
 }
 
+/// Linear authority for one broker-reviewed Codex text turn. This carries
+/// the actual broker stop channel, not an IPC Boolean. Official identity,
+/// containment and local journal checks remain independently mandatory.
+pub struct CodexPermit {
+    control: Control,
+    run: RunId,
+    generation: u64,
+    thread: ThreadBinding,
+    policy: Hash,
+    request_sha256: Hash,
+    sent: bool,
+}
+impl CodexPermit {
+    pub(crate) fn check(&self, now: u64, run: &RunId, generation: u64,
+        thread: &ThreadBinding, policy: Hash) -> Result<(), Error> {
+        if self.control.stop_requested() || now >= self.control.deadline_ms()
+            || &self.run != run || self.generation != generation
+            || &self.thread != thread || self.policy != policy
+        {
+            return Err(Error::UntrustedHost);
+        }
+        Ok(())
+    }
+    pub(crate) fn check_run(&self, now: u64, run: &RunId, thread: &ThreadBinding,
+        policy: Hash) -> Result<(), Error> {
+        self.check(now, run, self.generation, thread, policy)
+    }
+    pub(crate) fn deadline_ms(&self) -> u64 { self.control.deadline_ms() }
+    pub(crate) fn claim_text(&mut self, text: &str) -> Result<(), Error> {
+        let digest: Hash = Sha256::digest(text.as_bytes()).into();
+        if self.sent || digest != self.request_sha256 || self.control.stop_requested() {
+            return Err(Error::InvalidPayload);
+        }
+        self.sent = true;
+        Ok(())
+    }
+    pub(crate) async fn observe<F: std::future::Future>(&mut self, f: F)
+        -> Result<F::Output, super::supervised::StopReason> {
+        self.control.observe(f).await
+    }
+}
+
 /// Terminal evidence from the supervised local adapter. A successful
 /// protocol reply or interrupt ACK alone is NOT a terminal result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +238,11 @@ pub(super) fn prepare(
         max_result_bytes: d.access().limits.max_result_bytes,
         host_observed_ms: host.observed_ms,
         host_valid_until_ms: host.valid_until_ms,
+        grant: d.grant(),
+        run: d.access().job.run.clone(),
+        generation: credential.generation,
+        policy: d.access().policy_revision,
+        permit_taken: AtomicBool::new(false),
     })
 }
 
