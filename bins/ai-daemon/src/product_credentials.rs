@@ -872,13 +872,15 @@ fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed
 /// Explicit daemon entrypoint. Startup commands change startup journals.
 /// Serve retains the same lease and exposes only read-only metadata.
 /// Never accept credentials or provider secrets here.
-pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials registry-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
+pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials registry-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-check <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupAction {
     Reopen,
     Provision,
     Serve,
     RegistryInit,
+    CodexJournalInit,
+    CodexJournalCheck,
 }
 fn installation_hex(raw: &str) -> Option<Hash> {
     if raw.len() != 64
@@ -954,6 +956,8 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
         Some("provision") => StartupAction::Provision,
         Some("serve") => StartupAction::Serve,
         Some("registry-init") => StartupAction::RegistryInit,
+        Some("codex-journal-init") => StartupAction::CodexJournalInit,
+        Some("codex-journal-check") => StartupAction::CodexJournalCheck,
         _ => return Err(cli_error()),
     };
     if confirmation != "--reviewed-boundary" {
@@ -1000,7 +1004,8 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
         }
     }
     let mut owner = match action {
-        StartupAction::Reopen | StartupAction::Serve | StartupAction::RegistryInit => {
+        StartupAction::Reopen | StartupAction::Serve | StartupAction::RegistryInit
+        | StartupAction::CodexJournalInit | StartupAction::CodexJournalCheck => {
             ProductCredentials::reopen(&dir, installation, witness, vault, true).await
         }
         StartupAction::Provision => {
@@ -1032,6 +1037,21 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
         let suspended = owner.suspend().await.map_err(|_| cli_error());
         result.and(suspended)?;
         println!("native_registry_initialized=true authentication_enabled=false");
+    }
+    if action == StartupAction::CodexJournalInit {
+        let prompt = format!("Initialize the private Codex journal under {:?} and its independent OS witness. Existing files or witness records will not be overwritten. No login or broker enablement.", dir);
+        if !terminal.challenge(&prompt, std::time::Duration::from_secs(20))
+            .await.map_err(|_| cli_error())? { return Err(cli_error()); }
+        let result = owner.initialize_codex_journal(true).await.map_err(|_| cli_error());
+        let suspended = owner.suspend().await.map_err(|_| cli_error());
+        result.and(suspended)?;
+        println!("codex_journal_initialized=true authentication_enabled=false");
+    }
+    if action == StartupAction::CodexJournalCheck {
+        let result = owner.open_codex_journal().await.map(|_| ()).map_err(|_| cli_error());
+        let suspended = owner.suspend().await.map_err(|_| cli_error());
+        result.and(suspended)?;
+        println!("codex_journal_published=true authentication_enabled=false");
     }
     if let Some(signals) = signals.as_mut() {
         serve_inventory(&mut owner, &dir, signals).await?;
