@@ -458,3 +458,48 @@ fn discovery_preserves_duplicate_schema_keys_for_strict_review(){
     assert_eq!(text.matches(r#""type""#).count(),2);
     assert!(ai_tool_broker::schema::Schema::parse(text).is_err());
 }
+
+
+#[test]
+fn remote_projection_requires_two_exact_reviews_and_authoritative_receipt(){
+    use sha2::{Digest,Sha256};
+    let scope=scope();let entry=entry();
+    let raw=m::encode(vec![entry.clone()]).unwrap();let digest=Sha256::digest(&raw).into();
+    let mut catalog=m::Catalog::new(scope.clone(),[2;32]).unwrap();
+    let mut manager=c::ConnectorManager::new(scope.clone(),[3;32]).unwrap();
+    let ev=m::Evidence{key:entry.key.clone(),entry_digest:m::entry_digest(&entry).unwrap(),
+        trust:m::Trust::PublisherReviewed,evidence:[4;32]};
+    let generation=catalog.load(&scope,0,&raw,digest,&[ev],1,1000).unwrap();
+    let change=catalog.prepare_fresh(&scope,generation,m::Operation::Install,&entry.key,2).unwrap();
+    let catalog_policy=ask(change.request());
+    let approval=catalog_policy.approve(change.request(),2,50).unwrap();
+    assert!(matches!(catalog.authorize_remote(&scope,change,&manager,&catalog_policy,approval,3,100),Err(m::Error::Denied)));
+    let change=catalog.prepare_fresh(&scope,generation,m::Operation::Install,&entry.key,4).unwrap();
+    let plan=j::Plan::prepare(&scope,&change,None,None,"manifest",[9;32],"review",false).unwrap();
+    let catalog_policy=ask(change.request());
+    let approval=catalog_policy.approve(change.request(),4,100).unwrap();
+    let next=change.next().unwrap().clone();
+    let authorized=catalog.authorize_remote(&scope,change,&manager,&catalog_policy,approval,5,100).unwrap();
+    catalog.check_authorized_remote(&scope,&authorized,&manager,6).unwrap();
+    let request=j::journal_request(&scope,&plan).unwrap();
+    assert_ne!(request.fingerprint,authorized.change().request().fingerprint);
+    let journal_policy=ask(&request);
+    let second=journal_policy.approve(&request,6,100).unwrap();
+    plan.authorize_commit(&scope,&journal_policy,second,7).unwrap();
+    let head=j::Head{installation:entry.key.id.clone(),revision:1,activation:1,
+        active:Some(j::Version{revision:1,installed:next}),retired:false};
+    let step=plan.step().fingerprint;
+    let receipt=plan.confirm(&scope,j::Committed{step,head:head.clone(),evidence:[10;32],accounts_revoked:true},true).unwrap();
+    let generation=catalog.project_remote(&scope,authorized,&mut manager,receipt,8).unwrap();
+    assert_eq!(catalog.installed(&scope).unwrap().len(),1);
+    assert_eq!(manager.health(&c::AccountKey{connector:entry.key.id.clone(),account:"account".into()},9).unwrap(),c::Health::Installed);
+    let mut restored=m::Catalog::new(scope.clone(),[11;32]).unwrap();
+    let mut fresh=c::ConnectorManager::new(scope.clone(),[12;32]).unwrap();
+    restored.restore_remote_installations(&scope,0,&mut fresh,vec![m::RemoteInstallation{head,entry:entry.clone(),history:vec![]}],10,true).unwrap();
+    assert_eq!(restored.installed(&scope).unwrap(),catalog.installed(&scope).unwrap());
+    assert_eq!(fresh.health(&c::AccountKey{connector:entry.key.id.clone(),account:"account".into()},11).unwrap(),c::Health::Installed);
+    let page=restored.page(&scope,restored.revision(),&m::Filter::default(),None,10,12).unwrap();
+    assert_eq!(page.cards[0].trust,m::Trust::Unverified);
+    assert!(restored.prepare_fresh(&scope,restored.revision(),m::Operation::Update,&entry.key,13).is_err());
+    assert_eq!(generation,catalog.revision());
+}
