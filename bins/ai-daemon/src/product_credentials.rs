@@ -521,6 +521,52 @@ impl ProductCredentials {
         runtime.resume_successor_terminal(db,broker,run,decoder,next_run,correlation,access,resume,frame_limit,
             terminal,||SystemClock.now_ms().unwrap_or(u64::MAX),review).await
     }
+
+    /// Offer manual compaction only on the exact already-retained worker
+    /// with a canonical maintenance run and the product's live broker.
+    pub async fn prepare_codex_maintenance<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,maintenance:ai_domain::RunId,
+    )->Result<(),crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_provider::Error as RuntimeError;
+        let key=run.segment().thread.binding().selection().account.clone();
+        let db=self.instance_handle();
+        self.codex_gate(&key).await?;
+        let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|RuntimeError::Binding)?;
+        runtime.enter_maintenance(&db,maintenance,run,decoder,nonce,
+            ||SystemClock.now_ms().unwrap_or(u64::MAX)).await?;
+        if let Err(e)=self.codex_gate(&key).await{runtime.fence_supervision();return Err(e);}
+        Ok(())
+    }
+    /// Drive the maintenance proposal and publish a distinct canonical
+    /// receipt. Caller retains the physical authority and fresh reviews;
+    /// neither a GUI click nor this driver creates a maintenance run.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_codex_maintenance<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,
+        compact_gate:&mut ai_provider_gateway::compaction::Gate,
+        access:ai_provider_gateway::lifecycle::AccessReview,
+        resume:ai_provider_gateway::lifecycle::sessions::ResumeReview,
+        expected_sequence:u64,timeout_ms:u64,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+        review:impl FnOnce(&ai_provider_gateway::lifecycle::process::reuse::Retention,&ai_provider_gateway::lifecycle::Lease)
+            ->Result<(ai_provider_gateway::lifecycle::process::reuse::Review,ai_provider_gateway::compaction::Live,ai_provider_gateway::compaction::Review),ai_provider_gateway::lifecycle::process::Error>,
+    )->Result<Option<crate::codex_provider::CompactResult>,crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority+ai_provider_gateway::lifecycle::process::compact::Host,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        let db=self.instance_handle();
+        let key=run.segment().thread.binding().selection().account.clone();
+        runtime.drive_maintenance_terminal_guarded(&db,run,decoder,compact_gate,access,resume,
+            expected_sequence,timeout_ms,terminal,||SystemClock.now_ms().unwrap_or(u64::MAX),
+            async ||self.codex_gate(&key).await,review).await
+    }
     /// Prepare an offer on the exact retained product instance from
     /// already-authorized F09 text derivatives. The file selection/import
     /// authority is deliberately separate from this native dispatch.
