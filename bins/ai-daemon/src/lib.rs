@@ -29,6 +29,13 @@ pub mod browser_owned;
 #[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
 pub mod browser_rpc;
 
+#[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+pub mod codex_provider;
+#[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+pub mod codex_selection;
+#[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+pub mod codex_admission;
+
 #[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
 pub mod canonical_provider;
 
