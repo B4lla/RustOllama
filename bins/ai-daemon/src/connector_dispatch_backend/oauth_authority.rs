@@ -21,6 +21,7 @@ use tokio::{runtime::{Runtime,Handle},sync::Mutex};
 /// credential_ref is deliberately explicit: cred_<64 lowercase hex>.
 /// Legacy/unknown locator encodings are not guessed or accepted.
 pub struct ReviewedAccount {
+    pub installation_scope:ai_persistence::PreferenceScope,
     pub session:Session,
     pub catalog:CatalogKey,
     pub credential:CredentialRef,
@@ -43,6 +44,7 @@ impl ReviewedAccount {
         let r=self.stage.record();let b=r.binding();let s=&self.session.binding;
         if now>=self.expires_ms||self.expires_ms>r.expires_ms()||self.catalog.account.epoch!=b.account_epoch
             ||&b.scope!=scope||b.connector!=s.key.connector||b.account!=s.key.account
+            ||self.catalog.account.account!=b.account
             ||b.manifest!=s.manifest_sha256||b.policy_revision!=s.policy_revision
             ||self.credential.account.owner!=scope.owner
             ||self.credential.account.provider.as_str()!=b.connector
@@ -99,6 +101,11 @@ impl<B:OsStore+Send,H:LocalHost> LocalOAuthAuthority<'_,B,H>{
     /// reference. Ambiguous active slots, revocation and disabled service
     /// all deny; no fallback to another credential generation.
     fn current_credential(&self,account:&ReviewedAccount,now:u64)->Result<()>{
+        let (_,session)=self.mounted.as_ref().ok_or(JournalError)?;
+        let reference=credential_ref(&account.credential);
+        self.wait(self.db.verify_brokered_connector_record(self.uid,&account.installation_scope,
+            session,&account.catalog.account,account.stage.record(),
+            environment(account.session.binding.environment),&reference,now))?;
         let service=&self.service;
         let key=&account.credential.account;
         let selected=self.wait(async move{

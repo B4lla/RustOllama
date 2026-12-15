@@ -356,6 +356,7 @@ impl<B:OsStore> Runtime<B>{
 /// explicit restoration still requires fresh verified issuer metadata.
 #[cfg(feature="credential-mcp-oauth")]
 pub struct McpLogin {
+    pub installation_scope:ai_persistence::PreferenceScope,
     pub key:ai_persistence::ConnectorAccountKey,
     pub credential:ai_provider_gateway::credential_broker::CredentialRef,
     pub record:ai_tool_broker::connector_oauth::broker_record::Record,
@@ -445,7 +446,7 @@ impl<B:OsStore> Runtime<B>{
             installation,&binding.account,binding.account_epoch,binding.manifest,environment,
             &credential_ref(&credential),recorded,&record,limits).await
             .map_err(|cause|E::PublicationPending{credential:credential.clone(),cause:Some(cause)})?;
-        Ok(McpLogin{key,credential,record})
+        Ok(McpLogin{installation_scope:installation_scope.clone(),key,credential,record})
     }
 }
 
@@ -546,6 +547,35 @@ impl<B:OsStore> Runtime<B>{
         if service.select_credential(fresh,&account,Purpose::Connector).await.map_err(E::Authority)?!=credential{
             return Err(E::Denied);
         }
-        Ok(McpLogin{key:key.clone(),credential,record})
+        Ok(McpLogin{installation_scope:scope.clone(),key:key.clone(),credential,record})
+    }
+}
+
+
+#[cfg(feature="credential-mcp-oauth")]
+impl McpLogin{
+    /// Consume the actual adopted/restored account when constructing the
+    /// existing mount input. Discovery and tool-id mapping must already be
+    /// independently reviewed and committed in F01. No additional vault,
+    /// implicit exposure, or second account credential is constructed.
+    pub fn into_reviewed_account(self,catalog:ai_persistence::CatalogKey,
+        session:ai_tool_broker::connectors::invocation::dispatcher::mcp::Session,
+        tools:std::collections::BTreeMap<ai_tool_broker::toolset::ToolKey,String>,
+        expires_ms:u64,now:u64)->std::result::Result<
+            crate::connector_dispatch_backend::ReviewedAccount,McpLoginError>{
+        use ai_provider_gateway::credential_broker::mcp_adapter::route::Slot;
+        use ai_tool_broker::connector_oauth::broker_record::Stage;
+        let b=self.record.binding();let s=&session.binding;
+        if catalog.account!=self.key||now>=expires_ms||expires_ms>self.record.expires_ms()
+            ||s.key.connector!=b.connector||s.key.account!=b.account||s.manifest_sha256!=b.manifest
+            ||s.policy_revision!=b.policy_revision||tools.is_empty()||tools.len()>256
+            ||tools.keys().any(|k|k.connector!=b.connector||k.account!=b.account){
+            return Err(McpLoginError::Denied);
+        }
+        let stage=Stage::new(self.record,now).map_err(McpLoginError::OAuth)?;
+        Ok(crate::connector_dispatch_backend::ReviewedAccount{
+            installation_scope:self.installation_scope,session,catalog,credential:self.credential,
+            stage,route:Slot::new(),tools,expires_ms,
+        })
     }
 }

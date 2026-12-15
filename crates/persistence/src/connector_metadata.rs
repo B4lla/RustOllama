@@ -125,7 +125,31 @@ impl Instance {
         session:&SessionId,key:&ConnectorAccountKey,binding:ai_tool_broker::connector_oauth::Binding,
         metadata:ai_tool_broker::connector_oauth::Metadata,environment:ConnectorEnvironment,
         vault_ref:&str,now:u64)->Result<ai_tool_broker::connector_oauth::broker_record::Record>{
-        use ai_tool_broker::connector_oauth::broker_record::{Record,MAX_METADATA_BYTES};
+        use ai_tool_broker::connector_oauth::broker_record::Record;
+        let raw=self.brokered_connector_record_bytes(uid,scope,session,key,&binding,environment,vault_ref,now).await?;
+        let record=Record::restore_metadata(&raw,binding,metadata,now).map_err(|_|StoreError::AuthorityTransition)?;
+        if broker_locator(record.locator())!=vault_ref{return Err(StoreError::AuthorityTransition);}
+        Ok(record)
+    }
+    /// Validate the same non-secret record at mount and before a new grant.
+    /// No metadata supplied by the caller can replace the persisted bytes.
+    #[cfg(feature="credential-mcp-oauth")]
+    pub async fn verify_brokered_connector_record(&self,uid:u32,scope:&PreferenceScope,
+        session:&SessionId,key:&ConnectorAccountKey,
+        record:&ai_tool_broker::connector_oauth::broker_record::Record,
+        environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<()> {
+        if broker_locator(record.locator())!=vault_ref{return Err(StoreError::AuthorityTransition);}
+        let raw=self.brokered_connector_record_bytes(uid,scope,session,key,record.binding(),environment,vault_ref,now).await?;
+        if raw!=record.metadata_bytes(now).map_err(|_|StoreError::AuthorityTransition)?{
+            return Err(StoreError::AuthorityTransition);
+        }
+        Ok(())
+    }
+    #[cfg(feature="credential-mcp-oauth")]
+    async fn brokered_connector_record_bytes(&self,uid:u32,scope:&PreferenceScope,
+        session:&SessionId,key:&ConnectorAccountKey,binding:&ai_tool_broker::connector_oauth::Binding,
+        environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<Vec<u8>>{
+        use ai_tool_broker::connector_oauth::broker_record::MAX_METADATA_BYTES;
         if binding.account!=key.account||binding.account_epoch!=key.epoch{return Err(StoreError::AuthorityTransition);}
         let object=broker_object(vault_ref)?;
         let mut tx=self.pool.begin().await?;
@@ -145,10 +169,7 @@ impl Instance {
             .fetch_optional(&mut *tx).await?;
         let hash=decode_hash(hash.ok_or(StoreError::AuthorityTransition)?)?;
         tx.commit().await?;
-        let raw=self.read_cas_bytes(uid,scope,&object,hash,MAX_METADATA_BYTES as u64).await?;
-        let record=Record::restore_metadata(&raw,binding,metadata,now).map_err(|_|StoreError::AuthorityTransition)?;
-        if broker_locator(record.locator())!=vault_ref{return Err(StoreError::AuthorityTransition);}
-        Ok(record)
+        self.read_cas_bytes(uid,scope,&object,hash,MAX_METADATA_BYTES as u64).await
     }
     /// Opaque vault reference only. The caller must not supply a credential.
     pub async fn record_connector_account(&mut self,uid:u32,scope:&PreferenceScope,inst:&str,account:&str,expected_epoch:u64,environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<ConnectorAccountKey> {
