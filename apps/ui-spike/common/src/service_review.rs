@@ -787,6 +787,11 @@ impl View{
         (self.revision!=u64::MAX).then_some(crate::ChatToken{generation:self.revision,start:0})
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_sequence(&self,token:crate::ChatToken,index:usize)->Option<u64>{
+        if self.history_transcript_token()!=Some(token){return None;}
+        self.current_history_snapshot()?.sequence(index)
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn history_copy_original(&self,token:crate::ChatToken,index:usize,expected:&str)->Option<String>{
         if self.history_transcript_token()!=Some(token){return None;}
         self.current_history_snapshot()?.copy_original(index,expected)

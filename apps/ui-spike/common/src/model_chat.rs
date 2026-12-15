@@ -137,6 +137,13 @@ impl Model {
         self.composer.apply(command)
     }
     /// Rendering/copy authority, distinct from the fixture search index.
+    pub fn transcript_sequence(&self,index:usize,token:Option<ChatToken>)->Option<u64>{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
+            return self.service_review.history_sequence(token?,index);
+        }
+        let _=(index,token);None
+    }
     pub fn transcript_token(&self)->Option<ChatToken>{
         if self.display.panel!=Panel::Chat{return None;}
         #[cfg(all(target_os="linux",feature="history-ipc"))]

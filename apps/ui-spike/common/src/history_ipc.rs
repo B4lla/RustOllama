@@ -255,6 +255,7 @@ impl Snapshot{
         Self{reply,display,verified_sequence:None,previous:Vec::new(),selected:None,body_offset:0}
     }
     pub(crate) fn display(&self)->&crate::Display{&self.display}
+    pub(crate) fn sequence(&self,index:usize)->Option<u64>{Some(self.reply.entries.get(index)?.sequence)}
     pub(crate) fn copy_original(&self,index:usize,expected:&str)->Option<String>{
         let row=self.display.rows.get(index)?;
         if row.index!=index||row.chat.as_ref()?.source!=expected{return None;}
@@ -404,6 +405,7 @@ mod tests{
             history::Entry{sequence:101,id:"third".into(),role:"assistant".into(),body:"a\u{1b}b".into(),created_ms:3}],..Default::default()};
         let page=Snapshot::new(reply);
         assert_eq!(page.display().rows.len(),3);
+        assert_eq!(page.sequence(0),Some(42));assert_eq!(page.sequence(1),Some(100));assert_eq!(page.sequence(3),None);
         assert!(matches!(page.display().rows[0].chat.as_ref().map(|m|&m.markdown),Some(crate::Markdown::Rendered(_))));
         let preview=page.display().rows[1].chat.as_ref().map(|m|m.source.as_str()).unwrap_or_default();
         assert!(preview.len()<body.len());assert_eq!(page.copy_original(1,preview),Some(body));

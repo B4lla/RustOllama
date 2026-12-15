@@ -550,6 +550,13 @@ impl Model {
     }
 
     pub fn display(&self) -> &Display { &self.display }
+    pub fn page_navigation_available(&self,forward:bool)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
+            return self.service_review.action(Panel::Chat,if forward{ServiceReviewCommand::HistoryIpcNext}else{ServiceReviewCommand::HistoryIpcPrevious}).is_some();
+        }
+        if forward{self.display.can_next()}else{self.display.can_previous()}
+    }
     /// A manual observation, separate from the synthetic rows and never a live connection.
     #[cfg(feature="manual-pty")]
     pub fn manual_pty_visible(&self)->bool{self.manual_pty.visible(self.display.panel)}
@@ -840,6 +847,14 @@ impl Model {
         if self.workspace_view.mutation_in_flight() && !matches!(action,Action::SetLocale(_)|Action::SetTheme(_)){return false;}
         if self.git_capture_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::SetDiffMode(_)) { return false; }
         if self.workspace_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::ToggleFolder(_) | Action::OpenFile { .. } | Action::ExplorerFilter { .. } | Action::ExplorerClear { .. } | Action::ExplorerEdge { .. } | Action::ExplorerOpen { .. } | Action::ExplorerContentOpen { .. }) { return false; }
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
+            let command=match action{Action::Previous=>Some(ServiceReviewCommand::HistoryIpcPrevious),Action::Next=>Some(ServiceReviewCommand::HistoryIpcNext),_=>None};
+            if let Some(command)=command{
+                let next=self.service_review.action(Panel::Chat,command);
+                return next.is_some_and(|a|self.dispatch_inner(a));
+            }
+        }
         let (panel, start) = match action {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{

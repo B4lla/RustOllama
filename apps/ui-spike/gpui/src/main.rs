@@ -426,7 +426,7 @@ fn markdown_block(block:&Block,palette:Palette,copy:Option<(ChatCodeToken,WeakEn
     node.child(markdown_text(&block.spans,block.kind,palette)).into_any_element()
 }
 
-fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>, marker: &'static str, token:Option<ChatToken>,pick:Option<ControlSpec>) -> impl IntoElement + use<> {
+fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>, marker: &'static str, token:Option<ChatToken>,pick:Option<ControlSpec>,sequence:Option<u64>) -> impl IntoElement + use<> {
     let expected = message.source.clone();
     let code_entity=entity.clone();
     let keyboard_entity=entity.clone();
@@ -454,7 +454,7 @@ fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Loc
         });
     let mut header=div().flex().flex_wrap().items_center().gap(px(SPACE_SMALL))
         .child(div().text_color(rgb(palette.muted)).font_weight(FontWeight::BOLD)
-            .child(format!("{marker}{} · {}",message.role.label(locale),index+1))).child(copy);
+            .child(format!("{marker}{} · {}",message.role.label(locale),sequence.map_or_else(||(index+1).to_string(),|seq|format!("#{seq}"))))).child(copy);
     if let Some(spec)=pick{
         let visual=spec.state().visual(palette);
         if let Some(action)=spec.action{
@@ -580,7 +580,7 @@ fn diff_cell(cell: Option<&DiffCell>, palette: Palette) -> impl IntoElement + us
 }
 
 fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Palette, mode: ChatMode, locale: Locale,
-    entity: WeakEntity<Shell>, focus: Option<usize>, markers: Vec<&'static str>, visuals:Vec<VisualLine>, chat_token:Option<ChatToken>,chat_picks:Vec<Option<ControlSpec>>) -> impl IntoElement + use<> {
+    entity: WeakEntity<Shell>, focus: Option<usize>, markers: Vec<&'static str>, visuals:Vec<VisualLine>, chat_token:Option<ChatToken>,chat_picks:Vec<Option<ControlSpec>>,sequences:Vec<Option<u64>>) -> impl IntoElement + use<> {
     state.prepare(page, mode, locale, focus);
     let rows = Arc::clone(&page.rows);
     let content = list(state.state.clone(), move |index, _, _| {
@@ -620,7 +620,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
             item.child(code_line(code, row.fold_action, row.action, locale, palette, &entity))
         } else if let Some(message) = &row.chat {
             item.child(chat_message(message, row.index, mode, locale, palette, entity.clone(),
-                markers.get(index).copied().unwrap_or(""),chat_token,chat_picks.get(index).copied().flatten()))
+                markers.get(index).copied().unwrap_or(""),chat_token,chat_picks.get(index).copied().flatten(),sequences.get(index).copied().flatten()))
         } else if let Some(spans) = &row.terminal {
             let marker = if marked { "▸" } else if matched { "•" } else { " " };
             item.child(div().flex().child(div().w(px(12.)).text_color(rgb(palette.accent)).child(marker))
@@ -675,8 +675,8 @@ impl Render for Shell {
         let mut toolbar = div().flex().gap(px(SPACE_SMALL)).items_center().flex_wrap()
             .child(control("refresh",locale.text(Text::Refresh),Action::Refresh,true,false,palette,cx));
         if has_page_controls(panel){
-            toolbar=toolbar.child(control("previous",locale.text(Text::Previous),Action::Previous,page.can_previous(),false,palette,cx))
-                .child(control("next",locale.text(Text::Next),Action::Next,page.can_next(),false,palette,cx));
+            toolbar=toolbar.child(control("previous",locale.text(Text::Previous),Action::Previous,self.model.page_navigation_available(false),false,palette,cx))
+                .child(control("next",locale.text(Text::Next),Action::Next,self.model.page_navigation_available(true),false,palette,cx));
         }
         if has_large_fixture_control(panel){toolbar=toolbar.child(control("large-source",locale.text(Text::LargeFixture),Action::OpenLargeSource,self.model.can_open_large_source(),false,palette,cx));}
         let mut settings_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
@@ -965,7 +965,8 @@ impl Render for Shell {
         let primary = primary.child(page_view(self.model.presentation_display(), "primary-page", &mut self.primary,
             palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.primary_focus_row(),
             self.model.presentation_display().rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect(),self.model.visual_lines().to_vec(),self.model.transcript_token(),
-            self.model.presentation_display().rows.iter().map(|r|if r.chat.is_some(){self.model.chat_pick(r.index)}else{None}).collect()));
+            self.model.presentation_display().rows.iter().map(|r|if r.chat.is_some(){self.model.chat_pick(r.index)}else{None}).collect(),
+            self.model.presentation_display().rows.iter().map(|r|self.model.transcript_sequence(r.index,self.model.transcript_token())).collect()));
         let primary = if plan.split_axis.is_some() { primary.flex_basis(relative(f32::from(plan.primary_share)/100.)) } else { primary };
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {
@@ -985,7 +986,7 @@ impl Render for Shell {
                 .border_1().border_color(rgb(palette.border)).p(px(SPACE))
                 .child(secondary.heading_for(locale)).child(self.model.secondary_caption())
                 .child(controls).child(secondary.status_for(locale))
-                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None, Vec::new(), Vec::new(),None,Vec::new())));
+                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None, Vec::new(), Vec::new(),None,Vec::new(),Vec::new())));
         } else {
             self.secondary.clear();
         }

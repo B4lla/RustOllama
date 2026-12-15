@@ -253,8 +253,8 @@ fn landing_target(model: RwSignal<Model>, secondary: bool) -> impl Fn() -> Optio
 
 fn static_control_state(m:&Model,action:Action)->ControlState{
     let enabled=match action{
-        Action::Previous=>m.display().can_previous(),
-        Action::Next=>m.display().can_next(),
+        Action::Previous=>m.page_navigation_available(false),
+        Action::Next=>m.page_navigation_available(true),
         Action::OpenLargeSource=>m.can_open_large_source(),
         Action::SaveSession=>m.session_enabled(),
         Action::SetDiffMode(_)=>m.display().panel==Panel::Changes&&!m.display().loading&&m.display().error.is_none(),
@@ -442,7 +442,7 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, ui:ReadUi,to
     let raw = blocks.is_none();
     v_stack((
         h_stack((
-            label(move || model.with(|m| format!("{}{} · {}", m.chat_match_marker(index), role.label(m.locale()), index+1)))
+            label(move || model.with(|m| format!("{}{} · {}", m.chat_match_marker(index), role.label(m.locale()), m.transcript_sequence(index,token).map_or_else(||(index+1).to_string(),|seq|format!("#{seq}")))))
                 .style(move |s| s.font_bold().color(color(model.with(|m| m.palette().muted)))),
             button(label(move || model.with(|m| m.text(Text::ChatCopy)))).keyboard_navigable().action(move || {
                 if let Some(text) = model.with(|m|token.and_then(|t|m.chat_copy_at(t,index,&expected))) {
@@ -565,7 +565,7 @@ fn raw_chat_row(message: ChatMessage, index: usize, ui: ReadUi, token:Option<Cha
     let lines: Vec<String> = raw_lines(&message.source).map(str::to_owned).collect();
     v_stack((
         h_stack((
-            label(move || model.with(|m| format!("{}{} · {}", m.chat_match_marker(index), role.label(m.locale()), index+1)))
+            label(move || model.with(|m| format!("{}{} · {}", m.chat_match_marker(index), role.label(m.locale()), m.transcript_sequence(index,token).map_or_else(||(index+1).to_string(),|seq|format!("#{seq}")))))
                 .style(move |s| s.font_bold().color(color(model.with(|m| m.palette().muted)))),
             button(label(move || model.with(|m| m.text(Text::ChatCopy)))).keyboard_navigable().action(move || {
                 if let Some(text) = model.with(|m|token.and_then(|t|m.chat_copy_at(t,index,&expected))) {
