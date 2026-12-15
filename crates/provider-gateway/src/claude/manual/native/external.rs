@@ -1,9 +1,12 @@
 //! Linux operator-only preview and direct foreground invocation of the external CLI.
 //! Not the managed native session launcher. No shell execution of preview text,
-//! prompt forwarding, credentials, capture, automatic retry or routing.
+//! prompt forwarding, credential capture, automatic retry or routing.
+//! The fixed auth JSON diagnostic retains only a redacted typed report.
 //! The offline CLI and shared product use the same foreground owner.
 use super::{Error,binary_sha256,status::ExternalPaths};
-use std::{io::{self,IsTerminal},path::{Path,PathBuf},process::{Child,Command}};
+use std::{io::{self,IsTerminal},path::{Path,PathBuf},process::{Child,Command,Stdio},time::Duration};
+use tokio::io::AsyncReadExt;
+use super::status;
 use super::catalog::{self,Catalog};
 use crate::AccountKey;
 
@@ -61,6 +64,9 @@ impl Preview{
     /// Caller retains catalog/instance leases for the direct child.
     /// This does not contain descendants or prove release after child exit.
     pub fn foreground_command(&self,confirmed_hash:&str)->Result<Command,Error>{
+        self.command_with_args(confirmed_hash,self.mode.args())
+    }
+    fn command_with_args(&self,confirmed_hash:&str,args:&[&str])->Result<Command,Error>{
         if self.sha256_hex()!=confirmed_hash||binary_sha256(&self.exe)?!=self.sha256{
             return Err(Error::Changed);
         }
@@ -70,7 +76,7 @@ impl Preview{
             .env("TERM",std::env::var_os("TERM").filter(|s|!s.is_empty()).unwrap_or_else(||"xterm".into()))
             .env("HOME",&self.paths.home).env("CLAUDE_CONFIG_DIR",&self.paths.config)
             .env("TMPDIR",&self.paths.temp);
-        command.args(self.mode.args());
+        command.args(args);
         Ok(command)
     }
     /// Private operator output, not a model-facing tool or automatic command.
@@ -90,6 +96,10 @@ pub enum RunError{
     Fence(catalog::Error),
     Spawn(io::Error),
     Wait(io::Error),
+    Diagnostic(status::Error),
+    DiagnosticTimeout,
+    DiagnosticInterrupted,
+    DiagnosticExit,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct DirectExit{
@@ -113,6 +123,50 @@ impl PreparedRun{
     }
     pub fn sha256_hex(&self)->String{self.preview.sha256_hex()}
     pub fn mode(&self)->Mode{self.preview.mode}
+    /// Official CLI JSON diagnostic only; not a native login or
+    /// authorization proof. Same profile, hash and durable fence as run.
+    /// No raw report, email, organization or stderr reaches the caller.
+    pub async fn diagnose(mut self,confirmed_hash:&str)->Result<status::Report,RunError>{
+        if self.preview.mode!=Mode::AuthStatus{return Err(RunError::Native(Error::Account));}
+        if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
+            return Err(RunError::NotTerminal);
+        }
+        let mut command=self.preview.command_with_args(confirmed_hash,&["auth","status","--json"])
+            .map_err(RunError::Native)?;
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        self.catalog.begin_external_run(&self.account).map_err(RunError::Fence)?;
+        let fence=self.catalog.diagnostic_fence(&self.account).map_err(RunError::Fence)?;
+        let mut command=tokio::process::Command::from(command);
+        command.kill_on_drop(true);
+        let mut child=command.spawn().map_err(RunError::Spawn)?;
+        let Some(stdout)=child.stdout.take() else{return Err(RunError::DiagnosticExit);};
+        let result=tokio::time::timeout(Duration::from_secs(30),async{
+            let read=async{
+                let mut bytes=Vec::new();
+                stdout.take((status::MAX_REPORT_BYTES+1) as u64).read_to_end(&mut bytes).await?;
+                if bytes.len()>status::MAX_REPORT_BYTES{
+                    return Err(io::Error::new(io::ErrorKind::InvalidData,"native auth diagnostic exceeded limit"));
+                }
+                Ok::<_,io::Error>(bytes)
+            };
+            tokio::try_join!(read,child.wait())
+        }).await;
+        let (bytes,exit)=match result{
+            Ok(Ok(pair))=>pair,
+            Ok(Err(e))=>{let _=child.start_kill();return Err(RunError::Wait(e));}
+            Err(_)=>{let _=child.start_kill();return Err(RunError::DiagnosticTimeout);}
+        };
+        let code=exit.code().filter(|c|matches!(*c,0|1)).ok_or(RunError::DiagnosticExit)?;
+        let report=status::decode(&bytes,code,&self.preview.paths.config).map_err(RunError::Diagnostic)?;
+        drop(bytes);
+        if self.catalog.diagnostic_fence(&self.account).map_err(RunError::Fence)?!=fence{
+            return Err(RunError::Fence(catalog::Error::Uncertain));
+        }
+        self.preview.command_with_args(confirmed_hash,&["auth","status","--json"]).map_err(RunError::Native)?;
+        // Child exit (or kill-on-drop) is not process-tree release. Never
+        // remove the external fence here, including on timeout.
+        Ok(report)
+    }
     pub fn start(mut self,confirmed_hash:&str)->Result<ForegroundRun,RunError>{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
             return Err(RunError::NotTerminal);

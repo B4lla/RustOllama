@@ -523,8 +523,13 @@ impl Catalog {
     /// Check the exact selected profile against its retained journal owner.
     #[cfg(target_os = "linux")]
     pub fn check_private_profile(&self, key: &AccountKey) -> Result<(), Error> {
-        use std::os::unix::fs::MetadataExt;
         self.ready()?;
+        self.check_private_paths(key)?;
+        self.ready()
+    }
+    #[cfg(target_os = "linux")]
+    fn check_private_paths(&self,key:&AccountKey)->Result<(),Error>{
+        use std::os::unix::fs::MetadataExt;
         self.identity(key)?;
         let p = self.profiles.select(key)?;
         let uid = fs::metadata(self.journal.root()).map_err(|_|Error::Io)?.uid();
@@ -535,7 +540,7 @@ impl Catalog {
             }
         }
         p.check()?;
-        self.ready()
+        self.journal.check_root().map_err(|_|Error::Uncertain)
     }
     /// Paths are private local metadata. Only display them to the human
     /// operator for use in the official CLI, never to a model or network.
@@ -595,6 +600,16 @@ impl Catalog {
         // attempting to publish a fence, regardless of partial IO.
         self.fault=true;
         result
+    }
+    /// Review the exact published external fence without reopening or
+    /// releasing its journal lease. Only the diagnostic owner uses this.
+    #[cfg(target_os="linux")]
+    pub(super) fn diagnostic_fence(&self,key:&AccountKey)->Result<ExternalReview,Error>{
+        if !self.fault||read_catalog(self.journal.root())?.as_deref().map(fingerprint)!=self.committed{
+            return Err(Error::Uncertain);
+        }
+        self.check_private_paths(key)?;
+        external_review(&self.journal,&self.owner)
     }
     /// A report supplied by a human is diagnostic, not trusted evidence.
     /// No account authentication, session admission or credential import.
