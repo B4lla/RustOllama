@@ -226,6 +226,43 @@ impl Instance {
         let owner_id=OwnerId::parse(&owner_id).map_err(|_|StoreError::Integrity)?;
         tx.commit().await?;Ok((owner_id,reference))
     }
+    /// Local inventory correlation only. Read the pinned non-secret metadata
+    /// for the latest non-revoked account, even after expiry or deactivation.
+    /// No session/issuer restoration and no executable credential authority.
+    #[cfg(feature="credential-mcp-oauth")]
+    pub async fn brokered_connector_status_slot(&self,uid:u32,scope:&PreferenceScope,
+        k:&ConnectorAccountKey,now:u64)->Result<(OwnerId,ai_tool_broker::connector_oauth::broker_record::StoredSlot)>{
+        use ai_tool_broker::connector_oauth::broker_record::{inspect_stored_slot,MAX_METADATA_BYTES};
+        let (principal,reference)=self.connector_revocation_reference(uid,scope,k,now).await?;
+        let object=broker_object(&reference)?;
+        let mut tx=self.pool.begin().await?;
+        let actual=owner(&mut tx,uid,scope).await?;
+        if actual!=principal.as_str(){return Err(StoreError::OwnerBinding);}
+        let (kind,id)=scope.parts();
+        let hash:Option<Vec<u8>>=sqlx::query_scalar("SELECT r.blob_hash FROM connector_account a
+            JOIN extension_installation x USING(owner_id,installation_id)
+            JOIN cas_ref r ON r.owner_id=a.owner_id AND r.scope_kind=x.scope_kind AND r.scope_id=x.scope_id
+            AND r.namespace='artifact' AND r.object_id=? AND r.deleted_ms IS NULL AND r.pinned=1
+            WHERE a.owner_id=? AND a.installation_id=? AND a.account_id=? AND a.epoch=?
+            AND a.credential_ref=? AND a.revoked_ms IS NULL AND a.bound_ms<=?
+            AND x.scope_kind=? AND x.scope_id=? AND x.kind IN ('connector','mcp') AND x.retired_ms IS NULL
+            AND r.created_ms=a.bound_ms
+            AND a.epoch=(SELECT max(q.epoch) FROM connector_account q WHERE q.owner_id=a.owner_id
+                AND q.installation_id=a.installation_id AND q.account_id=a.account_id)
+            AND (SELECT count(*) FROM connector_account q WHERE q.owner_id=a.owner_id
+                AND q.credential_ref=a.credential_ref)=1")
+            .bind(&object.id).bind(&actual).bind(&k.installation).bind(&k.account).bind(int(k.epoch)?)
+            .bind(&reference).bind(int(now)?).bind(kind).bind(id).fetch_optional(&mut *tx).await?;
+        let hash=decode_hash(hash.ok_or(StoreError::AuthorityTransition)?)?;
+        tx.commit().await?;
+        let raw=self.read_cas_bytes(uid,scope,&object,hash,MAX_METADATA_BYTES as u64).await?;
+        let slot=inspect_stored_slot(&raw,now).map_err(|_|StoreError::AuthorityTransition)?;
+        if broker_locator(slot.locator)!=reference{return Err(StoreError::AuthorityTransition);}
+        if self.connector_revocation_reference(uid,scope,k,now).await?!=(principal.clone(),reference){
+            return Err(StoreError::AuthorityTransition);
+        }
+        Ok((principal,slot))
+    }
     /// F18 already revoked the exact credential account. Recheck the
     /// F01 reference in the same write transaction; never revoke a newer
     /// epoch as compensation for a partially completed cross-journal stop.

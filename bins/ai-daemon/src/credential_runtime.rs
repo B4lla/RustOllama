@@ -1046,6 +1046,46 @@ pub struct McpCredentialObservation{
 }
 #[cfg(feature="credential-mcp-oauth")]
 impl<B:OsStore> Runtime<B>{
+    /// Read local credential health using only the selected F01 account
+    /// identity. No locator or provider ID is supplied by the UI. The
+    /// in-memory F18 inventory is only a lookup hint: its exact account is
+    /// re-read through the anchored inventory before projecting health.
+    pub async fn inspect_oauth_mcp_account(&self,uid:u32,scope:&ai_persistence::PreferenceScope,
+        key:&ai_persistence::ConnectorAccountKey,clock:&impl host::Clock)
+        ->std::result::Result<McpCredentialObservation,McpRevocationError>{
+        use ai_provider_gateway::{credential_broker::{CredentialRef,Service as PurposeService},
+            credential_vault::Purpose};
+        use McpRevocationError as E;
+        let before=clock.now_ms().map_err(E::Authority)?;
+        let saved=self.instance.brokered_connector_status_slot(uid,scope,key,before).await.map_err(E::Storage)?;
+        let (owner,slot)=&saved;
+        let credential={
+            let service=self.service.lock().await;
+            let now=clock.now_ms().map_err(E::Authority)?;
+            if now<before{return Err(E::Denied);}
+            let hints=service.inspect(now,0).map_err(E::Authority)?;
+            let mut candidates=hints.iter().filter(|s|s.slot.locator==slot.locator
+                &&s.slot.generation==slot.generation&&s.slot.expires_ms==slot.expires_ms
+                &&s.slot.account.owner==*owner&&s.slot.account.account.as_str()==key.account
+                &&s.slot.purpose==Purpose::Connector);
+            let account=candidates.next().ok_or(E::Denied)?.slot.account.clone();
+            if candidates.next().is_some(){return Err(E::Denied);}
+            CredentialRef{id:slot.locator,generation:slot.generation,account,service:PurposeService::Connector}
+        };
+        // The existing inspection verifies the anchors and rechecks the
+        // actual slot under the service lock. No nested lock is retained.
+        let observation=self.inspect_oauth_mcp_credential(uid,scope,key,&credential,clock).await?;
+        if observation.observed_ms<before||observation.expires_ms!=slot.expires_ms{
+            return Err(E::Denied);
+        }
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<observation.observed_ms||self.instance.brokered_connector_status_slot(uid,scope,key,at).await.map_err(E::Storage)?!=saved{
+            return Err(E::Denied);
+        }
+        // Never promote an earlier observation into a new readiness claim.
+        Ok(observation)
+    }
+
     /// Trusted local marketplace host only. Correlate an exact, previously
     /// reviewed F01 account with its F18 credential, under the canonical
     /// Instance lease and service lock. No discovery, token retrieval,

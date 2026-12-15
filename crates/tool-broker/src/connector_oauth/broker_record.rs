@@ -20,6 +20,26 @@ struct Stored {
     oauth_generation:u32,locator:Hash,generation:u64,issued:u64,expires:u64,
     scopes:Vec<String>,fingerprint:Hash,
 }
+/// Non-authoritative identity projection of persisted metadata. This cannot
+/// restore an OAuth Record, stage a secret or authorize a request.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub struct StoredSlot{
+    pub locator:Hash,pub generation:u64,pub expires_ms:u64,
+}
+/// For local inventory only, including expired records. The caller must
+/// verify the physical CAS object and compare the exact anchored vault slot.
+pub fn inspect_stored_slot(raw:&[u8],now:u64)->Result<StoredSlot,Error>{
+    if raw.is_empty()||raw.len()>MAX_METADATA_BYTES{return Err(Error::Capacity);}
+    let s:Stored=serde_json::from_slice(raw).map_err(|_|Error::Invalid)?;
+    if s.version!=1||s.binding==[0;32]||s.metadata==[0;32]||s.authorization==[0;32]
+        ||s.fingerprint==[0;32]||s.locator==[0;32]||s.generation==0||s.oauth_generation>128
+        ||!words(&s.scopes)||now<s.issued
+        ||s.expires.checked_sub(s.issued).is_none_or(|v|v==0||v>86_400_000)
+        ||serde_json::to_vec(&s).map_err(|_|Error::Invalid)?.as_slice()!=raw{
+        return Err(Error::Stale);
+    }
+    Ok(StoredSlot{locator:s.locator,generation:s.generation,expires_ms:s.expires})
+}
 fn binding_digest(binding:&Binding)->Hash{
     let mut h=Sha256::new();h.update(b"f18-oauth-metadata-binding-v1");binding.feed(&mut h);h.finalize().into()
 }
@@ -204,6 +224,22 @@ mod tests{
         let mut modified=bytes.clone();modified.push(b' ');
         assert!(Record::restore_metadata(&modified,r.binding.clone(),r.metadata.clone(),3).is_err());
         assert!(Record::restore_metadata(&bytes,r.binding.clone(),r.metadata.clone(),10_000).is_err());
+    }
+    #[test]
+    fn inventory_projection_accepts_expired_canonical_metadata_only(){
+        let (r,_)=sealed();
+        let raw=r.metadata_bytes(3).unwrap();
+        let observed=inspect_stored_slot(&raw,10_000).unwrap();
+        assert_eq!(observed.locator,r.locator());
+        assert_eq!(observed.generation,r.generation());
+        assert_eq!(observed.expires_ms,r.expires_ms());
+        assert!(inspect_stored_slot(&raw,0).is_err());
+        assert!(Record::restore_metadata(&raw,r.binding.clone(),r.metadata.clone(),10_000).is_err());
+        let mut modified=raw.clone();modified.push(b' ');
+        assert!(inspect_stored_slot(&modified,3).is_err());
+        let mut stored:Stored=serde_json::from_slice(&raw).unwrap();
+        stored.generation=0;
+        assert!(inspect_stored_slot(&serde_json::to_vec(&stored).unwrap(),3).is_err());
     }
     #[test]
     fn exact_record_and_generation_only(){
