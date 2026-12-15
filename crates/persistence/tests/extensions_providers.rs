@@ -384,3 +384,42 @@ async fn connector_cleanup_requires_revoked_reference_without_live_alias() -> Te
     db.connector_cleanup_ready(UID,&scope,&key,&owner,"vault-ref-cleanup",114).await?;
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn marketplace_account_inventory_retains_expired_cas_and_latest_epoch()->TestResult{
+    let (_dir,mut db)=fixture().await?;
+    let scope=PreferenceScope::Workspace(WorkspaceId::parse("w")?);
+    let other=PreferenceScope::Workspace(WorkspaceId::parse("other")?);
+    install(&mut db,&scope,"inst",ExtensionKind::Mcp).await?;
+    let a=db.record_connector_account(UID,&scope,"inst","alpha",0,ConnectorEnvironment::Test,"vault-a",108).await?;
+    let b=db.record_connector_account(UID,&scope,"inst","beta",0,ConnectorEnvironment::Development,"vault-b",108).await?;
+    let draft=CatalogDraft{installation_revision:1,hash:H,expires_ms:120,
+        tools:vec![CatalogTool{id:"tool".into(),schema_hash:H,action:ToolAction::Read}]};
+    db.append_connector_catalog(UID,&scope,&a,0,&draft,109).await?;
+    let first=db.list_connector_accounts(UID,&scope,"inst",None,1,110).await?;
+    assert_eq!(first.records[0].catalog_state,ConnectorCatalogState::Reviewed);
+    assert_eq!(first.records[0].key,a);
+    let second=db.list_connector_accounts(UID,&scope,"inst",first.next.as_deref(),1,110).await?;
+    assert_eq!(second.records[0].key,b);
+    assert_eq!(second.records[0].catalog_state,ConnectorCatalogState::Missing);
+    assert!(second.next.is_none());
+    assert!(db.list_connector_accounts(UID,&other,"inst",None,10,110).await.is_err());
+    assert!(db.list_connector_accounts(UID,&scope,"inst",None,0,110).await.is_err());
+    let expired=db.list_connector_accounts(UID,&scope,"inst",None,10,120).await?;
+    assert_eq!(expired.records[0].catalog_state,ConnectorCatalogState::Expired);
+    assert_eq!(expired.records[0].catalog_revision,1);
+    assert_eq!(expired.records[0].catalog_expires_ms,Some(120));
+    db.set_extension_activation(UID,&scope,"inst",1,None,121).await?;
+    assert_eq!(db.list_connector_accounts(UID,&scope,"inst",None,10,121).await?.records[0].catalog_state,ConnectorCatalogState::Disabled);
+    db.set_extension_activation(UID,&scope,"inst",2,Some(1),122).await?;
+    assert_eq!(db.list_connector_accounts(UID,&scope,"inst",None,10,122).await?.records[0].catalog_state,ConnectorCatalogState::Stale);
+    db.revoke_connector_account(UID,&scope,&a,123).await?;
+    assert_eq!(db.list_connector_accounts(UID,&scope,"inst",None,10,123).await?.records[0].catalog_state,ConnectorCatalogState::Revoked);
+    let new=db.record_connector_account(UID,&scope,"inst","alpha",1,ConnectorEnvironment::Test,"vault-new",124).await?;
+    let page=db.list_connector_accounts(UID,&scope,"inst",None,10,124).await?;
+    assert_eq!(page.records.len(),2);
+    assert_eq!(page.records[0].key,new);
+    assert_eq!(page.records[0].catalog_revision,0);
+    assert_eq!(page.records[0].catalog_state,ConnectorCatalogState::Missing);
+    db.close().await;Ok(())
+}

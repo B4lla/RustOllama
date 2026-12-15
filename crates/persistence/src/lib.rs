@@ -120,7 +120,7 @@ pub use tool_arguments::validate_tool_arguments;
 pub use extension_metadata::{ExtensionKind,ExtensionDraft,ExtensionRevisionDraft,ExtensionSummary,ExtensionPage,SkillMode,SkillSelection};
 pub use context_toolset::{ContextTool,ContextToolset,ContextToolSchema,ConnectorSchemaDraft,StoredContextToolSchema};
 pub use connector_call::{ConnectorCallSpec,DispatchIdentity};
-pub use connector_metadata::{ConnectorEnvironment,ConnectorAccountKey,CatalogKey,CatalogTool,CatalogDraft,CatalogSnapshot,ExposureMode,ExposureSelection};
+pub use connector_metadata::{ConnectorEnvironment,ConnectorAccountKey,CatalogKey,CatalogTool,CatalogDraft,CatalogSnapshot,ExposureMode,ExposureSelection,ConnectorCatalogState,ConnectorAccountSummary,ConnectorAccountPage};
 pub use persisted_inventory::{InstalledModelCursor, InstalledModelPage, InstalledModelReference, SavedAttachmentPage, SavedAttachmentReference};
 pub use provider_sessions::{ProviderSessionState, SavedProviderSession, SavedProviderSessionPage};
 pub use provider_metadata::{ProviderKind,BillingKind,ProviderAccountKey,ProviderAccountDraft,ProviderAccountSummary,ProviderAccountPage,CapabilityDraft,CapabilityRecord,ProviderBinding,UsageMetric,UsageDraft,UsageRecord,UsagePage};

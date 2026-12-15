@@ -30,6 +30,25 @@ impl ExposureMode {
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ExposureSelection {pub version:u64,pub mode:ExposureMode}
+/// Persisted marketplace metadata only. Reviewed does not mean OAuth is
+/// connected, F18 is healthy, or a tool has execution permission.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ConnectorCatalogState { Missing, Reviewed, Expired, Stale, Disabled, Revoked }
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ConnectorAccountSummary {
+    pub key:ConnectorAccountKey,
+    pub environment:ConnectorEnvironment,
+    pub bound_ms:u64,
+    pub revoked_ms:Option<u64>,
+    pub catalog_revision:u64,
+    pub catalog_expires_ms:Option<u64>,
+    pub catalog_state:ConnectorCatalogState,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ConnectorAccountPage {
+    pub records:Vec<ConnectorAccountSummary>,
+    pub next:Option<String>,
+}
 fn key_ok(k:&ConnectorAccountKey)->bool {valid_id(&k.installation)&&valid_id(&k.account)&&k.epoch>0}
 
 /// Shared check for preview and atomic F01 publication after F18 creation.
@@ -339,6 +358,81 @@ impl Instance {
         sqlx::query("INSERT INTO connector_catalog_seal VALUES(?,?,?,?,?,?)")
             .bind(&owner).bind(&k.installation).bind(&k.account).bind(epoch).bind(next).bind(at).execute(&mut *tx).await?;
         tx.commit().await?;Ok(CatalogKey{account:k.clone(),revision:uint(next)?})
+    }
+    /// Latest epoch per account, including revoked/disabled/expired rows.
+    /// Exact installation scope; no credential_ref, secret, endpoint,
+    /// schema, grant or historical epoch fallback. Catalog revision is
+    /// retained even when expired, so a reviewed refresh can use exact CAS.
+    pub async fn list_connector_accounts(&self,uid:u32,scope:&PreferenceScope,inst:&str,
+        after:Option<&str>,limit:u32,now:u64)->Result<ConnectorAccountPage>{
+        if matches!(scope,PreferenceScope::Session(_))||!valid_id(inst)
+            ||after.is_some_and(|s|!valid_id(s))||!(1..=64).contains(&limit){
+            return Err(StoreError::ExtensionTransition);
+        }
+        let mut tx=self.pool.begin().await?;
+        let principal=owner(&mut tx,uid,scope).await?;
+        let (kind,id)=scope.parts();let at=int(now)?;
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM extension_installation
+            WHERE owner_id=? AND installation_id=? AND scope_kind=? AND scope_id=?
+            AND kind IN ('connector','mcp') AND created_ms<=?)")
+            .bind(&principal).bind(inst).bind(kind).bind(id).bind(at).fetch_one(&mut *tx).await?;
+        if exists!=1{return Err(StoreError::ExtensionTransition);}
+        type Row=(String,i64,String,i64,Option<i64>,Option<i64>,Option<i64>,
+            Option<i64>,Option<i64>,Option<i64>,Option<i64>,Option<i64>,Option<i64>,Option<i64>);
+        let rows:Vec<Row>=sqlx::query_as("SELECT a.account_id,a.epoch,a.environment,a.bound_ms,a.revoked_ms,
+            i.retired_ms,v.revision_no,v.recorded_ms,c.catalog_no,c.installation_revision,
+            c.observed_ms,c.expires_ms,z.sealed_ms,m.reviewed_ms
+            FROM connector_account a JOIN extension_installation i USING(owner_id,installation_id)
+            LEFT JOIN extension_activation v ON v.owner_id=i.owner_id AND v.installation_id=i.installation_id
+              AND v.version_no=(SELECT max(q.version_no) FROM extension_activation q
+                WHERE q.owner_id=i.owner_id AND q.installation_id=i.installation_id)
+            LEFT JOIN extension_revision m ON m.owner_id=v.owner_id AND m.installation_id=v.installation_id
+              AND m.revision_no=v.revision_no
+            LEFT JOIN connector_catalog_revision c ON c.owner_id=a.owner_id AND c.installation_id=a.installation_id
+              AND c.account_id=a.account_id AND c.epoch=a.epoch
+              AND c.catalog_no=(SELECT max(q.catalog_no) FROM connector_catalog_revision q
+                WHERE q.owner_id=a.owner_id AND q.installation_id=a.installation_id
+                AND q.account_id=a.account_id AND q.epoch=a.epoch)
+            LEFT JOIN connector_catalog_seal z ON z.owner_id=c.owner_id AND z.installation_id=c.installation_id
+              AND z.account_id=c.account_id AND z.epoch=c.epoch AND z.catalog_no=c.catalog_no
+            WHERE a.owner_id=? AND a.installation_id=? AND i.scope_kind=? AND i.scope_id=?
+              AND a.account_id>? AND a.epoch=(SELECT max(q.epoch) FROM connector_account q
+                WHERE q.owner_id=a.owner_id AND q.installation_id=a.installation_id AND q.account_id=a.account_id)
+            ORDER BY a.account_id LIMIT ?")
+            .bind(&principal).bind(inst).bind(kind).bind(id).bind(after.unwrap_or(""))
+            .bind(i64::from(limit)+1).fetch_all(&mut *tx).await?;
+        let mut records=Vec::new();
+        for (account,epoch,environment,bound,revoked,retired,active,activated,
+            revision,catalog_install,observed,expires,sealed,reviewed) in rows{
+            if !valid_id(&account)||epoch<=0||bound>at||revoked.is_some_and(|t|t>at)
+                ||retired.is_some_and(|t|t>at){return Err(StoreError::AuthorityTransition);}
+            let environment=match environment.as_str(){
+                "development"=>ConnectorEnvironment::Development,
+                "test"=>ConnectorEnvironment::Test,
+                "production"=>ConnectorEnvironment::Production,
+                _=>return Err(StoreError::Integrity),
+            };
+            let state=if revoked.is_some(){ConnectorCatalogState::Revoked}
+                else if retired.is_some()||active.is_none(){ConnectorCatalogState::Disabled}
+                else if activated.is_none_or(|t|t>at)||reviewed.is_none_or(|t|t>at){
+                    ConnectorCatalogState::Stale
+                }else if revision.is_none(){ConnectorCatalogState::Missing}
+                else if catalog_install!=active||sealed.is_none_or(|t|t>at)
+                    ||observed.is_none_or(|t|t>at||activated.is_some_and(|a|t<a)){
+                    ConnectorCatalogState::Stale
+                }else if expires.is_none_or(|t|t<=at){ConnectorCatalogState::Expired}
+                else{ConnectorCatalogState::Reviewed};
+            records.push(ConnectorAccountSummary{key:ConnectorAccountKey{
+                installation:inst.into(),account,epoch:uint(epoch)?},environment,
+                bound_ms:uint(bound)?,revoked_ms:revoked.map(uint).transpose()?,
+                catalog_revision:revision.map(uint).transpose()?.unwrap_or(0),
+                catalog_expires_ms:expires.map(uint).transpose()?,catalog_state:state});
+        }
+        let next=if records.len()>limit as usize{
+            records.truncate(limit as usize);
+            records.last().map(|r|r.key.account.clone())
+        }else{None};
+        tx.commit().await?;Ok(ConnectorAccountPage{records,next})
     }
     /// Exact installation scope. Latest sealed, live epoch, active version,
     /// TTL and clock lower bound are all checked. Never fall back.
