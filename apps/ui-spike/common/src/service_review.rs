@@ -209,7 +209,7 @@ struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Fail
 #[cfg(all(target_os="linux",feature="offline-db"))]
 enum CatalogChoice{Chat(ConversationId),Workspace(WorkspaceId),Project(ProjectId)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage,PrepareMessage(u64)}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage,PrepareMessage(u64),MessageMarkdown,MessageSource,PrepareReuse{draft:u64,quote:bool},ConfirmReuse(u64),DiscardReuse}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -230,6 +230,10 @@ pub(crate) struct View{
     #[cfg(all(target_os="linux",feature="offline-db"))]
     message:Option<(usize,usize)>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
+    markdown:bool,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    reuse_plan:Option<(u64,bool,String)>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
     write_plan:Option<(Panel,ai_persistence::OfflineMutation)>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     write_pending:Option<(ai_persistence::OfflineMutation,Receiver<Result<(),Failure>>)>,
@@ -249,7 +253,7 @@ impl View{
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
     pub(crate) fn configure_planning(&mut self,c:PlanningConfig){self.planning=Some(c);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);self.history_pages.clear();self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;}
+    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);self.history_pages.clear();self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;self.markdown=false;self.reuse_plan=None;}
     fn database_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         { self.db.is_some() && crate::db_review::supports(p) }
@@ -270,7 +274,7 @@ impl View{
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
         self.result=None;
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        {self.write_plan=None;if self.write_pending.is_none(){self.draft_revision=None;}if from==Panel::Chat{self.history_pages.clear();}self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;}
+        {self.write_plan=None;if self.write_pending.is_none(){self.draft_revision=None;}if from==Panel::Chat{self.history_pages.clear();}self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;self.markdown=false;self.reuse_plan=None;}
         let _=self.advance();
     }
     // A next cursor must originate in the current successful, bounded database page.
@@ -441,8 +445,10 @@ impl View{
                 Command::MessageClose=>true,
                 Command::MessagePrevious=>i>0,
                 Command::MessageNext=>i+1<messages.len(),
-                Command::BodyPrevious=>crate::db_review::body_previous(&m.body,start).is_some(),
-                Command::BodyNext=>crate::db_review::body_page(&m.body,start).is_some_and(|(_,end)|end<m.body.len()),
+                Command::MessageMarkdown=>!self.markdown&&crate::db_review::message_markdown(m).is_some(),
+                Command::MessageSource=>self.markdown,
+                Command::BodyPrevious=>!self.markdown&&crate::db_review::body_previous(&m.body,start).is_some(),
+                Command::BodyNext=>!self.markdown&&crate::db_review::body_page(&m.body,start).is_some_and(|(_,end)|end<m.body.len()),
                 _=>false,
             }
         }
@@ -452,6 +458,9 @@ impl View{
     fn message_apply(&mut self,p:Panel,c:Command)->Option<Notice>{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
+            if c==Command::MessageMarkdown{self.markdown=true;return None;}
+            if c==Command::MessageSource{self.markdown=false;return None;}
+            self.markdown=false;self.reuse_plan=None;
             self.message=match c{
                 Command::MessageOpen=>Some((0,0)),
                 Command::MessageClose=>None,
@@ -470,6 +479,59 @@ impl View{
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         {let _=(p,c);}
         None
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    fn selected_message(&self,p:Panel)->Option<&ai_persistence::HistoryMessage>{
+        self.history_messages(p)?.get(self.message?.0)
+    }
+    pub(crate) fn markdown_blocks(&self,p:Panel)->Vec<crate::Block>{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if self.markdown{
+            return self.selected_message(p).and_then(crate::db_review::message_markdown).unwrap_or_default();
+        }
+        let _=p;Vec::new()
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn reuse_candidate(&self,p:Panel,quote:bool,nonempty:bool)->Option<String>{
+        if self.write_plan.is_some()||self.write_pending.is_some()||self.reuse_plan.is_some(){return None;}
+        crate::db_review::reuse_message(self.selected_message(p)?,quote,nonempty)
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn reuse_control(&self,p:Panel,c:Command,label:Text,id:&'static str,valid:bool)->ControlSpec{
+        ControlSpec{id,label,action:if valid{self.action(p,c)}else{None},selected:false}
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn reuse_active(&self,p:Panel)->bool{p==Panel::Chat&&self.selected_message(p).is_some()}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn reuse_plan(&self)->Option<(u64,bool,&str)>{
+        self.reuse_plan.as_ref().map(|(rev,quote,text)|(*rev,*quote,text.as_str()))
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn prepare_reuse(&mut self,p:Panel,revision:u64,draft:u64,quote:bool,text:String,nonempty:bool)->bool{
+        let command=Command::PrepareReuse{draft,quote};
+        if self.action(p,command)!=Some(Action::ServiceReview{panel:p,revision,command})||
+            self.reuse_candidate(p,quote,nonempty).as_deref()!=Some(text.as_str())||!self.advance(){return false;}
+        self.reuse_plan=Some((draft,quote,text));true
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn take_reuse(&mut self,p:Panel,revision:u64,draft:u64)->Option<(bool,String)>{
+        let command=Command::ConfirmReuse(draft);
+        if self.action(p,command)!=Some(Action::ServiceReview{panel:p,revision,command})||!self.advance(){return None;}
+        let (_,quote,text)=self.reuse_plan.take()?;Some((quote,text))
+    }
+    fn reuse_enabled(&self,p:Panel,c:Command)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            if !self.reuse_active(p)||self.write_plan.is_some()||self.write_pending.is_some(){return false;}
+            match c{
+                Command::PrepareReuse{..}=>self.reuse_plan.is_none(),
+                Command::ConfirmReuse(rev)=>self.reuse_plan.as_ref().is_some_and(|(draft,_,_)|*draft==rev),
+                Command::DiscardReuse=>self.reuse_plan.is_some(),
+                _=>false,
+            }
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=(p,c);false}
     }
     fn write_enabled(&self,p:Panel,c:Command)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -581,7 +643,7 @@ impl View{
                     let (_,operation)=self.write_plan.take()?;
                     let path=self.db.as_ref()?.path().clone();
                     let work=operation.clone();let(tx,rx)=mpsc::sync_channel(1);
-                    self.result=None;self.message=None;self.catalog=None;self.catalog_back.clear();self.catalog_index=0;
+                    self.result=None;self.message=None;self.markdown=false;self.reuse_plan=None;self.catalog=None;self.catalog_back.clear();self.catalog_index=0;
                     self.write_receipt=None;self.saved_draft_revision=None;
                     if std::thread::Builder::new().name("rust-ai-offline-write".into()).spawn(move||{
                         let _=tx.send(crate::db_review::mutate(&path,work));
@@ -682,10 +744,13 @@ impl View{
         if self.write_plan.is_some()||self.write_pending.is_some(){
             return self.write_enabled(p,c);
         }
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if self.reuse_plan.is_some(){return self.reuse_enabled(p,c);}
         match c{
             Command::PrepareMessage(_)|Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_enabled(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_enabled(p,c),
-            Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_enabled(p,c),
+            Command::MessageMarkdown|Command::MessageSource|Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_enabled(p,c),
+            Command::PrepareReuse{..}|Command::ConfirmReuse(_)|Command::DiscardReuse=>self.reuse_enabled(p,c),
             Command::Read=>self.pending.is_none(),
             Command::Poll=>self.pending.is_some(),
             Command::ApplyAppearance=>self.appearance(p).is_some(),
@@ -759,6 +824,8 @@ impl View{
                 ("offline-message-next",Text::OfflineMessageNext,Command::MessageNext,false),
                 ("offline-body-prev",Text::OfflineBodyPrevious,Command::BodyPrevious,false),
                 ("offline-body-next",Text::OfflineBodyNext,Command::BodyNext,false),
+                ("offline-markdown",Text::OfflineMarkdown,Command::MessageMarkdown,self.markdown),
+                ("offline-source",Text::OfflineSource,Command::MessageSource,!self.markdown),
             ]);
         }
         if self.database_panel(p)&&matches!(p,Panel::Chat|Panel::Library){
@@ -801,7 +868,7 @@ impl View{
     fn read(&mut self,p:Panel)->Option<Notice>{
         let path=self.path(p)?.clone();self.result=None;
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        {self.message=None;}
+        {self.message=None;self.markdown=false;self.reuse_plan=None;}
         #[cfg(all(target_os="linux",feature="offline-db"))]
         if self.catalog.is_some(){self.catalog_index=0;}
         #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -866,18 +933,24 @@ impl View{
     }
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         // Appearance is handed to Model via take_appearance, not this metadata dispatcher.
-        if matches!(c,Command::ApplyAppearance|Command::PrepareMessage(_))||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
+        if matches!(c,Command::ApplyAppearance|Command::PrepareMessage(_)|Command::PrepareReuse{..}|Command::ConfirmReuse(_))||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
             Command::PrepareMessage(_)|Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_apply(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_apply(p,c),
-            Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_apply(p,c),
+            Command::MessageMarkdown|Command::MessageSource|Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_apply(p,c),
+            Command::PrepareReuse{..}|Command::ConfirmReuse(_)=>None,
+            Command::DiscardReuse=>{
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                {self.reuse_plan=None;}
+                None
+            }
             Command::ApplyAppearance=>None,
             Command::Read=>self.read(p),
             Command::HistoryPrevious=>self.move_history(p,false),
             Command::HistoryNext=>self.move_history(p,true),Command::Poll=>self.poll(p),
             Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;
                 #[cfg(all(target_os="linux",feature="offline-db"))]
-                {self.message=None;}
+                {self.message=None;self.markdown=false;self.reuse_plan=None;}
                 None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
@@ -961,7 +1034,12 @@ impl View{
             Ok(Review::Database(r))=>{
                 if let Some((i,start))=self.message.filter(|_|p==Panel::Chat){
                     if let Some(message)=self.history_messages(p).and_then(|m|m.get(i)){
-                        rows.extend(crate::db_review::body_lines(message,start,l));
+                        if self.markdown{
+                            rows.push(format!("#{} · {} · {} · {}",message.sequence,message.id.as_str(),message.role.as_str(),tr(l,"Inert Markdown view","Vista Markdown inerte")));
+                        }else{rows.extend(crate::db_review::body_lines(message,start,l));}
+                        if let Some((_,quote,text))=&self.reuse_plan{
+                            rows.push(format!("{} · #{} · {} {}",if *quote{tr(l,"Append quote to draft","Añadir cita al borrador")}else{tr(l,"Replace draft with user message","Reemplazar borrador por mensaje de usuario")},message.sequence,text.len(),tr(l,"bytes","bytes")));
+                        }
                     }
                 }else{rows.extend(crate::db_review::lines(r,l));}
                 if p==Panel::Settings{
@@ -1252,6 +1330,30 @@ mod tests{
         assert!(!v.message_confirmation_matches(7,"hello",true));
         assert!(v.apply(Panel::Chat,v.revision,Command::DiscardWrite).0);
         assert!(v.write_plan.is_none());assert!(v.draft_revision.is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn real_message_render_and_reuse_use_current_revision()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot as S,HistoryMessage,MessageRole};
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let mut v=View::default();v.configure_db(config);
+        let invalid=||io::Error::new(io::ErrorKind::InvalidData,"test id");
+        let chat=ConversationId::parse("c").map_err(|_|invalid())?;
+        let id=ai_domain::MessageId::parse("m").map_err(|_|invalid())?;
+        v.result=Some((Panel::Chat,Ok(Review::Database(S::Chat{chat,after:0,conversations:vec![],messages:vec![HistoryMessage{sequence:1,id,role:MessageRole::User,body:"# hello".into(),created_ms:0}],project:None}))));
+        assert!(v.apply(Panel::Chat,v.revision,Command::MessageOpen).0);
+        assert!(v.apply(Panel::Chat,v.revision,Command::MessageMarkdown).0);
+        assert!(!v.markdown_blocks(Panel::Chat).is_empty());
+        assert!(v.action(Panel::Chat,Command::BodyNext).is_none());
+        let candidate=v.reuse_candidate(Panel::Chat,false,false).ok_or_else(invalid)?;
+        let rev=v.revision;
+        assert!(v.prepare_reuse(Panel::Chat,rev,4,false,candidate,false));
+        assert!(v.take_reuse(Panel::Chat,rev,4).is_none());
+        assert!(v.take_reuse(Panel::Chat,v.revision,5).is_none());
+        assert_eq!(v.take_reuse(Panel::Chat,v.revision,4),Some((false,"# hello".into())));
+        v.navigate(Panel::Chat,Panel::Library);
+        assert!(v.markdown_blocks(Panel::Chat).is_empty());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
