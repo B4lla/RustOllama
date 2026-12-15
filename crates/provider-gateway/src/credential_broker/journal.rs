@@ -1339,6 +1339,26 @@ impl DurableBroker {
         Ok(result?)
     }
 
+    /// A physical registered stop can arrive with no collector left.
+    /// Record the interruption once, with the original hold intact.
+    /// A repeated maintenance tick never writes another checkpoint for
+    /// the same already-Unknown effect.
+    pub(crate) async fn record_registered_stop(
+        &mut self,
+        now: u64,
+        grant: &Grant,
+    ) -> Result<(), JournalError> {
+        self.same_live(grant)?;
+        match self.broker.phase(grant) {
+            Some(Phase::Dispatched) => {
+                self.interrupt(now, grant)?;
+                self.persist().await
+            }
+            Some(Phase::Unknown) => Ok(()),
+            _ => Err(JournalError::Recovery),
+        }
+    }
+
     pub fn advance(&mut self, now: u64) -> Result<(), JournalError> {
         self.healthy()?;
         let result = self.broker.advance(now);

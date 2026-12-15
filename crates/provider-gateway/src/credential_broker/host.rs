@@ -6,7 +6,7 @@
 //! users, peers and live observations before invoking it.
 use super::{
     Access, CredentialRef, Dispatch, Error as BrokerError, Grant, Hash, Live, Node, Operation,
-    Outcome, Review, connector_adapter, git_adapter,
+    Outcome, Phase, Review, connector_adapter, git_adapter,
     journal::{DurableBroker, JournalError},
     maintenance, native_adapter, remote_result, supervised,
 };
@@ -62,6 +62,26 @@ impl AccountCleanup {
     }
     pub fn slots(&self) -> &[Slot] {
         &self.slots
+    }
+}
+
+/// Exact, local-only review of a stopped registered execution. The
+/// private fields prevent constructing a recovery plan from IPC flags.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegisteredRecoveryPlan {
+    grant: Grant,
+    handle: Hash,
+    revisions: (u64, u64),
+}
+impl RegisteredRecoveryPlan {
+    pub fn grant(&self) -> Grant {
+        self.grant
+    }
+    pub fn handle(&self) -> Hash {
+        self.handle
+    }
+    pub fn revisions(&self) -> (u64, u64) {
+        self.revisions
     }
 }
 
@@ -732,8 +752,93 @@ impl<B: OsStore> Service<B> {
         Ok(result?)
     }
 
+    /// Observe abandonment independently of the caller collecting a
+    /// terminal. A latched stop is not proof of cleanup; it moves the
+    /// live effect to Unknown, retaining both journals for recovery.
+    async fn observe_registered_stop(&mut self, now: u64) -> Result<(), Error> {
+        let stopped = match self.stop_registry.stopped_identity() {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                self.fail_closed();
+                return Err(error);
+            }
+        };
+        if let Some((grant, _)) = stopped {
+            match self.broker.phase(&grant) {
+                Some(Phase::Dispatched | Phase::Unknown) if self.dispatch_held() => {
+                    if let Err(error) = self.broker.record_registered_stop(now, &grant).await {
+                        self.fail_closed();
+                        return Err(error.into());
+                    }
+                    self.signal_registered_stops();
+                }
+                Some(Phase::Reconciled) if !self.dispatch_held() => {
+                    // Legacy two-step reconciliation may still own the
+                    // physical registration until explicit clear.
+                }
+                _ => {
+                    self.fail_closed();
+                    return Err(Error::Recovery);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Obtain the exact stopped execution and both current journal
+    /// revisions. The caller still owes trusted cleanup/cost evidence.
+    pub async fn plan_registered_recovery(
+        &mut self,
+        now: u64,
+    ) -> Result<RegisteredRecoveryPlan, Error> {
+        self.verify().await?;
+        self.observe_registered_stop(now).await?;
+        let (grant, handle) = self.stop_registry.stopped_identity()?.ok_or(Error::Recovery)?;
+        if !self.dispatch_held() || self.broker.phase(&grant) != Some(Phase::Unknown) {
+            return Err(Error::Recovery);
+        }
+        Ok(RegisteredRecoveryPlan {
+            grant,
+            handle,
+            revisions: self.revisions(),
+        })
+    }
+
+    /// Trusted host/operator only. Revalidate the exact plan before
+    /// consuming cleanup evidence; never infer cleanup from a stop bit
+    /// or from a direct child exit. Keep the registry on any failure.
+    pub async fn reconcile_registered(
+        &mut self,
+        now: u64,
+        plan: RegisteredRecoveryPlan,
+        evidence: EvidenceId,
+        confirmed: bool,
+        effects_resolved: bool,
+        zero_additional_cost: bool,
+    ) -> Result<(), Error> {
+        let current = self.plan_registered_recovery(now).await?;
+        if current != plan {
+            return Err(JournalError::Stale.into());
+        }
+        self.reconcile(
+            now,
+            &plan.grant,
+            evidence,
+            confirmed,
+            effects_resolved,
+            zero_additional_cost,
+        ).await?;
+        let registry = self.stop_registry();
+        if let Err(error) = registry.clear_reconciled(self, &plan.grant, plan.handle).await {
+            self.fail_closed();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn tick(&mut self, now: u64, warning_ms: u64) -> Result<maintenance::Report, Error> {
         self.verify().await?;
+        self.observe_registered_stop(now).await?;
         match self
             .broker
             .maintenance_tick(&mut self.vault, now, warning_ms)
@@ -888,6 +993,17 @@ impl StopRegistry {
         }
     }
 
+    fn stopped_identity(&self) -> Result<Option<(Grant, Hash)>, Error> {
+        let active = self.active.lock().map_err(|_| Error::StopFailed)?;
+        Ok(active.as_ref().and_then(|signal| {
+            if *signal.sender.borrow() {
+                Some((signal.grant, signal.handle))
+            } else {
+                None
+            }
+        }))
+    }
+
     pub fn register(&self, grant: &Grant, handle: Hash, signal: StopSignal) -> Result<(), Error> {
         let mut active = self.active.lock().map_err(|_| Error::StopFailed)?;
         if active.is_some() || !signal.matches(grant, handle) || *signal.sender.borrow() {
@@ -928,7 +1044,10 @@ impl StopRegistry {
             return Err(Error::StopFailed);
         }
         service.verify().await?;
-        if service.dispatch_held() {
+        if service.dispatch_held()
+            || service.broker.phase(grant) != Some(Phase::Reconciled)
+            || self.stopped_identity()? != Some((*grant, handle))
+        {
             return Err(Error::Recovery);
         }
         self.release(grant, handle)

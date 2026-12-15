@@ -3507,6 +3507,59 @@ mod durable_vault_tests {
     }
 
     #[tokio::test]
+    async fn abandoned_registered_effect_has_revision_bound_recovery_without_collector() {
+        use c::host::{ConnectorRun, Stopper};
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let (mut a, req) = connector_access();
+        a.job.deadline_ms = 20_000;
+        a.limits.effect_ms = 10_000;
+        let mut l = live(&a);
+        l.valid_until_ms = 20_000;
+        let mut s = slot(&a);
+        s.purpose = v::Purpose::Connector;
+        s.expires_ms = 20_000;
+        let mut h = anchored_service(&p, &anchor, Store::default()).await;
+        h.create(1, s, secret(), true).await.unwrap();
+        let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+        let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+        let shared = h.shared();
+        let registry = shared.lock().await.stop_registry();
+        let mut host = connector_host(&a, &req);
+        host.valid_until_ms = 20_000;
+        let run = ConnectorRun::start_registered(
+            shared.clone(), &HostClock(3), g, a.node, &l, &req, &host,
+            managed(0, None), registry.clone(),
+        ).await.unwrap();
+        let mut h = shared.lock().await;
+        assert!(h.plan_registered_recovery(4).await.is_err());
+        let before = h.revisions();
+        drop(run);
+        let plan = h.plan_registered_recovery(5).await.unwrap();
+        assert_eq!(plan.grant(), g);
+        assert_eq!(plan.handle(), [73; 32]);
+        assert_eq!(plan.revisions(), (before.0 + 1, before.1));
+        assert!(h.dispatch_held());
+        let repeated = h.plan_registered_recovery(6).await.unwrap();
+        assert_eq!(repeated.revisions(), plan.revisions());
+        // Missing cleanup evidence must not release either barrier.
+        assert!(h.reconcile_registered(7, plan.clone(), ev("cleanup"), true, false, true)
+            .await.is_err());
+        assert!(h.dispatch_held());
+        assert!(registry.clear_reconciled(&mut h, &g, [73; 32]).await.is_err());
+        h.set_available(8, false, false).await.unwrap();
+        // New durable revision invalidates the previously approved plan.
+        assert!(h.reconcile_registered(9, plan, ev("cleanup"), true, true, true)
+            .await.is_err());
+        let fresh = h.plan_registered_recovery(10).await.unwrap();
+        h.reconcile_registered(11, fresh, ev("cleanup"), true, true, true)
+            .await.unwrap();
+        assert!(!h.dispatch_held());
+        assert!(registry.clone().request_stop(&g).is_err());
+        assert!(h.plan_registered_recovery(12).await.is_err());
+    }
+
+    #[tokio::test]
     async fn managed_connector_collects_without_lock_and_finishes_exact_receipt() {
         let p = pool().await;
         let anchor = AnchorFixture::default();
