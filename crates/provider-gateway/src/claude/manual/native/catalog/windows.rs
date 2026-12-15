@@ -61,11 +61,9 @@ impl Mode{
         }
     }
     /// Authentication is account-scoped, not a project command.
-    fn working_directory<'a>(self,home:&'a Path,workspace:&'a Path)->&'a Path{
-        match self{
-            Self::Open|Self::ResumePicker=>workspace,
-            Self::AuthStatus|Self::AuthLogin|Self::AuthLogout|Self::AuthDiagnostic=>home,
-        }
+    pub fn requires_workspace(self)->bool{matches!(self,Self::Open|Self::ResumePicker)}
+    fn working_directory<'a>(self,home:&'a Path,workspace:Option<&'a Path>)->Result<&'a Path,Error>{
+        if self.requires_workspace(){workspace.ok_or(Error::Path)}else{Ok(home)}
     }
     fn review_tag(self)->u8{
         match self{Self::Open=>0,Self::ResumePicker=>1,
@@ -81,14 +79,14 @@ pub struct Runtime{
 /// Contains private local metadata only; not a credential or grant.
 #[derive(Clone,PartialEq,Eq)]
 pub struct Review{
-    account:AccountKey,exe:PathBuf,workspace:PathBuf,cwd:PathBuf,mode:Mode,runtime:Runtime,
+    account:AccountKey,exe:PathBuf,workspace:Option<PathBuf>,cwd:PathBuf,mode:Mode,runtime:Runtime,
     env:Vec<(&'static str,OsString)>,sha256:[u8;32],token:String,
     root:PathBuf,catalog_stamp:Option<[u8;32]>,idle_stamp:Option<[u8;32]>,
 }
 impl Review{
     pub fn account(&self)->&AccountKey{&self.account}
     pub fn executable(&self)->&Path{&self.exe}
-    pub fn workspace(&self)->&Path{&self.workspace}
+    pub fn workspace(&self)->Option<&Path>{self.workspace.as_deref()}
     pub fn working_directory(&self)->&Path{&self.cwd}
     pub fn mode(&self)->Mode{self.mode}
     pub fn args(&self)->&'static [&'static str]{self.mode.args()}
@@ -167,10 +165,14 @@ fn token(review:&Review)->Result<String,Error>{
     fn field(h:&mut Sha256,value:&str){
         h.update((value.len() as u64).to_le_bytes());h.update(value.as_bytes());
     }
-    let mut h=Sha256::new();h.update(b"rustollama-claude-windows-external-v3");
+    let mut h=Sha256::new();h.update(b"rustollama-claude-windows-external-v4");
     field(&mut h,review.account.owner.as_str());field(&mut h,review.account.account.as_str());
-    for path in [&review.root,&review.exe,&review.workspace,&review.cwd]{
+    for path in [&review.root,&review.exe,&review.cwd]{
         field(&mut h,path.to_str().ok_or(Error::Path)?);
+    }
+    match &review.workspace{
+        Some(path)=>{h.update([1]);field(&mut h,path.to_str().ok_or(Error::Path)?);}
+        None=>h.update([0]),
     }
     h.update([review.mode.review_tag()]);
     h.update((review.args().len() as u64).to_le_bytes());
@@ -376,13 +378,24 @@ impl<A:Access> WindowsCatalog<A>{
     }
     pub fn preview(&mut self,id:AccountId,executable:&Path,workspace:&Path,mode:Mode,runtime:Runtime)
         ->Result<Review,Error>{
+        self.preview_scoped(id,executable,Some(workspace),mode,runtime)
+    }
+    pub fn preview_scoped(&mut self,id:AccountId,executable:&Path,workspace:Option<&Path>,mode:Mode,runtime:Runtime)
+        ->Result<Review,Error>{
+        if mode.requires_workspace()&&workspace.is_none(){return Err(Error::Path);}
         let p=self.profile(id)?;
-        let (exe,workspace)=self.catalog.check_external_target(executable,workspace)?;
+        let (exe,workspace)=match workspace{
+            Some(workspace)=>{
+                let (exe,path)=self.catalog.check_external_target(executable,workspace)?;
+                (exe,Some(path))
+            }
+            None=>(self.catalog.check_external_executable(executable)?,None),
+        };
         let (system_root,system32,cmd,git_bash)=runtime_paths(&runtime)?;
         // Runtime paths must not resolve inside a workspace, catalog or
         // another profile, including retired homes. Never inherit PATH.
         for path in [&system_root,&system32,&cmd].into_iter().chain(git_bash.iter()){
-            if overlap(path,&workspace)||overlap(path,self.catalog.journal.root())||
+            if workspace.as_ref().is_some_and(|workspace|overlap(path,workspace))||overlap(path,self.catalog.journal.root())||
                 self.catalog.profiles.values.iter().any(|p|overlap(path,&p.home))||
                 self.catalog.retired_homes.iter().any(|home|overlap(path,home)){
                 return Err(Error::Path);
@@ -406,7 +419,7 @@ impl<A:Access> WindowsCatalog<A>{
             ("DISABLE_UPDATES","1".into()),
         ];
         if let Some(bash)=&git_bash{env.push(("CLAUDE_CODE_GIT_BASH_PATH",bash.as_os_str().to_owned()));}
-        let cwd=mode.working_directory(&p.home,&workspace).to_owned();
+        let cwd=mode.working_directory(&p.home,workspace.as_deref())?.to_owned();
         let mut review=Review{account:p.account.clone(),sha256:binary_sha256(&exe)?,exe,workspace,cwd,mode,
             runtime:Runtime{system_root,git_bash},env,token:String::new(),
             root:self.catalog.journal.root().to_owned(),catalog_stamp:self.catalog.committed,
@@ -425,14 +438,14 @@ impl<A:Access> WindowsCatalog<A>{
             return Err(Error::Identity);
         }
         if confirmed!=review.token()||review.account.owner!=self.catalog.owner{return Err(Error::Identity);}
-        let current=self.preview(review.account.account.clone(),&review.exe,&review.workspace,review.mode,review.runtime.clone())?;
+        let current=self.preview_scoped(review.account.account.clone(),&review.exe,review.workspace(),review.mode,review.runtime.clone())?;
         if &current!=review{return Err(Error::Uncertain);}
         let consent_started=std::time::Instant::now();
         self.access.confirm_run(review)?;
         // A blocked console read cannot be cancelled by this synchronous
         // path, but a late reply never authorizes process creation.
         if consent_started.elapsed()>=std::time::Duration::from_secs(120){return Err(Error::Uncertain);}
-        let current=self.preview(review.account.account.clone(),&review.exe,&review.workspace,review.mode,review.runtime.clone())?;
+        let current=self.preview_scoped(review.account.account.clone(),&review.exe,review.workspace(),review.mode,review.runtime.clone())?;
         if &current!=review||consent_started.elapsed()>=std::time::Duration::from_secs(120){
             return Err(Error::Uncertain);
         }
@@ -461,9 +474,13 @@ impl<A:Access> WindowsCatalog<A>{
         private(&mut self.access,&profile,&self.catalog.owner)?;
         let (system_root,_,_,git_bash)=runtime_paths(&review.runtime)?;
         self.access.installation(&review.exe,&system_root,git_bash.as_deref())?;
-        if canonical(&review.workspace,false)?!=review.workspace||
-            canonical(&review.cwd,false)?!=review.cwd||
-            review.mode.working_directory(&profile.home,&review.workspace)!=review.cwd||
+        match review.workspace(){
+            Some(workspace) if canonical(workspace,false)?!=workspace=>return Err(Error::Uncertain),
+            None if review.mode.requires_workspace()=>return Err(Error::Uncertain),
+            _=>{},
+        }
+        if canonical(&review.cwd,false)?!=review.cwd||
+            review.mode.working_directory(&profile.home,review.workspace())?!=review.cwd||
             binary_sha256(&review.exe)?!=review.sha256{return Err(Error::Uncertain);}
         store_scoped(&mut self.access,root,&self.catalog.owner,self.native_only)?;
         if &external_review(&self.catalog.journal,&self.catalog.owner)?!=fence{return Err(Error::Uncertain);}
@@ -687,6 +704,8 @@ impl LocalCatalog{
     pub fn status(&mut self)->Result<Vec<ProfileStatus>,Error>{self.catalog.status()}
     pub fn preview(&mut self,id:AccountId,executable:&Path,workspace:&Path,mode:Mode,runtime:Runtime)
         ->Result<Review,Error>{self.catalog.preview(id,executable,workspace,mode,runtime)}
+    pub fn preview_scoped(&mut self,id:AccountId,executable:&Path,workspace:Option<&Path>,mode:Mode,runtime:Runtime)
+        ->Result<Review,Error>{self.catalog.preview_scoped(id,executable,workspace,mode,runtime)}
     pub fn auth_report(&mut self,id:AccountId,raw:&[u8],exit:i32)->Result<status::Report,Error>{
         self.catalog.auth_report(id,raw,exit)
     }
@@ -947,7 +966,7 @@ mod tests{
         let owner=OwnerId::parse("owner").unwrap();
         let account=account(&owner,AccountId::parse("first").unwrap()).unwrap();
         let mut r=Review{account,exe:PathBuf::from(r"C:\install\claude.exe"),
-            workspace:PathBuf::from(r"C:\projects\first"),cwd:PathBuf::from(r"C:\projects\first"),mode:Mode::Open,
+            workspace:Some(PathBuf::from(r"C:\projects\first")),cwd:PathBuf::from(r"C:\projects\first"),mode:Mode::Open,
             runtime:Runtime{system_root:PathBuf::from(r"C:\Windows"),git_bash:None},
             env:vec![("CLAUDE_CONFIG_DIR",r"C:\profiles\first\config".into())],
             sha256:[1;32],token:String::new(),root:PathBuf::from(r"C:\store"),
@@ -971,16 +990,22 @@ mod tests{
     fn authentication_uses_profile_home_not_workspace(){
         let mut r=review();
         let home=Path::new(r"C:\profiles\first\home");
-        assert_eq!(Mode::Open.working_directory(home,&r.workspace),r.workspace);
-        assert_eq!(Mode::ResumePicker.working_directory(home,&r.workspace),r.workspace);
+        assert_eq!(Mode::Open.working_directory(home,r.workspace()).unwrap(),r.workspace().unwrap());
+        assert_eq!(Mode::ResumePicker.working_directory(home,r.workspace()).unwrap(),r.workspace().unwrap());
+        assert!(Mode::Open.working_directory(home,None).is_err());
+        assert!(Mode::ResumePicker.working_directory(home,None).is_err());
         for mode in [Mode::AuthStatus,Mode::AuthLogin,Mode::AuthLogout,Mode::AuthDiagnostic]{
-            assert_eq!(mode.working_directory(home,&r.workspace),home);
+            assert_eq!(mode.working_directory(home,r.workspace()).unwrap(),home);
+            assert_eq!(mode.working_directory(home,None).unwrap(),home);
             r.mode=mode;
             r.cwd=home.to_owned();
             assert_eq!(r.command().get_current_dir(),Some(home));
             let original=token(&r).unwrap();
-            r.cwd=r.workspace.clone();
+            r.cwd=r.workspace.clone().unwrap();
             assert_ne!(token(&r).unwrap(),original);
+            r.cwd=home.to_owned();
+            let mut account_only=r.clone();account_only.workspace=None;
+            assert_ne!(token(&account_only).unwrap(),original);
         }
     }
     #[test]
@@ -995,7 +1020,7 @@ mod tests{
         let mut receipts=vec![base.token.clone()];
         for (mode,expected) in cases{
             let mut selected=base.clone();selected.mode=mode;
-            selected.cwd=mode.working_directory(Path::new(r"C:\profiles\first\home"),&selected.workspace).to_owned();
+            selected.cwd=mode.working_directory(Path::new(r"C:\profiles\first\home"),selected.workspace()).unwrap().to_owned();
             let actual=selected.command();
             let argv=actual.get_args().collect::<Vec<_>>();
             assert_eq!(argv,expected.iter().map(|arg|std::ffi::OsStr::new(arg)).collect::<Vec<_>>());
@@ -1010,7 +1035,7 @@ mod tests{
         let r=review();
         let mut changed=r.clone();changed.account.account=AccountId::parse("second").unwrap();
         assert_ne!(token(&changed).unwrap(),r.token);
-        changed=r.clone();changed.workspace=PathBuf::from(r"C:\projects\second");
+        changed=r.clone();changed.workspace=Some(PathBuf::from(r"C:\projects\second"));
         assert_ne!(token(&changed).unwrap(),r.token);
         changed=r.clone();changed.mode=Mode::ResumePicker;
         assert_ne!(token(&changed).unwrap(),r.token);

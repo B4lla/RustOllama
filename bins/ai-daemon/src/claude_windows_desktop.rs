@@ -73,11 +73,16 @@ impl Panel{
     /// show it, and the new console must obtain its own fresh exact review.
     pub async fn prepare(&self,account:AccountId,exe:&Path,workspace:&Path,mode:Mode)
         ->Result<ConsoleRequest,Error>{
+        self.prepare_scoped(account,exe,Some(workspace),mode).await
+    }
+    pub async fn prepare_scoped(&self,account:AccountId,exe:&Path,workspace:Option<&Path>,mode:Mode)
+        ->Result<ConsoleRequest,Error>{
+        if mode.requires_workspace()&&workspace.is_none(){return Err(Error::Selection);}
         let exe=local_path(exe)?;
-        let workspace=local_path(workspace)?;
+        let workspace=workspace.map(local_path).transpose()?;
         self.with_catalog(|catalog|{
             if !catalog.fixed_fence_ready()?{return Err(Error::MissingFence);}
-            let review=catalog.preview(account,&exe,&workspace,mode,
+            let review=catalog.preview_scoped(account,&exe,workspace.as_deref(),mode,
                 Runtime{system_root:system_root()?,git_bash:None})?;
             Ok(ConsoleRequest::new(&self.root,review)?)
         })
@@ -89,15 +94,18 @@ impl Panel{
 /// changes are selection changes even if the account ID stays the same.
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Selection{
-    account:AccountId,executable:PathBuf,workspace:PathBuf,
+    account:AccountId,executable:PathBuf,workspace:Option<PathBuf>,
 }
 impl Selection{
     pub fn new(account:AccountId,executable:&Path,workspace:&Path)->Result<Self,Error>{
-        Ok(Self{account,executable:local_path(executable)?,workspace:local_path(workspace)?})
+        Ok(Self{account,executable:local_path(executable)?,workspace:Some(local_path(workspace)?)})
+    }
+    pub fn account_only(account:AccountId,executable:&Path)->Result<Self,Error>{
+        Ok(Self{account,executable:local_path(executable)?,workspace:None})
     }
     pub fn account(&self)->&AccountId{&self.account}
     pub fn executable(&self)->&Path{&self.executable}
-    pub fn workspace(&self)->&Path{&self.workspace}
+    pub fn workspace(&self)->Option<&Path>{self.workspace.as_deref()}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Activity{
@@ -210,12 +218,13 @@ impl Controller{
         // Invalidate every prior review even if this preparation is refused.
         self.advance()?;
         let target=self.available()?.clone();
-        let request=match self.panel.prepare(target.account.clone(),&target.executable,&target.workspace,mode).await{
+        if mode.requires_workspace()&&target.workspace.is_none(){return Err(Error::Selection);}
+        let request=match self.panel.prepare_scoped(target.account.clone(),&target.executable,target.workspace(),mode).await{
             Ok(request)=>request,
             Err(e)=>{self.inventory=None;return Err(e);}
         };
         if request.account()!=target.account.as_str()||request.executable()!=target.executable||
-            request.workspace()!=target.workspace||request.mode()!=mode||
+            request.workspace()!=target.workspace()||request.mode()!=mode||
             request.catalog_stamp().is_none()||
             request.catalog_stamp()!=self.inventory.as_ref().and_then(|i|i.catalog_stamp){
             self.inventory=None;
@@ -331,7 +340,7 @@ mod controller_tests{
         c.selection=Some(Selection{
             account:AccountId::parse("first").unwrap(),
             executable:PathBuf::from(r"C:\fixture\claude.exe"),
-            workspace:PathBuf::from(r"C:\workspace"),
+            workspace:Some(PathBuf::from(r"C:\workspace")),
         });
         let until=Instant::now()+std::time::Duration::from_secs(10);
         let prior=Diagnostic{generation:0,report:report(),until,catalog_stamp:[3;32]};

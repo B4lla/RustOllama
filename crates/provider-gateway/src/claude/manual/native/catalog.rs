@@ -405,13 +405,21 @@ impl Catalog{
     /// Construct a human-only external CLI preview for one registered
     /// profile. No spawn, authorization, managed session or login effect.
     #[cfg(any(target_os="linux",windows))]
-    fn check_external_target(&self,executable:&Path,workspace:&Path)->Result<(PathBuf,PathBuf),Error>{
+    fn check_external_executable(&self,executable:&Path)->Result<PathBuf,Error>{
         let executable=canonical(executable,true)?;
+        if within(&executable,self.journal.root())||
+            self.profiles.values.iter().any(|p|within(&executable,&p.home))||
+            self.retired_homes.iter().any(|home|within(&executable,home)){
+            return Err(Error::Path);
+        }
+        Ok(executable)
+    }
+    fn check_external_target(&self,executable:&Path,workspace:&Path)->Result<(PathBuf,PathBuf),Error>{
+        let executable=self.check_external_executable(executable)?;
         let workspace=canonical(workspace,false)?;
-        if overlap(self.journal.root(),&workspace)||within(&executable,self.journal.root())||
-            within(&executable,&workspace)||
-            self.profiles.values.iter().any(|p|overlap(&p.home,&workspace)||within(&executable,&p.home))||
-            self.retired_homes.iter().any(|home|overlap(home,&workspace)||within(&executable,home)){
+        if overlap(self.journal.root(),&workspace)||within(&executable,&workspace)||
+            self.profiles.values.iter().any(|p|overlap(&p.home,&workspace))||
+            self.retired_homes.iter().any(|home|overlap(home,&workspace)){
             return Err(Error::Path);
         }
         Ok((executable,workspace))

@@ -98,7 +98,7 @@ pub struct ConsoleRequest{root:PathBuf,review:Review,created:Instant}
 impl ConsoleRequest{
     pub fn new(root:&Path,review:Review)->Result<Self,Error>{
         let root=canonical(root,false)?;
-        if root!=review.root||overlap(&root,review.workspace())||within(review.executable(),&root){return Err(Error::Path);}
+        if root!=review.root||review.workspace().is_some_and(|path|overlap(&root,path))||within(review.executable(),&root){return Err(Error::Path);}
         let principal=Principal::current()?;
         if principal.owner()!=&review.account().owner{return Err(Error::Identity);}
         Ok(Self{root,review,created:Instant::now()})
@@ -106,7 +106,7 @@ impl ConsoleRequest{
     pub fn account(&self)->&str{self.review.account().account.as_str()}
     pub fn mode(&self)->Mode{self.review.mode()}
     pub fn executable(&self)->&Path{self.review.executable()}
-    pub fn workspace(&self)->&Path{self.review.workspace()}
+    pub fn workspace(&self)->Option<&Path>{self.review.workspace()}
     pub fn working_directory(&self)->&Path{self.review.working_directory()}
     pub fn args(&self)->&'static [&'static str]{self.review.args()}
     pub fn executable_sha256(&self)->[u8;32]{self.review.executable_sha256()}
@@ -122,13 +122,13 @@ impl ConsoleRequest{
         require_non_elevated()?;
         let principal=Principal::current()?;
         if principal.owner()!=&self.review.account().owner{return Err(Error::Identity);}
-        if within(&daemon.path,&self.root)||within(&daemon.path,self.review.workspace())||
+        if within(&daemon.path,&self.root)||self.review.workspace().is_some_and(|path|within(&daemon.path,path))||
             daemon.path==self.review.executable(){return Err(Error::Path);}
         daemon.check()?;
         let exe=daemon.path.to_str().ok_or(Error::Path)?;
         let root=self.root.to_str().ok_or(Error::Path)?;
         let provider=self.review.executable().to_str().ok_or(Error::Path)?;
-        let workspace=self.review.workspace().to_str().ok_or(Error::Path)?;
+        let workspace=match self.review.workspace(){Some(path)=>path.to_str().ok_or(Error::Path)?,None=>"-"};
         let mode=self.mode();
         let flag=if mode==Mode::AuthDiagnostic{REPORT_FLAG}else{"--confirm-interactive"};
         let args=[exe,"lab-claude-win-run",root,self.account(),provider,workspace,

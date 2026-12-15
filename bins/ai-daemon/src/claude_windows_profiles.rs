@@ -5,7 +5,7 @@ use ai_provider_gateway::{AccountId,claude::manual::native::{
     catalog::windows::{WindowsCatalog,WindowsRecovery,MaintenanceRecovery,LocalCatalog,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root},desktop::{REPORT_FLAG,diagnostic_exit}},status}};
 use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Path,PathBuf}};
 
-pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab):\n  ai-daemon lab-claude-win-init <existing-private-parent> <new-name> --confirm-new-store (normal-user console)\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|diagnostic|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir> (fixed Pending, native lease only)\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-fence-resume-provision <dir> --confirm-maintenance (intact Provisioning only)\n  ai-daemon lab-claude-win-staging-review <dir>\n  ai-daemon lab-claude-win-staging-discard <dir> <review-token> --confirm-maintenance\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|diagnostic|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nList, preview, report and run use only the existing native Claude lease; no SQLite connection. Run requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Init exclusively creates a new private root and initializes SQLite as the normal user. It never adopts an existing directory. Create/remove/fence-init require that protected local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
+pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab):\n  ai-daemon lab-claude-win-init <existing-private-parent> <new-name> --confirm-new-store (normal-user console)\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace|-> <open|resume|status|diagnostic|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir> (fixed Pending, native lease only)\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-fence-resume-provision <dir> --confirm-maintenance (intact Provisioning only)\n  ai-daemon lab-claude-win-staging-review <dir>\n  ai-daemon lab-claude-win-staging-discard <dir> <review-token> --confirm-maintenance\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace|-> <open|resume|status|diagnostic|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nUse '-' instead of workspace only for login/logout/status/diagnostic. Open/resume require a real workspace. List, preview, report and run use only the existing native Claude lease; no SQLite connection. Run requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Init exclusively creates a new private root and initializes SQLite as the normal user. It never adopts an existing directory. Create/remove/fence-init require that protected local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude Windows profile operation refused: {e:?}"))
 }
@@ -20,12 +20,19 @@ fn mode(raw:&OsStr)->Option<Mode>{
     }
 }
 enum Operation{
-    Init(String),Verify(PathBuf),List,Preview{account:AccountId,exe:PathBuf,workspace:PathBuf,mode:Mode},
-    Run{account:AccountId,exe:PathBuf,workspace:PathBuf,mode:Mode,token:String,report_exit:bool},
+    Init(String),Verify(PathBuf),List,Preview{account:AccountId,exe:PathBuf,workspace:Option<PathBuf>,mode:Mode},
+    Run{account:AccountId,exe:PathBuf,workspace:Option<PathBuf>,mode:Mode,token:String,report_exit:bool},
     Report{account:AccountId,exit:i32},FenceReview,FenceInit,FenceRecover(String),ResumeProvision,StagingReview,StagingDiscard(String),Create(AccountId),Remove(AccountId),
 }
 fn canonical(path:&OsStr)->Result<PathBuf,io::Error>{
     ai_daemon::claude_windows_desktop::local_path(Path::new(path)).map_err(error)
+}
+fn workspace_arg(raw:&OsStr,mode:Mode)->Result<Option<PathBuf>,io::Error>{
+    if raw=="-"{
+        if mode.requires_workspace(){return Err(error("workspace required"));}
+        return Ok(None);
+    }
+    canonical(raw).map(Some)
 }
 fn parse(args:&[OsString])->Result<Option<(Option<PathBuf>,Operation)>,io::Error>{
     let Some(command)=args.first().and_then(|x|x.to_str()) else{return Ok(None);};
@@ -44,9 +51,10 @@ fn parse(args:&[OsString])->Result<Option<(Option<PathBuf>,Operation)>,io::Error
             Operation::Init(name.to_owned())
         }
         ("lab-claude-win-list",[])=>Operation::List,
-        ("lab-claude-win-preview",[id,exe,workspace,kind,flag]) if flag=="--confirm"=>
-            Operation::Preview{account:account(id)?,exe:canonical(exe)?,workspace:canonical(workspace)?,
-                mode:mode(kind).ok_or_else(invalid)?},
+        ("lab-claude-win-preview",[id,exe,workspace,kind,flag]) if flag=="--confirm"=>{
+            let mode=mode(kind).ok_or_else(invalid)?;
+            Operation::Preview{account:account(id)?,exe:canonical(exe)?,workspace:workspace_arg(workspace,mode)?,mode}
+        }
         ("lab-claude-win-auth-report",[id,exit]) if exit=="0"||exit=="1"=>
             Operation::Report{account:account(id)?,exit:if exit=="0"{0}else{1}},
         ("lab-claude-win-fence-review",[])=>Operation::FenceReview,
@@ -70,7 +78,7 @@ fn parse(args:&[OsString])->Result<Option<(Option<PathBuf>,Operation)>,io::Error
             let mode=mode(kind).ok_or_else(invalid)?;
             let report_exit=flag==REPORT_FLAG;
             if report_exit&&mode!=Mode::AuthDiagnostic{return Err(invalid());}
-            Operation::Run{account:account(id)?,exe:canonical(exe)?,workspace:canonical(workspace)?,
+            Operation::Run{account:account(id)?,exe:canonical(exe)?,workspace:workspace_arg(workspace,mode)?,
                 mode,token,report_exit}
         }
         ("lab-claude-win-create",[id,flag]) if flag=="--confirm-maintenance"=>Operation::Create(account(id)?),
@@ -137,7 +145,7 @@ fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<Option<u8>,io:
             }
         }
         Operation::Preview{account,exe,workspace,mode}=>{
-            let review=catalog.preview(account,&exe,&workspace,mode,Runtime{
+            let review=catalog.preview_scoped(account,&exe,workspace.as_deref(),mode,Runtime{
                 system_root:system_root().map_err(error)?,git_bash:None}).map_err(error)?;
             println!("external_only=true executed=false authorization=unverified publisher_verified=true");
             println!("account={} executable_sha256={} review_token={}",review.account().account.as_str(),
@@ -155,7 +163,7 @@ fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<Option<u8>,io:
                 report.login,report.plan,report.identity_present,report.expiry_present);
         }
         Operation::Run{account,exe,workspace,mode,token,report_exit}=>{
-            let review=catalog.preview(account,&exe,&workspace,mode,Runtime{
+            let review=catalog.preview_scoped(account,&exe,workspace.as_deref(),mode,Runtime{
                 system_root:system_root().map_err(error)?,git_bash:None}).map_err(error)?;
             if token!=review.token(){return Err(error("review changed; run preview again"));}
             if mode==Mode::AuthDiagnostic{
@@ -264,6 +272,14 @@ pub(super) async fn run(args:&[OsString])->Result<Option<u8>,Box<dyn std::error:
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn account_only_scope_is_not_a_project_fallback(){
+        for mode in [Mode::AuthLogin,Mode::AuthLogout,Mode::AuthStatus,Mode::AuthDiagnostic]{
+            assert!(matches!(workspace_arg(OsStr::new("-"),mode),Ok(None)));
+        }
+        assert!(workspace_arg(OsStr::new("-"),Mode::Open).is_err());
+        assert!(workspace_arg(OsStr::new("-"),Mode::ResumePicker).is_err());
+    }
     #[test]
     fn only_fixed_modes(){
         assert_eq!(mode(OsStr::new("login")),Some(Mode::AuthLogin));
