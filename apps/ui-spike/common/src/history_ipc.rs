@@ -127,7 +127,12 @@ impl Config{
         })?;
         catalog_capture::check(cancel)?;
         if reply.code!=Code::Ok as i32{return Err(Failure::Invalid);}
-        Ok(Snapshot{reply,verified_sequence:None})
+        Ok(Snapshot::new(reply))
+    }
+    pub(crate) fn run_page(&self,query:PageQuery,cancel:&AtomicBool)->Result<Snapshot,Failure>{
+        let mut snapshot=self.run(query.after,cancel)?;
+        snapshot.previous=query.previous;
+        Ok(snapshot)
     }
     pub(crate) fn run_receipt(&self,receipt:ReceiptRead,cancel:&AtomicBool)->Result<Snapshot,Failure>{
         if receipt.chat!=self.chat.as_str(){return Err(Failure::Invalid);}
@@ -214,8 +219,62 @@ impl ReceiptRead{
         Ok(())
     }
 }
-pub(crate) struct Snapshot{reply:Reply,verified_sequence:Option<u64>}
+const MAX_PAGE_CURSORS:usize=64;
+const BODY_PAGE_CHARS:usize=128;
+pub(crate) struct PageQuery{after:u64,previous:Vec<u64>}
+#[derive(Clone,Copy)]
+pub(crate) enum PageMove{First,Previous,Next,Refresh,AfterLast}
+#[derive(Clone,Copy)]
+pub(crate) enum DetailMove{PreviousMessage,NextMessage,PreviousBody,NextBody,Close}
+pub(crate) struct Snapshot{reply:Reply,verified_sequence:Option<u64>,previous:Vec<u64>,selected:Option<usize>,body_offset:usize}
+impl PageQuery{
+    pub(crate) fn first()->Self{Self{after:0,previous:Vec::new()}}
+}
 impl Snapshot{
+    fn new(reply:Reply)->Self{Self{reply,verified_sequence:None,previous:Vec::new(),selected:None,body_offset:0}}
+    pub(crate) fn page(&self,config:&Config,movement:PageMove)->Option<PageQuery>{
+        if !self.matches(config){return None;}
+        let mut previous=self.previous.clone();
+        let after=match movement{
+            PageMove::First=>return Some(PageQuery::first()),
+            PageMove::Previous=>previous.pop()?,
+            PageMove::Refresh=>self.reply.after,
+            PageMove::Next|PageMove::AfterLast=>{
+                let cursor=match movement{
+                    PageMove::Next=>self.reply.next?,
+                    PageMove::AfterLast if self.reply.next.is_none()=>self.reply.entries.last()?.sequence,
+                    _=>return None,
+                };
+                if cursor<=self.reply.after{return None;}
+                if previous.len()==MAX_PAGE_CURSORS{previous.remove(0);}
+                previous.push(self.reply.after);cursor
+            }
+        };
+        Some(PageQuery{after,previous})
+    }
+    fn detail_target(&self,movement:DetailMove)->Option<(Option<usize>,usize)>{
+        match movement{
+            DetailMove::NextMessage=>{
+                let i=self.selected.map_or(0,|i|i+1);
+                self.reply.entries.get(i)?;Some((Some(i),0))
+            }
+            DetailMove::PreviousMessage=>Some((Some(self.selected?.checked_sub(1)?),0)),
+            DetailMove::Close=>self.selected.map(|_|(None,0)),
+            DetailMove::PreviousBody=>{
+                Some((Some(self.selected?),self.body_offset.checked_sub(BODY_PAGE_CHARS)?))
+            }
+            DetailMove::NextBody=>{
+                let index=self.selected?;
+                let next=self.body_offset.checked_add(BODY_PAGE_CHARS)?;
+                (next<self.reply.entries.get(index)?.body.chars().count()).then_some((Some(index),next))
+            }
+        }
+    }
+    pub(crate) fn can_detail(&self,movement:DetailMove)->bool{self.detail_target(movement).is_some()}
+    pub(crate) fn detail(&mut self,movement:DetailMove)->bool{
+        let Some((selected,offset))=self.detail_target(movement)else{return false;};
+        self.selected=selected;self.body_offset=offset;true
+    }
     pub(crate) fn matches(&self,config:&Config)->bool{self.reply.chat==config.chat.as_str()}
     pub(crate) fn next(&self,config:&Config)->Option<u64>{
         (self.reply.chat==config.chat.as_str()).then_some(self.reply.next).flatten()
@@ -234,6 +293,20 @@ impl Snapshot{
             rows.push(text);
         }
         if self.reply.entries.is_empty(){rows.push(tr("No messages after cursor","Sin mensajes después del cursor").into());}
+        if let Some(index)=self.selected{
+            if let Some(m)=self.reply.entries.get(index){
+                let total=m.body.chars().count();
+                let end=(self.body_offset+BODY_PAGE_CHARS).min(total);
+                rows.push(format!("{} #{} · {}–{} / {}",tr("Full message detail (escaped)","Detalle completo del mensaje (escapado)"),m.sequence,self.body_offset+1,end,total));
+                let mut row=String::new();
+                for (i,c) in m.body.chars().skip(self.body_offset).take(BODY_PAGE_CHARS).enumerate(){
+                    row.extend(c.escape_default());
+                    if (i+1)%32==0{rows.push(std::mem::take(&mut row));}
+                }
+                if !row.is_empty(){rows.push(row);}
+            }
+        }
+        if self.reply.next.is_none(){rows.push(tr("End of this observation; refresh or check after last message explicitly.","Fin de esta observación; actualiza o consulta después del último mensaje explícitamente.").into());}
         rows.push(tr("Saved history from the explicit local-owner daemon; no provider send or generation.","Historial guardado del daemon de propietario local explícito; sin envío a proveedor ni generación.").into());
         rows
     }
@@ -266,7 +339,7 @@ mod tests{
     #[test]fn receipt_readback_requires_exact_scope_sequence_id_role_and_body(){
         let receipt=ReceiptRead{chat:"a".into(),id:"stable".into(),body:"hello".into(),sequence:9};
         let reply=Reply{chat:"a".into(),after:8,entries:vec![history::Entry{sequence:9,id:"stable".into(),role:"user".into(),body:"hello".into(),created_ms:1}],..Default::default()};
-        let mut snapshot=Snapshot{reply,verified_sequence:None};
+        let mut snapshot=Snapshot::new(reply);
         assert!(receipt.verify(&snapshot).is_ok());
         snapshot.reply.entries[0].body="different".into();assert!(receipt.verify(&snapshot).is_err());
         snapshot.reply.entries[0].body="hello".into();snapshot.reply.entries[0].role="assistant".into();assert!(receipt.verify(&snapshot).is_err());
@@ -276,13 +349,32 @@ mod tests{
         snapshot.reply.chat="a".into();snapshot.reply.after=0;assert!(receipt.verify(&snapshot).is_err());
         snapshot.reply.after=8;snapshot.reply.entries.clear();assert!(receipt.verify(&snapshot).is_err());
     }
+    #[test]fn history_page_moves_are_exact_and_message_detail_is_bounded()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let (_,Some(c))=split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"a,b".into()])?else{panic!("config")};
+        let reply=Reply{chat:"a".into(),after:4,next:Some(9),entries:vec![
+            history::Entry{sequence:5,id:"first".into(),role:"assistant".into(),body:"é".repeat(129),created_ms:1},
+            history::Entry{sequence:9,id:"second".into(),role:"user".into(),body:"second".into(),created_ms:1}],..Default::default()};
+        let mut page=Snapshot::new(reply);page.previous=vec![0];
+        let q=page.page(&c,PageMove::Next).ok_or_else(||io::Error::other("next"))?;assert_eq!(q.after,9);assert_eq!(q.previous,vec![0,4]);
+        assert_eq!(page.page(&c,PageMove::Previous).map(|q|q.after),Some(0));
+        assert_eq!(page.page(&c,PageMove::Refresh).map(|q|q.after),Some(4));
+        assert!(page.page(&c,PageMove::AfterLast).is_none());
+        assert!(page.detail(DetailMove::NextMessage));assert!(page.detail(DetailMove::NextBody));
+        assert!(!page.can_detail(DetailMove::NextBody));assert!(page.lines(Locale::En).iter().any(|l|l.contains("129–129 / 129")));
+        assert!(page.detail(DetailMove::PreviousBody));assert!(page.detail(DetailMove::NextMessage));assert!(!page.can_detail(DetailMove::NextMessage));
+        assert!(page.detail(DetailMove::PreviousMessage));assert!(page.detail(DetailMove::Close));
+        page.reply.next=None;assert_eq!(page.page(&c,PageMove::AfterLast).map(|q|q.after),Some(9));
+        let other=c.for_chat(&c.chats()[1]).ok_or_else(||io::Error::other("chat"))?;
+        assert!(page.page(&other,PageMove::Refresh).is_none());Ok(())
+    }
     #[test]fn history_client_escapes_payload_and_fences_cursor()->io::Result<()>{
         let dir=tempfile::tempdir()?;
         let (_,Some(config))=split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"chat".into()])?else{panic!("missing config")};
         let req=config.request(4);assert_eq!(req.operation,Operation::ReadPage as i32);assert_eq!(req.chat,"chat");assert!(req.body.is_empty());
         let reply=Reply{version:history::VERSION,operation:req.operation,code:Code::Ok as i32,chat:"chat".into(),after:4,next:Some(8),
             entries:vec![history::Entry{sequence:5,id:"m".into(),role:"user".into(),body:"a\n\u{202e}".into(),created_ms:1}],..Default::default()};
-        let snapshot=Snapshot{reply,verified_sequence:None};assert_eq!(snapshot.next(&config),Some(8));
+        let snapshot=Snapshot::new(reply);assert_eq!(snapshot.next(&config),Some(8));
         assert!(snapshot.lines(Locale::En).iter().all(|l|!l.contains('\u{202e}')));
         assert!(snapshot.lines(Locale::En).iter().any(|l|l.contains("\\n")));
         let other=Config{directory:dir.path().into(),chat:ConversationId::parse("other").map_err(|_|io::Error::other("id"))?,chats:vec![],journal:None};
