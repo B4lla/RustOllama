@@ -91,7 +91,7 @@ impl Model {
     pub fn request_window_close(&mut self) -> bool {
         self.pointer_end();
         self.composition_cancel();
-        if self.workspace_view.mutation_in_flight()||self.git_capture.mutation_in_flight(){return false;}
+        if self.workspace_view.mutation_in_flight()||self.git_capture.mutation_in_flight()||self.service_review.database_write_in_flight(){return false;}
         let Some(snapshot) = self.close_snapshot(CloseScope::Window) else { return false; };
         if snapshot.dirty == 0 && !snapshot.composer.is_some_and(|(_,dirty)| dirty)
             && !snapshot.studio.is_some_and(|(_,dirty)| dirty)
@@ -152,7 +152,7 @@ impl Model {
     /// Consumes exactly one currently valid review. The native adapter owns
     /// the actual window effect; no contents are discarded in this method.
     pub fn confirm_window_close(&mut self, id: u64) -> bool {
-        if self.workspace_view.mutation_in_flight() || self.git_capture.mutation_in_flight() || self.close_review_scope() != Some(CloseScope::Window)
+        if self.workspace_view.mutation_in_flight() || self.git_capture.mutation_in_flight() || self.service_review.database_write_in_flight() || self.close_review_scope() != Some(CloseScope::Window)
             || self.close_confirm_action() != Some(Action::ConfirmClose(id)) { return false; }
         #[cfg(feature="manual-pty")]
         if !self.manual_pty.allow_window_close(){self.window_notice=Some(Text::PtyWindowPending);return false;}
