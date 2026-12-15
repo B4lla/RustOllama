@@ -1777,6 +1777,24 @@ const TABLES: &[TableSpec] = &[
         name: "credential_authority",
         columns: &["singleton", "owner_id", "revision", "snapshot"],
     },
+    TableSpec {
+        since: 45,
+        name: "provider_compaction_receipt",
+        columns: &[
+            "owner_id",
+            "run_id",
+            "session_id",
+            "previous_run_id",
+            "terminal_seq",
+            "outcome",
+            "before_tokens",
+            "after_tokens",
+            "checkpoint_before",
+            "checkpoint_after",
+            "runtime_generation",
+            "observed_ms",
+        ],
+    },
 ];
 // Only objects with non-NULL SQL appear here. SQLite-owned autoindexes have
 // NULL SQL and are excluded; their semantics are not authenticated by this check.
@@ -2429,6 +2447,11 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (44, "trigger", "credential_authority_birth"),
     (44, "trigger", "credential_authority_revision"),
     (44, "trigger", "credential_authority_no_delete"),
+    (45, "table", "provider_compaction_receipt"),
+    (45, "trigger", "provider_compaction_birth"),
+    (45, "trigger", "provider_compaction_no_update"),
+    (45, "trigger", "provider_compaction_no_delete"),
+    (45, "trigger", "provider_compaction_duplicate"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
