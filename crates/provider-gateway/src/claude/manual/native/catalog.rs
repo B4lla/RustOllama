@@ -481,15 +481,12 @@ impl Catalog {
     /// Missing directories do not block inspection or explicit removal.
     pub fn status(&self) -> Result<Vec<ProfileStatus>, Error> {
         self.ready()?;
-        Ok(self
-            .profiles
-            .values
-            .iter()
-            .map(|p| ProfileStatus {
-                account: p.account.clone(),
-                paths_available: p.check().is_ok(),
-            })
-            .collect())
+        let rows=self.profiles.values.iter().map(|p| ProfileStatus{
+            account:p.account.clone(),
+            paths_available:p.check().is_ok(),
+        }).collect();
+        self.ready()?;
+        Ok(rows)
     }
     /// Offline settings inventory for an exact registered account. Returns
     /// only categories and typed declarations, never effective settings,
