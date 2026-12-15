@@ -28,6 +28,9 @@ pub struct Request<'a> {
 /// review may supply these fields. No raw terminal strings or JSON decoder.
 pub trait Observer {
     fn current(&mut self, request: &Request<'_>) -> Result<Batch, Error>;
+    /// Optional nonblocking fence for cached data during a local review.
+    /// No new observation is consumed by this check.
+    fn invalidated(&self)->bool{false}
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WindowKind {
@@ -172,6 +175,14 @@ impl ReviewPublisher{
     }
 }
 impl Observer for ReviewFeed{
+    fn invalidated(&self)->bool{
+        if std::sync::Arc::strong_count(&self.slot)==1{return true;}
+        match self.slot.try_lock(){
+            Ok(slot)=>matches!(&slot.item,FeedItem::Withdrawn),
+            Err(std::sync::TryLockError::Poisoned(_))=>true,
+            Err(std::sync::TryLockError::WouldBlock)=>false,
+        }
+    }
     fn current(&mut self,request:&Request<'_>)->Result<Batch,Error>{
         if request.session!=&self.session
             ||request.pin.native_account_proof().map_err(|_|Error::Identity)?!=self.proof{
@@ -630,8 +641,11 @@ mod tests {
         next.observed_ms=7;next.evidence=ev("third");
         publisher.replace(next,Some(attempt.clone()),7).unwrap();
         publisher.withdraw().unwrap();
+        assert!(feed.invalidated());
         assert!(matches!(feed.current(&req),Err(Error::Withdrawn)));
+        assert!(!feed.invalidated());
         drop(publisher);
+        assert!(feed.invalidated());
         assert!(matches!(feed.current(&req),Err(Error::Withdrawn)));
     }
     #[test]
