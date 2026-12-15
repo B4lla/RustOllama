@@ -1,12 +1,14 @@
-//! Explicit Linux offline database observation. No writes or IPC.
+//! Explicit Linux offline database observation; separately opted-in lab writes. No IPC.
 use crate::{Locale,Panel,catalog_capture::{self,Failure}};
 use ai_domain::{ConversationId,WorkspaceId,ProjectId};
 use ai_persistence::{OfflineRequest,OfflineSnapshot,PreferenceScope,ResolvedPreference,Setting,Theme,Language,StoreError};
 use std::{ffi::OsString,io,path::{Path,PathBuf},sync::atomic::AtomicBool};
 #[derive(Clone)]
-pub(crate) struct Config{directory:PathBuf,workspace:WorkspaceId,chat:ConversationId,after:u64,project:Option<ProjectId>}
+pub(crate) struct Config{directory:PathBuf,workspace:WorkspaceId,chat:ConversationId,after:u64,project:Option<ProjectId>,write_lab:bool}
 impl Config{
     pub(crate) fn path(&self)->&PathBuf{&self.directory}
+    pub(crate) fn write_lab(&self)->bool{self.write_lab}
+    pub(crate) fn chat(&self)->&ConversationId{&self.chat}
     pub(crate) fn workspace(&self)->&WorkspaceId{&self.workspace}
     pub(crate) fn project(&self)->Option<&ProjectId>{self.project.as_ref()}
     pub(crate) fn select_chat(&mut self,chat:ConversationId){self.chat=chat;self.after=0;}
@@ -22,20 +24,21 @@ impl Config{
 }
 pub(crate) fn supports(p:Panel)->bool{matches!(p,Panel::Chat|Panel::Library|Panel::Settings)}
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
-    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--offline-db").then_some(i)).collect();
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--offline-db"||a=="--offline-db-write-lab").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
     let i=positions[0];
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--offline-db requires absolute instance directory, workspace ID, chat ID and cursor");
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--offline-db or --offline-db-write-lab requires absolute instance directory, workspace ID, chat ID and cursor");
     if positions.len()!=1||i==0||i.checked_add(5)!=Some(args.len()){return Err(invalid());}
     let tail=args.split_off(i);
-    let [_,dir,w,c,a]=tail.as_slice()else{return Err(invalid());};
+    let [mode,dir,w,c,a]=tail.as_slice()else{return Err(invalid());};
+    let write_lab=mode=="--offline-db-write-lab";
     let directory=PathBuf::from(dir);
     if !directory.is_absolute(){return Err(invalid());}
     let workspace=WorkspaceId::parse(w.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
     let chat=ConversationId::parse(c.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
     let after=a.to_str().filter(|s|!s.is_empty()&&s.len()<=19&&s.bytes().all(|b|b.is_ascii_digit()))
         .and_then(|s|s.parse::<i64>().ok()).and_then(|n|u64::try_from(n).ok()).ok_or_else(invalid)?;
-    Ok((args,Some(Config{directory,workspace,chat,after,project:None})))
+    Ok((args,Some(Config{directory,workspace,chat,after,project:None,write_lab})))
 }
 fn error(e:StoreError)->Failure{match e{
     StoreError::Busy=>Failure::Busy,StoreError::UnsafePath=>Failure::UnsafeFile,
@@ -47,6 +50,24 @@ pub(crate) fn run(dir:&Path,request:OfflineRequest,cancel:&AtomicBool)->Result<O
     // Drain in-flight SQL rather than release the lease prematurely.
     let result=rt.block_on(ai_persistence::review_existing(dir,request)).map_err(error)?;
     catalog_capture::check(cancel)?;Ok(result)
+}
+pub(crate) fn mutate(dir:&Path,operation:ai_persistence::OfflineMutation)->Result<(),Failure>{
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
+    rt.block_on(ai_persistence::mutate_existing(dir,operation)).map_err(error)
+}
+pub(crate) fn generated_id(prefix:&str)->Result<String,Failure>{
+    let mut bytes=[0u8;16];getrandom::fill(&mut bytes).map_err(|_|Failure::Io)?;
+    let suffix:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
+    Ok(format!("{prefix}-{suffix}"))
+}
+pub(crate) fn mutation_label(op:&ai_persistence::OfflineMutation,l:Locale)->String{
+    use ai_persistence::OfflineMutation as M;
+    match op{
+        M::CreateChat{chat}=>format!("{}: {}",tr(l,"Create conversation","Crear conversación"),chat.as_str()),
+        M::CreateWorkspace{workspace}=>format!("{}: {}",tr(l,"Create workspace","Crear espacio"),workspace.as_str()),
+        M::CreateProject{workspace,project}=>format!("{}: {}/{}",tr(l,"Create project","Crear proyecto"),workspace.as_str(),project.as_str()),
+        M::BindProject{chat,workspace,project}=>format!("{}: {} → {}/{}",tr(l,"Bind conversation to project","Vincular conversación al proyecto"),chat.as_str(),workspace.as_str(),project.as_str()),
+    }
 }
 fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
 fn scope(s:&PreferenceScope)->String{match s{
@@ -169,6 +190,14 @@ mod tests{
         assert!(c.request(Panel::Providers).is_none());
         let mut bad=args;bad[5]="9223372036854775808".into();assert!(split_startup_args(bad).is_err());
         assert!(!dir.path().join("instance.lock").exists());Ok(())
+    }
+    #[test]fn write_mode_requires_explicit_alternative_flag()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let mut args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(c))=split_startup_args(args.clone())?else{panic!("missing configuration");};
+        assert!(!c.write_lab());args[1]="--offline-db-write-lab".into();
+        let (_,Some(c))=split_startup_args(args.clone())?else{panic!("missing configuration");};
+        assert!(c.write_lab());args.push("--offline-db".into());assert!(split_startup_args(args).is_err());Ok(())
     }
     #[test]fn selected_scope_and_chat_cursor_are_independent()->io::Result<()>{
         let dir=tempfile::tempdir()?;
