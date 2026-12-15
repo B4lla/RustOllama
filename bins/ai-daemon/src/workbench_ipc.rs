@@ -99,6 +99,8 @@ mod tests{
         let found=dispatch_history(&mut db,uid,&grants,discover.clone()).await;
         h::validate_reply(&discover,&found)?;
         assert_eq!(found.grants,vec!["a".to_owned(),"b".to_owned()]);
+        assert_eq!(found.grant_info.len(),2);
+        assert!(found.grant_info.iter().all(|m|m.info.as_ref().is_some_and(|i|i.state==h::ChatState::Live as i32)));
         assert_eq!(dispatch_history(&mut db,uid.saturating_add(1),&grants,discover).await.code,h::Code::Unavailable as i32);
         let mut q=h::Request{version:h::VERSION,operation:h::Operation::AppendUser as i32,chat:"a".into(),message_id:"m".into(),body:"first".into(),..Default::default()};
         assert_eq!(dispatch_history(&mut db,uid,&grants,q.clone()).await.code,h::Code::Ok as i32);

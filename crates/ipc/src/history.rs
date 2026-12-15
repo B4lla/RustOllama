@@ -66,6 +66,11 @@ pub struct Entry{
     #[prost(uint64,tag="5")] pub created_ms:u64,
 }
 #[derive(Clone,PartialEq,Message)]
+pub struct GrantInfo{
+    #[prost(string,tag="1")] pub id:String,
+    #[prost(message,optional,tag="2")] pub info:Option<ChatInfo>,
+}
+#[derive(Clone,PartialEq,Message)]
 pub struct Reply{
     #[prost(uint32,tag="1")] pub version:u32,
     #[prost(enumeration="Operation",tag="2")] pub operation:i32,
@@ -78,6 +83,7 @@ pub struct Reply{
     #[prost(uint64,tag="9")] pub committed_sequence:u64,
     #[prost(message,optional,tag="10")] pub chat_info:Option<ChatInfo>,
     #[prost(string,repeated,tag="11")] pub grants:Vec<String>,
+    #[prost(message,repeated,tag="12")] pub grant_info:Vec<GrantInfo>,
 }
 pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
     if r.version!=VERSION{return Err(ControlError::Incompatible);}
@@ -111,9 +117,9 @@ pub fn validate_reply(request:&Request,r:&Reply)->Result<(),ControlError>{
         return Err(ControlError::Invalid);
     }
     let code=Code::try_from(r.code).map_err(|_|ControlError::Invalid)?;
-    if op!=Operation::ListGrants&&!r.grants.is_empty(){return Err(ControlError::Invalid);}
+    if op!=Operation::ListGrants&&(!r.grants.is_empty()||!r.grant_info.is_empty()){return Err(ControlError::Invalid);}
     if code==Code::Unavailable{
-        return if r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence==0&&r.chat_info.is_none()&&r.grants.is_empty(){Ok(())}else{Err(ControlError::Invalid)};
+        return if r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence==0&&r.chat_info.is_none()&&r.grants.is_empty()&&r.grant_info.is_empty(){Ok(())}else{Err(ControlError::Invalid)};
     }
     if code!=Code::Ok{return Err(ControlError::Invalid);}
     match op{
@@ -122,6 +128,12 @@ pub fn validate_reply(request:&Request,r:&Reply)->Result<(),ControlError>{
             for (i,id) in r.grants.iter().enumerate(){
                 ConversationId::parse(id).map_err(|_|ControlError::Invalid)?;
                 if r.grants[..i].contains(id){return Err(ControlError::Invalid);}
+            }
+            // Optional extension: old ID-only replies remain readable. A
+            // metadata-bearing reply must cover the exact ordered grant list.
+            if !r.grant_info.is_empty()&&(r.grant_info.len()!=r.grants.len()
+                ||r.grant_info.iter().zip(&r.grants).any(|(m,id)|&m.id!=id||!m.info.as_ref().is_some_and(valid_info))){
+                return Err(ControlError::Invalid);
             }
             Ok(())
         }
@@ -175,6 +187,11 @@ mod tests{
         assert_eq!(validate_request(&q)?,Operation::ListGrants);
         let mut r=Reply{version:VERSION,operation:q.operation,code:Code::Ok as i32,grants:vec!["b".into(),"a".into()],..Default::default()};
         validate_reply(&q,&r)?;
+        r.grant_info=vec![GrantInfo{id:"b".into(),info:Some(ChatInfo{state:ChatState::Live as i32,title:Some("Title".into()),last_sequence:2})},
+            GrantInfo{id:"a".into(),info:Some(ChatInfo{state:ChatState::Deleted as i32,..Default::default()})}];
+        validate_reply(&q,&r)?;
+        r.grant_info.swap(0,1);assert!(validate_reply(&q,&r).is_err());r.grant_info.swap(0,1);
+        r.grant_info[1].info=None;assert!(validate_reply(&q,&r).is_err());r.grant_info.clear();
         r.grants.push("a".into());assert!(validate_reply(&q,&r).is_err());r.grants.pop();
         r.grants.push("*".into());assert!(validate_reply(&q,&r).is_err());r.grants.pop();
         r.chat="a".into();assert!(validate_reply(&q,&r).is_err());r.chat.clear();

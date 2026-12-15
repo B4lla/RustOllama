@@ -112,9 +112,9 @@ impl Config{
     }
     pub(crate) fn discover(&self,cancel:&AtomicBool)->Result<GrantSnapshot,Failure>{
         catalog_capture::check(cancel)?;
-        let observed=discover_grants(&self.directory).map_err(|_|Failure::Io)?;
+        let (observed,metadata)=discover_grants(&self.directory).map_err(|_|Failure::Io)?;
         catalog_capture::check(cancel)?;
-        Ok(GrantSnapshot{observed,configured:self.chats.clone()})
+        Ok(GrantSnapshot{observed,metadata,configured:self.chats.clone()})
     }
     pub(crate) fn request(&self,after:u64)->Request{
         Request{version:history::VERSION,operation:Operation::ReadPage as i32,chat:self.chat.as_str().into(),after,..Default::default()}
@@ -137,15 +137,16 @@ impl Config{
         Ok(snapshot)
     }
 }
-fn discover_grants(directory:&std::path::Path)->io::Result<Vec<ConversationId>>{
+fn discover_grants(directory:&std::path::Path)->io::Result<(Vec<ConversationId>,Vec<history::GrantInfo>)>{
     let invalid=||io::Error::other("daemon conversation grants unavailable");
     let r=Request{version:history::VERSION,operation:Operation::ListGrants as i32,..Default::default()};
     let rt=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let reply=rt.block_on(linux::history_request(directory,r)).map_err(|_|invalid())?;
     if reply.code!=Code::Ok as i32{return Err(invalid());}
-    history::parse_chat_grants(&reply.grants.join(",")).map_err(|_|invalid())
+    let ids=history::parse_chat_grants(&reply.grants.join(",")).map_err(|_|invalid())?;
+    Ok((ids,reply.grant_info))
 }
-pub(crate) struct GrantSnapshot{observed:Vec<ConversationId>,configured:Vec<ConversationId>}
+pub(crate) struct GrantSnapshot{observed:Vec<ConversationId>,metadata:Vec<history::GrantInfo>,configured:Vec<ConversationId>}
 impl GrantSnapshot{
     pub(crate) fn lines(&self,l:Locale)->Vec<String>{
         let tr=|en,es|if l==Locale::Es{es}else{en};
@@ -153,6 +154,20 @@ impl GrantSnapshot{
         for id in &self.observed{
             let local=if self.configured.contains(id){tr("configured tab","pestaña configurada")}else{tr("not in local tabs","fuera de pestañas locales")};
             rows.push(format!("{} · {local}",id.as_str().escape_default()));
+            let Some(info)=self.metadata.iter().find(|m|m.id==id.as_str()).and_then(|m|m.info.as_ref())else{
+                rows.push(tr("Conversation state not observed","Estado de conversación no observado").into());continue;
+            };
+            let state=match history::ChatState::try_from(info.state){
+                Ok(history::ChatState::Live)=>tr("Live","Activa"),
+                Ok(history::ChatState::Absent)=>tr("Absent","No creada"),
+                Ok(history::ChatState::Deleted)=>tr("Deleted","Eliminada"),
+                _=>tr("Unknown","Desconocida"),
+            };
+            rows.push(format!("{}: {state}",tr("Observed state","Estado observado")));
+            if info.state==history::ChatState::Live as i32{
+                rows.push(format!("{}: {}",tr("Title","Título"),info.title.as_deref().map_or_else(||tr("Untitled","Sin título").to_owned(),|t|t.escape_default().to_string())));
+                rows.push(format!("{}: {}",tr("Last sequence","Última secuencia"),info.last_sequence));
+            }
         }
         for id in &self.configured{
             if !self.observed.contains(id){rows.push(format!("{} · {}",id.as_str().escape_default(),tr("not granted by current daemon","sin permiso del daemon actual")));}
@@ -168,7 +183,7 @@ pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsStri
     let i=positions[0];if positions.len()!=1||i==0{return Err(invalid());}
     let tail=args.split_off(i);let [_,dir,chat,extra @ ..]=tail.as_slice()else{return Err(invalid());};
     let directory=PathBuf::from(dir);if !directory.is_absolute(){return Err(invalid());}
-    let chats=if chat=="--discover"{discover_grants(&directory)?}else{history::parse_chat_grants(chat.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?};
+    let chats=if chat=="--discover"{discover_grants(&directory)?.0}else{history::parse_chat_grants(chat.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?};
     let mut chat=chats.first().ok_or_else(invalid)?.clone();
     let journal=match extra{
         []=>None,
@@ -228,11 +243,15 @@ mod tests{
     use super::*;
     #[test]fn grant_observation_distinguishes_local_and_daemon_sets()->io::Result<()>{
         let ids=|raw:&str|history::parse_chat_grants(raw).map_err(|_|io::Error::other("grants"));
-        let snapshot=GrantSnapshot{observed:ids("b,c")?,configured:ids("a,b")?};
+        let snapshot=GrantSnapshot{observed:ids("b,c")?,configured:ids("a,b")?,
+            metadata:vec![history::GrantInfo{id:"b".into(),info:Some(history::ChatInfo{state:history::ChatState::Live as i32,title:Some("Example".into()),last_sequence:5})},
+                history::GrantInfo{id:"c".into(),info:Some(history::ChatInfo{state:history::ChatState::Deleted as i32,..Default::default()})}]};
         let rows=snapshot.lines(Locale::En);
         assert!(rows.iter().any(|s|s=="b · configured tab"));
         assert!(rows.iter().any(|s|s=="c · not in local tabs"));
         assert!(rows.iter().any(|s|s=="a · not granted by current daemon"));
+        assert!(rows.iter().any(|s|s=="Title: Example"));assert!(rows.iter().any(|s|s=="Observed state: Deleted"));
+        assert!(rows.iter().any(|s|s=="Last sequence: 5"));
         Ok(())
     }
     #[test]fn multi_chat_config_preserves_exact_target_and_rejects_shared_directory()->io::Result<()>{

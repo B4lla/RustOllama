@@ -24,7 +24,13 @@ pub(super) async fn list_grants(db:&Instance,uid:u32,grants:&[ConversationId],re
     // This is the host's explicit grant list, not an unrestricted owner catalog.
     // The local owner must still exist; each subsequent operation rechecks scope.
     if !matches!(db.local_owner_id(uid).await,Ok(Some(_))){return reply;}
+    let mut metadata=Vec::with_capacity(grants.len());
+    for id in grants{
+        let Ok(description)=db.describe_conversation(uid,id).await else{return reply;};
+        metadata.push(history::GrantInfo{id:id.as_str().to_owned(),info:Some(info(description))});
+    }
     reply.grants=grants.iter().map(|g|g.as_str().to_owned()).collect();
+    reply.grant_info=metadata;
     reply.code=Code::Ok as i32;reply
 }
 pub(super) async fn dispatch(db:&mut Instance,uid:u32,grant:&ConversationId,admin:bool,request:Request)->Reply{
@@ -104,7 +110,12 @@ pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error
             let r=Request{version:history::VERSION,operation:Operation::ListGrants as i32,..Default::default()};
             let reply=linux::history_request(Path::new(dir),r).await?;
             if reply.code!=Code::Ok as i32{return Err(StoreError::HistoryUnavailable.into());}
-            for id in reply.grants{println!("grant={id}");}
+            for id in reply.grants{
+                if let Some(i)=reply.grant_info.iter().find(|m|m.id==id).and_then(|m|m.info.as_ref()){
+                    let state=match ChatState::try_from(i.state){Ok(ChatState::Live)=>"live",Ok(ChatState::Absent)=>"absent",Ok(ChatState::Deleted)=>"deleted",_=>return Err(StoreError::Integrity.into())};
+                    println!("grant={id} state={state} last_sequence={} title={}",i.last_sequence,i.title.as_deref().map_or_else(||"--untitled".into(),|t|t.escape_default().to_string()));
+                }else{println!("grant={id} state=unobserved");}
+            }
             return Ok(true);
         }
     }

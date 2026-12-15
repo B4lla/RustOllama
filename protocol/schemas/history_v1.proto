@@ -7,4 +7,5 @@ enum ChatState { CHAT_UNKNOWN = 0; ABSENT = 1; LIVE = 2; DELETED = 3; }
 message ChatInfo { ChatState state = 1; optional string title = 2; uint64 last_sequence = 3; }
 message Request { uint32 version = 1; Operation operation = 2; string chat = 3; uint64 after = 4; string message_id = 5; string body = 6; optional string title = 7; ChatInfo expected = 8; bool confirm = 9; }
 message Entry { uint64 sequence = 1; string id = 2; string role = 3; string body = 4; uint64 created_ms = 5; }
-message Reply { uint32 version = 1; Operation operation = 2; string chat = 3; Code code = 4; uint64 after = 5; repeated Entry entries = 6; optional uint64 next = 7; string message_id = 8; uint64 committed_sequence = 9; ChatInfo chat_info = 10; repeated string grants = 11; }
+message GrantInfo { string id = 1; ChatInfo info = 2; }
+message Reply { uint32 version = 1; Operation operation = 2; string chat = 3; Code code = 4; uint64 after = 5; repeated Entry entries = 6; optional uint64 next = 7; string message_id = 8; uint64 committed_sequence = 9; ChatInfo chat_info = 10; repeated string grants = 11; repeated GrantInfo grant_info = 12; }
