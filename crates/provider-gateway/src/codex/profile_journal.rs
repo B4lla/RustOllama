@@ -1144,6 +1144,28 @@ impl Journal {
         self.poisoned = false;
         Ok(())
     }
+    /// Product Linux host checks the actual locked handle against the
+    /// private canonical pathname, not just a pre-open path observation.
+    #[cfg(target_os = "linux")]
+    pub fn check_private_path(&self, path: &Path, uid: u32) -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt;
+        self.healthy()?;
+        let parent = path.parent().ok_or(Error::Path)?;
+        if !path.is_absolute()
+            || std::fs::canonicalize(parent).map_err(|_| Error::Path)? != parent
+            || std::fs::canonicalize(path).map_err(|_| Error::Path)? != path
+        { return Err(Error::Path); }
+        let dir = std::fs::metadata(parent).map_err(|_| Error::Path)?;
+        let named = std::fs::symlink_metadata(path).map_err(|_| Error::Path)?;
+        let held = self.file.metadata().map_err(|_| Error::Io)?;
+        if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o077 != 0
+            || !named.is_file() || !held.is_file() || held.uid() != uid
+            || held.mode() & 0o077 != 0 || held.nlink() != 1
+            || named.dev() != held.dev() || named.ino() != held.ino()
+            || named.len() != held.len() || held.len() != self.length
+        { return Err(Error::Path); }
+        Ok(())
+    }
     pub fn view(&self, account: &AccountKey) -> Result<Option<View>, Error> {
         self.healthy()?;
         Ok(self.state.profiles.get(&Key::from(account)).map(View::from))
