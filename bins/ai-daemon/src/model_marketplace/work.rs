@@ -143,9 +143,17 @@ where H:Host+catalog_sync::Host,C:Future<Output=()>,F:FnMut()->C{
                     return Err(e);
                 }
             };
-            let wall=clock.wall;
+            let approval_end=approval.expires_ms().min(deadline);
+            let now=match clock.observe(host,scope,effective.revision).filter(|n|*n<approval_end){
+                Some(n)=>n,
+                None=>{
+                    hop.cancel(&mut session,clock.last).map_err(|_|Error::ReconciliationRequired)?;
+                    return Err(Error::Expired);
+                }
+            };
+            let wall=clock.wall.min(tokio::time::Instant::now()+Duration::from_millis(approval_end-now));
             match transport::fetch(&remote,scope,&mut session,hop,owner,&answers,peer,&effective.policy,approval,
-                ||clock.observe(host,scope,effective.revision),until(cancel(),wall)).await?{
+                ||clock.observe(host,scope,effective.revision).filter(|n|*n<approval_end),until(cancel(),wall)).await?{
                 transport::Outcome::Redirect(next)=>hop=next,
                 transport::Outcome::Appended(_)=>return Ok(step(&session,true)),
             }
