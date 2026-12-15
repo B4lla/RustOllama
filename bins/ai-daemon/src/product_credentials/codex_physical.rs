@@ -173,19 +173,21 @@ impl PhysicalBoundary {
         group:&cgroup::Group)->io::Result<()> {
         self.check()?;
         self.executable.rehash()?;self.gate.rehash()?;self.config.rehash()?;
-        if exe!=self.executable.path||binary!=self.executable.digest||profile!=self.profile.path
-            ||workspace!=self.workspace.path{return Err(denied());}
+        if exe!=self.executable.path.as_path()||binary!=self.executable.digest||profile!=self.profile.path.as_path()
+            ||workspace!=self.workspace.path.as_path(){return Err(denied());}
         group.matches_local_boundary(&self.group.path,self.group.original.dev(),self.group.original.ino(),
             &self.gate.path,self.gate.digest).map_err(|_|denied())
     }
     /// Construct a group only with separate reviewed delegation and
     /// migration restrictions. Local fstatfs does not prove containment.
-    pub fn open_group(&self,fingerprint:Digest,review:cgroup::Review)->io::Result<cgroup::Group>{
+    pub fn open_group(&self,fingerprint:Digest,review:cgroup::Review,gate_review:cgroup::GateReview)->io::Result<cgroup::Group>{
         self.check()?;
-        if review.fingerprint!=fingerprint{return Err(denied());}
+        if review.fingerprint!=fingerprint||gate_review.fingerprint!=fingerprint
+            ||gate_review.executable!=self.gate.path||gate_review.digest!=self.gate.digest{
+            return Err(denied());
+        }
         let group=cgroup::Group::open(&self.group.path,review).map_err(|_|denied())?;
-        let group=group.with_gate(cgroup::GateReview{fingerprint,executable:self.gate.path.clone(),
-            digest:self.gate.digest,release_verified:true,immutable_paths_verified:true}).map_err(|_|denied())?;
+        let group=group.with_gate(gate_review).map_err(|_|denied())?;
         self.check_launch(&self.executable.path,self.executable.digest,&self.profile.path,&self.workspace.path,&group)?;
         Ok(group)
     }
