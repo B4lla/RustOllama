@@ -272,11 +272,15 @@ impl<'a> HostedRuntime<'a> {
         }
         if consumed{
             let uid=linux::local_uid()?;
-            let route=run.review_retained_route(clock(),decoder).map_err(Error::from)?;
+            let now=clock();
+            let route=run.review_retained_route(now,decoder).map_err(Error::from)?;
             let receipt=db.provider_compaction_receipt(uid,&self.expected.session,&self.expected.run)
                 .await.map_err(Error::from)?.ok_or(Error::Binding)?;
-            if receipt.checkpoint_after!=route.mapping.checkpoint
-                ||receipt.runtime_generation!=route.retention.segment.generation{
+            let at=clock();
+            if at<now||receipt.observed_ms>now
+                ||receipt.checkpoint_after!=route.mapping.checkpoint
+                ||receipt.runtime_generation!=route.retention.segment.generation
+                ||run.review_retained_route(at,decoder).map_err(Error::from)?!=route{
                 return Err(Error::Binding.into());
             }
         }
@@ -986,11 +990,22 @@ impl<'a> HostedRuntime<'a> {
         if at>=deadline||run.review_retained_route(at,decoder).map_err(Error::from)?!=initial{
             return Err(Error::ReconciliationRequired.into());
         }
+        crate::canonical_auth::check_native_broker(broker,&s.account,at).await
+            .map_err(|_|Error::ReconciliationRequired)?;
+        let at=clock();
+        if at>=deadline||run.review_retained_route(at,decoder).map_err(Error::from)?!=initial{
+            return Err(Error::ReconciliationRequired.into());
+        }
         run.resume(at,next_run.clone(),access,resume,initial.account.clone(),initial.negotiated.clone(),
             frame_limit,decoder,review).map_err(Error::from)?;
         let mut expected=self.expected.clone();expected.run=next_run;
         let mut next=controls::Endpoint::new_seeded(expected.clone(),clock(),seed)?;
         next.sample(db,run,decoder,&mut clock).await?;
+        let at=clock();
+        if at>=deadline{return Err(Error::ReconciliationRequired.into());}
+        crate::canonical_auth::check_native_broker(broker,&s.account,at).await
+            .map_err(|_|Error::ReconciliationRequired)?;
+        if clock()>=deadline{return Err(Error::ReconciliationRequired.into());}
         self.pin_worker(run.worker())?;
         self.controller=Controller::Active(next);self.expected=expected;
         self.history=history;self.published_terminal=false;self.reconcile=false;
