@@ -50,6 +50,14 @@ impl Spec{
     pub fn owner(&self)->Hash{self.owner}
     pub fn entry_digest(&self)->Hash{self.entry_digest}
     pub(crate) fn upstream_window(&self)->Option<(u64,u64)>{self.upstream_window}
+    /// Narrow an already reviewed upstream Spec to an outer consent
+    /// deadline. Cannot extend the lease or change the durable job ID.
+    pub fn restrict_upstream_until(mut self,deadline:u64)->Result<Self>{
+        let(i,e)=self.upstream_window.ok_or(Error::Denied)?;
+        let expires=e.min(deadline);
+        if expires<=i{return Err(Error::Denied);}
+        self.upstream_window=Some((i,expires));Ok(self)
+    }
 }
 #[derive(Debug,Clone,Copy)]
 pub struct Budget{pub reserved_bytes:u64,pub jobs:usize,pub chunk_bytes:u64}

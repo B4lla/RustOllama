@@ -12,7 +12,8 @@ use std::{future::Future,net::{IpAddr,Ipv4Addr},time::Duration};
 #[derive(Debug)]
 pub enum Error{
     Denied,Expired,Library(LibraryError),Download(download::Error),
-    Transport(transport::Error),ReconciliationRequired,
+    Transport(transport::Error),Upstream(ai_model_store::upstream::Error),
+    Catalog(ai_model_store::marketplace::Error),ReconciliationRequired,
 }
 type Result<T>=std::result::Result<T,Error>;
 impl From<LibraryError> for Error{fn from(e:LibraryError)->Self{Self::Library(e)}}
@@ -289,4 +290,67 @@ pub async fn publish_completed<H:Host+catalog_sync::Host>(
     library.recheck(instance,host).await.map_err(|_|Error::ReconciliationRequired)?;
     if clock.observe(host,scope,effective.revision).is_none(){return Err(Error::ReconciliationRequired);}
     Ok(Published{job,manifest:verified.manifest,blob:verified.blob,bytes:verified.bytes,reused_blob:imported.reused_blob})
+}
+
+
+/// Connect the output of the existing catalog_sync::model_query consumer
+/// to the exact Spec used by enqueue/range/publish. A cached offline
+/// snapshot cannot become a reviewed candidate. Catalog promotion is
+/// transient here; saved marketplace cache remains independently reviewed.
+/// No automatic provider signature inference or URL supplied by a caller.
+pub async fn review_spec<H:Host+catalog_sync::Host>(
+    library:&Library,instance:&Instance,host:&mut H,scope:&Scope,effective:&Effective,
+    snapshot:&ai_model_store::upstream::Snapshot,proposed:ai_model_store::upstream::Review,
+    nonce:Hash,deadline:u64,
+)->Result<Spec>{
+    if scope.conversation.is_none()||scope.owner.as_str()!=library.owner.as_str()
+        ||!effective.restrictions.installation{return Err(Error::Denied);}
+    library.recheck(instance,host).await?;
+    let owner=library.identity.owner;
+    let budget=Budget{reserved_bytes:library.snapshot.policy.max_store_bytes,jobs:64,chunk_bytes:MAX_RANGE};
+    let nonce=download_dispatch::library_work_nonce(nonce,library.snapshot.binding.library,
+        library.snapshot.revision,effective.revision,budget)?;
+    let start=host.current(scope,effective.revision).filter(|n|*n>0).ok_or(Error::Expired)?;
+    let remaining=deadline.checked_sub(start).filter(|n|*n>0&&*n<=300_000).ok_or(Error::Expired)?;
+    let mut clock=Clock{last:start,deadline,wall:tokio::time::Instant::now()+Duration::from_millis(remaining),blocked:false};
+    let fingerprint=snapshot.attestation_fingerprint(owner,&proposed,nonce,start).map_err(Error::Upstream)?;
+    let artifact=match snapshot.payload(){
+        ai_model_store::upstream::Payload::Hf{artifacts,..}|
+        ai_model_store::upstream::Payload::Ollama{artifacts,standalone_candidate:true,..}=>artifacts
+            .iter().find(|a|a.name==proposed.artifact).ok_or(Error::Denied)?,
+        _=>return Err(Error::Denied),
+    };
+    let request=Request{scope:scope.clone(),action:Action::Install,fingerprint};
+    let description=format!("Attest independent provenance and standalone GGUF: artifact {:?}, publisher {:?}, license {:?}, architecture {:?}, quantization {:?}, bytes {}, SHA-256 {}, provenance {:?}",
+        proposed.artifact,proposed.publisher,proposed.license,proposed.architecture,
+        proposed.quantization,artifact.bytes,artifact.digest,proposed.provenance);
+    let(a,_)=ask(host,&mut clock,scope,effective,&request,&description,deadline)?;
+    let attestation_end=a.expires_ms().min(deadline);
+    library.recheck(instance,host).await?;
+    let now=clock.observe(host,scope,effective.revision).filter(|t|*t<attestation_end).ok_or(Error::Expired)?;
+    if !effective.policy.authorize(&request,Some(a),now).map_err(|_|Error::Denied)?.matches(&request,now){
+        return Err(Error::Denied);
+    }
+    let candidate=snapshot.review(owner,proposed,now,true).map_err(Error::Upstream)?;
+    let mut catalog=ai_model_store::marketplace::Catalog::new(owner,snapshot.fingerprint()).map_err(Error::Catalog)?;
+    let rev=catalog.merge_upstream(owner,0,std::slice::from_ref(&candidate),now,true).map_err(Error::Catalog)?;
+    let review=candidate.preview_download(owner,now,true).map_err(Error::Upstream)?;
+    let fingerprint=review.fingerprint();
+    // Distinct consent binds the library and both settings revisions as
+    // well as the original immutable origin, exact hash and license.
+    let bound=download_dispatch::library_work_nonce(fingerprint,library.snapshot.binding.library,
+        library.snapshot.revision,effective.revision,budget)?;
+    let request=Request{scope:scope.clone(),action:Action::Install,fingerprint:bound};
+    let description=format!("Acquire reviewed model SHA-256 {}, {} bytes, license {:?}, immutable origin {:?}; library quota {} bytes",
+        review.entry().blob_sha256,review.entry().bytes,review.entry().license,review.origin(),budget.reserved_bytes);
+    let expires=deadline.min(review.expires_ms()).min(attestation_end);
+    let(a,_)=ask(host,&mut clock,scope,effective,&request,&description,expires)?;
+    let consent_end=a.expires_ms().min(expires);
+    library.recheck(instance,host).await?;
+    let now=clock.observe(host,scope,effective.revision).filter(|t|*t<consent_end).ok_or(Error::Expired)?;
+    if !effective.policy.authorize(&request,Some(a),now).map_err(|_|Error::Denied)?.matches(&request,now){
+        return Err(Error::Denied);
+    }
+    let spec=catalog.upstream_download_spec(owner,rev,review,fingerprint,now,true).map_err(Error::Catalog)?;
+    Ok(spec.restrict_upstream_until(consent_end)?)
 }

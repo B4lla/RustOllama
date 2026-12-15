@@ -250,6 +250,20 @@ impl Candidate{
     }
 }
 impl Snapshot{
+    /// Hash the exact proposed operator attestation before consent. This
+    /// does not create a Candidate, certify provenance or admit an artifact.
+    /// The caller binds the nonce to the authenticated library and policy.
+    pub fn attestation_fingerprint(&self,owner:Hash,r:&Review,nonce:Hash,now:u64)->Result<Hash>{
+        if owner!=self.owner||!self.online||self.expired(now)||r.snapshot!=self.fingerprint
+            ||!r.standalone_verified||r.provenance==[0;32]||nonce==[0;32]{return Err(Error::Denied);}
+        let mut h=Sha256::new();h.update(b"f17-upstream-attestation-v1");h.update(owner);
+        h.update(self.fingerprint);h.update(self.source);h.update(r.provenance);h.update(nonce);
+        for s in [&r.artifact,&r.publisher,&r.license,&r.architecture,&r.quantization]{
+            if s.is_empty()||s.len()>512||s.chars().any(char::is_control){return Err(Error::Invalid);}
+            field(&mut h,s.as_bytes());
+        }
+        h.update([u8::from(r.standalone_verified)]);Ok(h.finalize().into())
+    }
     pub fn review(&self,owner:Hash,r:Review,now:u64,confirmed:bool)->Result<Candidate>{
         if !confirmed||!r.standalone_verified||owner!=self.owner||r.provenance==[0;32]{return Err(Error::Denied);}
         if !self.online{return Err(Error::Denied);}
@@ -286,6 +300,7 @@ impl DownloadReview{
     pub fn fingerprint(&self)->Hash{self.fingerprint}
     pub fn entry(&self)->&Entry{&self.entry}
     pub fn origin(&self)->&str{&self.origin}
+    pub fn expires_ms(&self)->u64{self.expires}
     pub(crate) fn consume(self,owner:Hash,confirmed:Hash,now:u64)->Result<(Entry,String,Hash,u64)>{
         if owner!=self.owner||confirmed!=self.fingerprint{return Err(Error::Denied);}
         if now<self.issued||now>=self.expires{return Err(Error::Expired);}
