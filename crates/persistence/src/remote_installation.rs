@@ -189,3 +189,122 @@ impl Instance {
         Ok(Committed{head,evidence,accounts_revoked:true})
     }
 }
+
+
+/// Reviewed immutable revision, including the scoped CAS reference and the
+/// permission/review metadata that a trusted host must independently verify.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedRevision {
+    pub revision: Revision,
+    pub manifest_ref: String,
+    pub permissions: Hash,
+    pub review_ref: String,
+    pub reviewed_ms: u64,
+    pub last_activation_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryRecord {
+    pub installation: String,
+    pub head: Head,
+    pub active: ReviewedRevision,
+    /// Previously activated revisions only, oldest to newest by latest use.
+    pub history: Vec<ReviewedRevision>,
+}
+
+type RevisionRow = (i64, String, Vec<u8>, String, Vec<u8>, String, i64, i64);
+
+fn reviewed(row: RevisionRow, now: u64) -> Result<ReviewedRevision> {
+    let (number, label, manifest, manifest_ref, permissions, review_ref, at, activation) = row;
+    let number = uint(number)?;
+    let reviewed_ms = uint(at)?;
+    let last_activation_ms = uint(activation)?;
+    let manifest_hash: Hash = manifest.try_into().map_err(|_| Error::Invalid)?;
+    let permissions: Hash = permissions.try_into().map_err(|_| Error::Invalid)?;
+    if number == 0 || !version(&label) || !id(&manifest_ref) || !id(&review_ref)
+        || manifest_hash == [0; 32] || permissions == [0; 32]
+        || reviewed_ms > last_activation_ms || last_activation_ms > now
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(ReviewedRevision {
+        revision: Revision { number, version: label, manifest_hash },
+        manifest_ref, permissions, review_ref, reviewed_ms, last_activation_ms,
+    })
+}
+
+impl Instance {
+    /// Read exact-scope installation heads and their previously activated CAS
+    /// revisions in a single transaction. No credential references, tool
+    /// exposure or publisher trust are recovered. Requires F01 0021.
+    /// The caller must fence installation changes while resolving CAS bytes;
+    /// this snapshot is not a grant or an assertion of physical CAS integrity.
+    pub async fn remote_installation_inventory(
+        &self, uid: u32, expected_owner: &str, scope: &PreferenceScope, now: u64,
+    ) -> Result<Vec<InventoryRecord>> {
+        if now == 0 { return Err(Error::Invalid); }
+        let mut tx = self.pool.begin().await?;
+        let owner = owner(&mut tx, uid, expected_owner, scope).await?;
+        let (kind, sid) = scope.parts();
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT installation_id FROM extension_installation WHERE owner_id=? AND scope_kind=? AND scope_id=? AND kind IN ('connector','mcp') AND retired_ms IS NULL ORDER BY installation_id LIMIT 257")
+            .bind(&owner).bind(kind).bind(sid).fetch_all(&mut *tx).await?;
+        if ids.len() > 256 { return Err(Error::Unsupported); }
+        let mut records = Vec::with_capacity(ids.len());
+        for installation in ids {
+            if !id(&installation) { return Err(Error::Invalid); }
+            let head = read_head(&mut tx, &owner, scope, &installation)
+                .await?.ok_or(Error::Stale)?;
+            let active = head.active.as_ref().ok_or(Error::Stale)?;
+            if head.retired || head.activation == 0 { return Err(Error::Stale); }
+            // LEFT JOIN retains missing CAS refs so they cannot silently
+            // disappear from the restoration. Require the exact scope/hash.
+            let rows: Vec<RevisionRow> = sqlx::query_as(
+                "SELECT r.revision_no,r.version_label,r.manifest_hash,
+                 CASE WHEN c.object_id IS NOT NULL AND c.created_ms<=r.reviewed_ms THEN r.manifest_ref ELSE '' END,
+                 r.permissions_hash,r.review_ref,r.reviewed_ms,max(a.recorded_ms)
+                 FROM extension_revision r JOIN extension_activation a USING(owner_id,installation_id,revision_no)
+                 LEFT JOIN cas_ref c ON c.owner_id=r.owner_id AND c.scope_kind=r.scope_kind AND c.scope_id=r.scope_id
+                   AND c.namespace=r.namespace AND c.object_id=r.manifest_ref AND c.blob_hash=r.manifest_hash
+                 WHERE r.owner_id=? AND r.installation_id=? AND r.scope_kind=? AND r.scope_id=?
+                 GROUP BY r.revision_no
+                 ORDER BY (r.revision_no=?) DESC,max(a.version_no) DESC LIMIT 17")
+                .bind(&owner).bind(&installation).bind(kind).bind(sid).bind(int(active.number)?)
+                .fetch_all(&mut *tx).await?;
+            let mut rows = rows.into_iter();
+            let current = reviewed(rows.next().ok_or(Error::Stale)?, now)?;
+            if &current.revision != active { return Err(Error::Stale); }
+            let mut history = Vec::new();
+            for row in rows {
+                let item = reviewed(row, now)?;
+                if item.revision.number > head.revision || item.revision.number == active.number {
+                    return Err(Error::Stale);
+                }
+                history.push(item);
+            }
+            history.reverse();
+            records.push(InventoryRecord { installation, head, active: current, history });
+        }
+        tx.commit().await?;
+        Ok(records)
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+    fn row() -> RevisionRow {
+        (1, "v1".into(), vec![1;32], "manifest".into(), vec![2;32], "review".into(), 10, 20)
+    }
+    #[test]
+    fn readback_requires_cas_and_non_future_review() {
+        assert!(reviewed(row(), 20).is_ok());
+        assert!(reviewed(row(), 19).is_err());
+        let mut missing = row();
+        missing.3.clear();
+        assert!(reviewed(missing, 20).is_err());
+        let mut zero = row();
+        zero.4 = vec![0;32];
+        assert!(reviewed(zero, 20).is_err());
+    }
+}

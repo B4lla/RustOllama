@@ -220,3 +220,105 @@ pub async fn commit_f01(
         evidence: committed.evidence, accounts_revoked: committed.accounts_revoked,
     })
 }
+
+
+/// CAS and review verification is supplied by the authenticated installation
+/// host, never by the catalog cache. The implementation must resolve the exact
+/// scoped CAS ref, rehash its bytes against revision.manifest_hash and verify
+/// that the reviewed Entry, permission digest and review record are bound to
+/// those bytes. The exclusive installation fence must remain held throughout.
+#[allow(async_fn_in_trait)]
+pub trait InventoryAuthority {
+    fn current(&mut self, scope: &Scope, settings_revision: u64) -> Option<u64>;
+    async fn verified_entry(
+        &mut self, scope: &Scope, installation: &str,
+        record: &ai_persistence::remote_installation::ReviewedRevision,
+    ) -> Result<catalog::Entry, Error>;
+}
+
+fn installed_from_entry(
+    installation: &str,
+    record: &ai_persistence::remote_installation::ReviewedRevision,
+    entry: &catalog::Entry,
+) -> Result<catalog::Installed, Error> {
+    if entry.key.id != installation || entry.key.version != record.revision.version
+        || entry.manifest_sha256 != record.revision.manifest_hash
+        || entry.channel != catalog::Channel::RemoteHttp
+    {
+        return Err(Error::Denied);
+    }
+    Ok(catalog::Installed {
+        key: entry.key.clone(),
+        digest: catalog::entry_digest(entry).map_err(Error::Catalog)?,
+        manifest: record.revision.manifest_hash,
+    })
+}
+
+/// Concrete F01 readback adapter. All records must verify before returning
+/// any result, with a second transactional read to detect changed heads.
+/// Only remote records are supported by this adapter: a local package in
+/// this exact scope requires a separate verified local-package inventory.
+/// The caller must still hold the host fence through catalog projection.
+pub async fn read_remote_f01(
+    db: &ai_persistence::Instance, uid: u32, scope: &Scope,
+    settings_revision: u64, deadline: u64, authority: &mut impl InventoryAuthority,
+) -> Result<Vec<RemoteInstallation>, Error> {
+    use ai_persistence::PreferenceScope;
+    let preference = match &scope.project {
+        Some(id) => PreferenceScope::Project(id.clone()),
+        None => PreferenceScope::Workspace(scope.workspace.clone()),
+    };
+    let mut last = 0;
+    fn tick(
+        authority: &mut impl InventoryAuthority, scope: &Scope, settings_revision: u64,
+        last: &mut u64, deadline: u64,
+    ) -> Result<u64, Error> {
+        let now = authority.current(scope, settings_revision)
+            .filter(|n| *n > 0 && *n >= *last && *n < deadline)
+            .ok_or(Error::Expired)?;
+        *last = now;
+        Ok(now)
+    }
+    let now = tick(authority, scope, settings_revision, &mut last, deadline)?;
+    let budget = deadline.checked_sub(now).filter(|n| *n <= 60_000).ok_or(Error::Expired)?;
+    tokio::time::timeout(std::time::Duration::from_millis(budget), async {
+        let snapshot = db.remote_installation_inventory(uid, scope.owner.as_str(), &preference, now)
+            .await.map_err(|_| Error::JournalUnavailable)?;
+        let mut result = Vec::with_capacity(snapshot.len());
+        for record in &snapshot {
+            tick(authority, scope, settings_revision, &mut last, deadline)?;
+            let entry = authority.verified_entry(scope, &record.installation, &record.active).await?;
+            tick(authority, scope, settings_revision, &mut last, deadline)?;
+            let installed = installed_from_entry(&record.installation, &record.active, &entry)?;
+            let mut history = Vec::new();
+            let mut keys = std::collections::BTreeSet::new();
+            for old in &record.history {
+                tick(authority, scope, settings_revision, &mut last, deadline)?;
+                let prior = authority.verified_entry(scope, &record.installation, old).await?;
+                tick(authority, scope, settings_revision, &mut last, deadline)?;
+                let prior = installed_from_entry(&record.installation, old, &prior)?;
+                // Catalog rollback addresses a version label, not a
+                // revision number. Refuse ambiguous label histories.
+                if prior.key == installed.key || !keys.insert(prior.key.clone()) {
+                    return Err(Error::ReconciliationRequired);
+                }
+                history.push(prior);
+            }
+            result.push(RemoteInstallation {
+                head: Head {
+                    installation: record.installation.clone(),
+                    revision: record.head.revision, activation: record.head.activation,
+                    active: Some(Version { revision: record.active.revision.number, installed }),
+                    retired: false,
+                },
+                entry, history,
+            });
+        }
+        let now = tick(authority, scope, settings_revision, &mut last, deadline)?;
+        let current = db.remote_installation_inventory(uid, scope.owner.as_str(), &preference, now)
+            .await.map_err(|_| Error::JournalUnavailable)?;
+        tick(authority, scope, settings_revision, &mut last, deadline)?;
+        if snapshot != current { return Err(Error::ReconciliationRequired); }
+        Ok(result)
+    }).await.map_err(|_| Error::Expired)?
+}
