@@ -15,6 +15,8 @@ pub mod oauth_loopback;
 pub mod mcp_discovery;
 pub mod mcp_legacy;
 #[cfg(feature="mcp-http-lab")]
+pub mod mcp_call;
+#[cfg(feature="mcp-http-lab")]
 pub mod mcp_sse;
 #[cfg(feature="mcp-http-lab")]
 pub mod connector_http;
