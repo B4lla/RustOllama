@@ -81,6 +81,7 @@ pub enum Rejection { Denied, ApprovalRequired, Mismatch, Expired, InvalidLifetim
 /// In-memory only; intentionally neither Clone nor serializable. The trusted
 /// approval handler must issue it only after an actual user confirmation.
 pub struct Approval { request: Request, issued_ms: u64, expires_ms: u64 }
+impl Approval { pub fn expires_ms(&self)->u64{self.expires_ms} }
 /// A linear, request-bound authorization; not a bearer token for IPC.
 pub struct Authorized { request: Request, validity: Option<(u64, u64)> }
 impl Authorized {
