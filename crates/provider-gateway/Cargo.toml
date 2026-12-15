@@ -41,6 +41,7 @@ claude-linux-cgroup-lab = ["dep:rustix"]
 claude-linux-platform-lab = ["claude-linux-cgroup-lab", "claude-linux-pty-lab"]
 claude-windows-ipc-lab = ["claude-windows-observation"]
 claude-windows-observation = ["dep:winsafe"]
+claude-windows-principal-lab = ["claude-windows-observation", "winsafe/advapi"]
 claude-windows-job-lab = ["claude-windows-observation", "dep:win32job"]
 claude-windows-atomic-lab = ["claude-windows-observation", "dep:windows-spawn"]
 

@@ -4,6 +4,8 @@
 use super::{AccountKey,AccountId,Catalog,Error,ExternalReview,Journal,OwnerId,Profile,
     ProfileStatus,ProviderId,canonical,external_review,checked_file,EXTERNAL,overlap,within};
 use super::super::{binary_sha256,status};
+#[cfg(feature="claude-windows-principal-lab")]
+pub mod principal;
 use sha2::{Digest,Sha256};
 use std::{ffi::OsString,io::{self,IsTerminal},path::{Path,PathBuf},process::{Command,ExitStatus}};
 
@@ -66,8 +68,14 @@ fn account(owner:&OwnerId,id:AccountId)->Result<AccountKey,Error>{
 }
 fn store<A:Access>(access:&mut A,root:&Path,owner:&OwnerId)->Result<(),Error>{
     if access.owner()?!=*owner{return Err(Error::Identity);}
+    #[cfg(feature="claude-windows-principal-lab")]
+    let before=principal::Principal::current()?;
+    #[cfg(feature="claude-windows-principal-lab")]
+    if before.owner()!=owner{return Err(Error::Identity);}
     access.store(root,owner)?;
     if access.owner()?!=*owner{return Err(Error::Identity);}
+    #[cfg(feature="claude-windows-principal-lab")]
+    before.recheck()?;
     Ok(())
 }
 fn private<A:Access>(access:&mut A,p:&Profile,owner:&OwnerId)->Result<(),Error>{
@@ -106,7 +114,10 @@ fn runtime_paths(runtime:&Runtime)->Result<(PathBuf,PathBuf,PathBuf,Option<PathB
     }
     Ok((root,system,cmd,bash))
 }
-pub struct WindowsCatalog<A:Access>{catalog:Catalog,access:A}
+pub struct WindowsCatalog<A:Access>{catalog:Catalog,access:A,
+    #[cfg(feature="claude-windows-principal-lab")]
+    principal:principal::Principal,
+}
 impl<A:Access> WindowsCatalog<A>{
     /// Caller retains the application's exclusive instance lease, in
     /// addition to the Journal held here. Access authenticates the real SID.
@@ -116,9 +127,18 @@ impl<A:Access> WindowsCatalog<A>{
         store(&mut access,&root,&owner)?;
         let catalog=Catalog::open(Journal::open(&root).map_err(|_|Error::Busy)?,owner)?;
         store(&mut access,&root,&catalog.owner)?;
-        Ok(Self{catalog,access})
+        #[cfg(feature="claude-windows-principal-lab")]
+        let principal=principal::Principal::current()?;
+        #[cfg(feature="claude-windows-principal-lab")]
+        if principal.owner()!=&catalog.owner{return Err(Error::Identity);}
+        Ok(Self{catalog,access,
+            #[cfg(feature="claude-windows-principal-lab")]
+            principal,
+        })
     }
     fn check(&mut self)->Result<(),Error>{
+        #[cfg(feature="claude-windows-principal-lab")]
+        self.principal.recheck()?;
         store(&mut self.access,self.catalog.journal.root(),&self.catalog.owner)?;
         self.catalog.ready()
     }
@@ -236,6 +256,8 @@ impl<A:Access> WindowsCatalog<A>{
             binary_sha256(&review.exe)?!=review.sha256{return Err(Error::Uncertain);}
         store(&mut self.access,root,&self.catalog.owner)?;
         if external_review(&self.catalog.journal,&self.catalog.owner)?!=fence{return Err(Error::Uncertain);}
+        #[cfg(feature="claude-windows-principal-lab")]
+        self.principal.recheck()?;
         // A shared Windows credential store is not isolated by environment
         // variables. The user must verify identity and billing in Claude.
         review.command().status().map_err(|_|Error::Io)
@@ -269,7 +291,14 @@ impl<A:Access> WindowsRecovery<A>{
         self.journal.check_root().map_err(|_|Error::Uncertain)?;
         if checked_file(root,&root.join(EXTERNAL))?{return Err(Error::Uncertain);}
         let catalog=Catalog::open(self.journal,self.owner)?;
-        Ok(WindowsCatalog{catalog,access:self.access})
+        #[cfg(feature="claude-windows-principal-lab")]
+        let principal=principal::Principal::current()?;
+        #[cfg(feature="claude-windows-principal-lab")]
+        if principal.owner()!=&catalog.owner{return Err(Error::Identity);}
+        Ok(WindowsCatalog{catalog,access:self.access,
+            #[cfg(feature="claude-windows-principal-lab")]
+            principal,
+        })
     }
 }
 
