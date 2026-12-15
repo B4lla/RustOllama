@@ -14,10 +14,10 @@ pub enum State { Pending, DispatchIntent, Unknown, Succeeded, Failed, Cancelled,
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Classification { Succeeded, Failed, Cancelled }
 impl Classification {
-    fn code(self)-> &'static str {
+    pub(super) fn code(self)-> &'static str {
         match self { Self::Succeeded=>"succeeded",Self::Failed=>"failed",Self::Cancelled=>"cancelled" }
     }
-    fn from_outcome(value:Outcome)->Result<Self> {
+    pub(super) fn from_outcome(value:Outcome)->Result<Self> {
         match value { Outcome::Completed=>Ok(Self::Succeeded),Outcome::FailedClean=>Ok(Self::Failed),
             Outcome::CancelledClean=>Ok(Self::Cancelled),Outcome::Ambiguous=>Err(StoreError::InvalidEvent) }
     }
@@ -58,7 +58,7 @@ fn validate(r:&Reservation)->Result<()> {
 /// Compare the complete original declaration and durable connector binding,
 /// including manifest identity and historical session/run. Do not require
 /// current exposure here: revocation must not erase a historical hold.
-async fn exact(tx:&mut Transaction<'_,Sqlite>,uid:u32,r:&Reservation)->Result<State>{
+pub(super) async fn exact(tx:&mut Transaction<'_,Sqlite>,uid:u32,r:&Reservation)->Result<State>{
     validate(r)?;
     let i=&r.intent;let p=&r.live;
     let chat=i.scope.conversation.as_ref().ok_or(StoreError::InvalidScope)?;
@@ -90,7 +90,7 @@ async fn exact(tx:&mut Transaction<'_,Sqlite>,uid:u32,r:&Reservation)->Result<St
         .fetch_optional(&mut **tx).await?;
     state(&row.ok_or(StoreError::InvalidEvent)?)
 }
-async fn exact_approval(tx:&mut Transaction<'_,Sqlite>,r:&Reservation)->Result<()>{
+pub(super) async fn exact_approval(tx:&mut Transaction<'_,Sqlite>,r:&Reservation)->Result<()>{
     let i=&r.intent;
     let yes:i64=sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM tool_approval a JOIN tool_call_event e ON e.owner_id=a.owner_id
@@ -102,7 +102,7 @@ async fn exact_approval(tx:&mut Transaction<'_,Sqlite>,r:&Reservation)->Result<(
         .fetch_one(&mut **tx).await?;
     if yes!=1{return Err(StoreError::InvalidEvent);} Ok(())
 }
-async fn live(tx:&mut Transaction<'_,Sqlite>,r:&Reservation,now:u64)->Result<()>{
+pub(super) async fn live(tx:&mut Transaction<'_,Sqlite>,r:&Reservation,now:u64)->Result<()>{
     let i=&r.intent;let p=&r.live;let at=int(now)?;
     if now<r.dispatch_ms||now>=i.approval_expires_ms||now>=i.review.deadline_ms{return Err(StoreError::InvalidEvent);}
     exact_approval(tx,r).await?;
@@ -122,7 +122,7 @@ async fn live(tx:&mut Transaction<'_,Sqlite>,r:&Reservation,now:u64)->Result<()>
         .bind(at).fetch_one(&mut **tx).await?;
     if yes!=1{return Err(StoreError::InvalidEvent);} Ok(())
 }
-fn evidence(r:&Reservation,o:&Output,classification:Classification)->Result<[u8;32]>{
+pub(super) fn evidence(r:&Reservation,o:&Output,classification:Classification)->Result<[u8;32]>{
     if o.call!=r.intent.review.id||o.fingerprint!=r.intent.review.request.fingerprint
         ||o.output_bytes>256*1024{return Err(StoreError::InvalidEvent);}
     let mut h=Sha256::new();
@@ -133,7 +133,7 @@ fn evidence(r:&Reservation,o:&Output,classification:Classification)->Result<[u8;
     h.update(classification.code().as_bytes());
     Ok(h.finalize().into())
 }
-async fn append(tx:&mut Transaction<'_,Sqlite>,r:&Reservation,from:&str,to:&str,seq:i64,now:u64,
+pub(super) async fn append(tx:&mut Transaction<'_,Sqlite>,r:&Reservation,from:&str,to:&str,seq:i64,now:u64,
     evidence:Option<[u8;32]>)->Result<()>{
     let changed=sqlx::query(
         "INSERT INTO tool_call_event(owner_id,call_id,seq,state,recorded_ms,evidence_hash)
@@ -174,7 +174,7 @@ impl Instance {
     }
     /// Mark actual reserved dispatch Unknown. A partial pending declaration
     /// stays unresolved; never manufacture a dispatch or overwrite terminal.
-    pub async fn connector_dispatch_unknown(&mut self,uid:u32,r:&Reservation,now:u64)->Result<()>{
+    pub async fn connector_dispatch_unknown(&self,uid:u32,r:&Reservation,now:u64)->Result<()>{
         let mut tx=self.pool.begin().await?;
         let current=exact(&mut tx,uid,r).await?;
         exact_approval(&mut tx,r).await?;
@@ -188,7 +188,7 @@ impl Instance {
     /// Called by the authenticated host ONLY after independent effects
     /// evidence and current F01/F18 policy verification. Does not grant
     /// authority or infer success from a server response.
-    pub async fn connector_dispatch_terminal(&mut self,uid:u32,r:&Reservation,o:&Output,now:u64)->Result<()>{
+    pub async fn connector_dispatch_terminal(&self,uid:u32,r:&Reservation,o:&Output,now:u64)->Result<()>{
         let class=Classification::from_outcome(o.outcome)?;
         let hash=evidence(r,o,class)?;
         let mut tx=self.pool.begin().await?;
@@ -200,7 +200,7 @@ impl Instance {
     /// Explicit offline/host recovery of the original Unknown effect.
     /// Classification must come from independently established evidence,
     /// not from the fact that Gate marks an outcome Ambiguous. No replay.
-    pub async fn connector_dispatch_reconcile(&mut self,uid:u32,r:&Reservation,o:&Output,
+    pub async fn connector_dispatch_reconcile(&self,uid:u32,r:&Reservation,o:&Output,
         class:Classification,now:u64)->Result<()>{
         if o.outcome!=Outcome::Ambiguous{return Err(StoreError::InvalidEvent);}
         let hash=evidence(r,o,class)?;
