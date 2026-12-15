@@ -323,7 +323,8 @@ impl View{
             use crate::claude_native_terminal::Operation;
             match c{
                 Command::ClaudeNativePrepare(code)=>self.pending.is_none()&&self.claude_native_terminal.can_prepare()
-                    &&Operation::from_code(code).and_then(|op|self.native_terminal_profile(op)).is_some(),
+                    &&Operation::from_code(code).filter(|op|self.claude_native_terminal.supports(*op))
+                        .and_then(|op|self.native_terminal_profile(op)).is_some(),
                 Command::ClaudeNativeLaunch=>self.pending.is_none()&&self.claude_native_terminal.ready().is_some_and(|r|
                     self.native_terminal_profile(r.operation())==Some(r.profile())),
                 Command::ClaudeNativePoll=>self.claude_native_terminal.pending(),
