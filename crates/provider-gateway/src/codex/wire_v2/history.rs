@@ -80,13 +80,24 @@ impl Snapshot {
     /// Narrow effect-free metadata class for the simple local-chat route.
     /// All other historical item kinds require independent effect review.
     pub fn simple_chat(&self)->bool{
-        !self.turns.is_empty()&&self.turns.iter().all(|t|t.status==Status::Completed)
-            &&self.items.iter().all(|i|matches!(i.kind,Kind::UserMessage|Kind::AgentMessage|Kind::Reasoning|Kind::Plan))
-            &&self.turns.iter().all(|t|{
-                let mut messages=self.items.iter().filter(|i|i.turn==t.key&&matches!(i.kind,Kind::UserMessage|Kind::AgentMessage));
-                messages.next().is_some_and(|i|i.kind==Kind::UserMessage)
-                    &&messages.clone().next().is_some()&&messages.all(|i|i.kind==Kind::AgentMessage)
-            })
+        if self.turns.is_empty()||self.turns.iter().any(|t|t.status!=Status::Completed)
+            ||self.items.iter().any(|i|!matches!(i.kind,Kind::UserMessage|Kind::AgentMessage|Kind::Reasoning|Kind::Plan)){
+            return false;
+        }
+        // Exactly one user message followed by one or more assistant
+        // messages per turn, in the same chronological order as the
+        // turn pager. Do not accept interleaved or unrepresented turns.
+        let mut messages=self.items.iter().filter(|i|matches!(i.kind,Kind::UserMessage|Kind::AgentMessage)).peekable();
+        for turn in &self.turns{
+            if messages.next().is_none_or(|i|i.turn!=turn.key||i.kind!=Kind::UserMessage){return false;}
+            let mut assistants=0usize;
+            while messages.peek().is_some_and(|i|i.turn==turn.key){
+                if messages.next().is_none_or(|i|i.kind!=Kind::AgentMessage){return false;}
+                assistants+=1;
+            }
+            if assistants==0{return false;}
+        }
+        messages.next().is_none()
     }
     pub(crate) fn text(&self) -> Option<&super::history_text::Batch> { self.text.as_ref() }
 }
@@ -337,6 +348,34 @@ mod tests {
         p.accept(op, turns("rev", vec![turn("t1")], Some("next"))).unwrap();
         let s = p.snapshot().unwrap(); assert_eq!(s.turns().len(), 2); assert_eq!(s.items().len(), 1);
         assert!(p.next().unwrap().is_none());
+    }
+    #[test]
+    fn transcript_comparison_requires_exact_roles_order_and_complete_plain_text(){
+        let make=|content:Value,tool:bool|{
+            let mut entries=vec![
+                serde_json::json!({"turnId":"t","item":{"type":"userMessage","id":"u","content":content}}),
+                serde_json::json!({"turnId":"t","item":{"type":"agentMessage","id":"a","text":"answer"}})
+            ];
+            if tool{entries.push(serde_json::json!({"turnId":"t","item":{"type":"commandExecution","id":"c"}}));}
+            let line=serde_json::json!({"id":2,"result":{"data":entries,"nextCursor":null,"backwardsCursor":null}}).to_string();
+            let mut p=Pager::new("thread","rev").unwrap();
+            let (op,_)=p.next().unwrap().unwrap();p.accept(op,turns("rev",vec![turn("t")],None)).unwrap();
+            let (op,_)=p.next().unwrap().unwrap();p.accept(op,decode(op,&line).unwrap()).unwrap();
+            assert!(p.snapshot().is_none());
+            let (op,_)=p.next().unwrap().unwrap();p.accept(op,turns("rev",vec![turn("t")],None)).unwrap();
+            p
+        };
+        let plain=serde_json::json!([{"type":"text","text":"prompt","text_elements":[]}]);
+        let expected=[message_fingerprint(false,"prompt").unwrap(),message_fingerprint(true,"answer").unwrap()];
+        let p=make(plain.clone(),false);let s=p.snapshot().unwrap();
+        assert!(s.simple_chat());assert!(s.matches_transcript(&expected));
+        assert!(!s.matches_transcript(&[expected[1],expected[0]]));
+        assert!(!s.matches_transcript(&[message_fingerprint(true,"prompt").unwrap(),expected[1]]));
+        assert!(!s.matches_transcript(&[expected[0]]));
+        let p=make(plain,true);let s=p.snapshot().unwrap();
+        assert!(s.matches_transcript(&expected));assert!(!s.simple_chat());
+        let p=make(serde_json::json!([{"type":"text","text":"prompt"},{"type":"image","url":"private"}]),false);
+        assert!(!p.snapshot().unwrap().matches_transcript(&expected));
     }
     #[test]
     fn text_capture_is_not_published_before_final_revision() {

@@ -100,6 +100,7 @@ enum WireItem {
     Other,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Input {
     #[serde(rename = "type")]
     kind: String,
