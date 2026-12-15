@@ -381,20 +381,21 @@ pub async fn register<A: Authority, B: OsStore>(
             proof,
             now,
         )
-        .await?;
+        .await.map_err(|_|Error::ReconciliationRequired)?;
     if account.epoch != 1
         || db
             .match_native_provider_account(uid, &account, ProviderKind::Claude, proof)
-            .await?
+            .await.map_err(|_|Error::ReconciliationRequired)?
             .is_none_or(|s| s.revoked_ms.is_some() || s.bound_ms > now)
     {
         return Err(Error::ReconciliationRequired);
     }
-    if !db.is_latest_provider_epoch(uid, &account).await?
+    if !db.is_latest_provider_epoch(uid, &account).await.map_err(|_|Error::ReconciliationRequired)?
         || selection.revalidate(|| Ok(clock())).is_err() {
         return Err(Error::ReconciliationRequired);
     }
-    let at = storage_after(now, storage_now()?).map_err(|_| Error::ReconciliationRequired)?;
+    let at = storage_after(now, storage_now().map_err(|_|Error::ReconciliationRequired)?)
+        .map_err(|_| Error::ReconciliationRequired)?;
     broker_check(broker, selection.account(), at).await.map_err(|_| Error::ReconciliationRequired)?;
     selection.revalidate(|| Ok(clock())).map_err(|_| Error::ReconciliationRequired)?;
     Ok(account)
