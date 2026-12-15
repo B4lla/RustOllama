@@ -259,3 +259,37 @@ async fn checked_provider_start_rejects_changed_transcript_without_partial_run()
     assert_eq!(db.read_messages(42,&chat,0,16).await?.len(),3);
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn checked_provider_completion_never_appends_over_changed_prefix()->TestResult{
+    use ai_domain::{CorrelationId,Origin,RunEvent,RunEventInput,RunId,RunState,SessionId,Version};
+    use ai_persistence::{ImportMessage,ProviderPrincipal};
+    let dir=private_dir()?;
+    let mut db=Instance::initialize(dir.path()).await?;
+    let owner=OwnerId::parse("alice")?;let chat=ConversationId::parse("chat")?;
+    let session=SessionId::parse("session")?;let run=RunId::parse("run")?;
+    db.bind_local_owner(42,&owner).await?;
+    db.create_conversation(42,&chat,100).await?;db.create_session(42,&session,&chat,100).await?;
+    let event=|sequence,state,timestamp_ms|RunEvent::new(RunEventInput{
+        run:run.clone(),owner:owner.clone(),correlation:CorrelationId::parse("corr").unwrap(),
+        version:Version::V1,sequence,created_ms:101,timestamp_ms,origin:Origin::ExternalProvider,state});
+    db.append_provider_start(42,&session,&chat,&event(1,RunState::Queued,101)?,"prompt").await?;
+    let prefix=db.provider_queued_transcript(ProviderPrincipal::Linux(42),&owner,&run,&session,&chat,"prompt")
+        .await?.expect("queued prefix");
+    db.append_event(&event(2,RunState::Preparing,102)?).await?;
+    let messages=[ImportMessage{id:MessageId::parse("reply")?,role:MessageRole::Assistant,body:"answer".into(),created_ms:104}];
+    let done=event(3,RunState::Completed,104)?;
+    let mut wrong=ai_persistence::ProviderTranscript{tail:prefix.tail,fingerprints:prefix.fingerprints.clone()};
+    wrong.fingerprints[0]=[99;32];
+    assert!(db.complete_provider_run_checked(ProviderPrincipal::Linux(42),&session,&chat,&done,&messages,&wrong).await.is_err());
+    assert_eq!(db.events_after(&owner,&run,0,10).await?.len(),2);
+    db.append_message(42,&chat,&MessageId::parse("other")?,MessageRole::User,"prompt",103).await?;
+    assert!(db.complete_provider_run_checked(ProviderPrincipal::Linux(42),&session,&chat,&done,&messages,&prefix).await.is_err());
+    let current=db.provider_transcript(ProviderPrincipal::Linux(42),&owner,&chat).await?;
+    // Even an accurate current snapshot cannot authorize completing
+    // this run against a different prompt at the tail.
+    assert!(db.complete_provider_run_checked(ProviderPrincipal::Linux(42),&session,&chat,&done,&messages,&current).await.is_err());
+    assert_eq!(db.events_after(&owner,&run,0,10).await?.len(),2);
+    assert_eq!(db.read_messages(42,&chat,0,16).await?.len(),2);
+    db.close().await;Ok(())
+}

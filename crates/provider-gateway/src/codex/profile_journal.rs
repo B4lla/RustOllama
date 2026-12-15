@@ -2187,6 +2187,7 @@ mod tests {
         j.append(3,&ev("acquire"),Change::AcquireScoped{key:Key::from(&k),generation:1,run:"run".into(),claim}).unwrap();
         let mut value=saved();
         value.wire_thread=Some("native-thread".into());
+        value.local_transcript=Some([41;32]);
         let scope=crate::codex::checkpoint::projected_thread_scope("owner","codex","a",value.profile,value.identity);
         value.native=crate::codex::checkpoint::projected_thread_digest(scope,"native-thread").unwrap();
         let mut wrong=value.clone();wrong.wire_thread=Some("different".into());
@@ -2198,6 +2199,11 @@ mod tests {
         assert!(j.state.checkpoints.get(&(Key::from(&k),"thread".into())).is_some_and(|v|v==&value));
         let v=j.checkpoint_view(head,&k,&ThreadId::parse("thread").unwrap()).unwrap().unwrap();
         assert_eq!(v.native,value.native);
+        assert_eq!(v.local_transcript,Some([41;32]));
+        let mut invalid=value.clone();invalid.local_transcript=Some([0;32]);
+        assert!(!invalid.valid());
+        invalid.local_transcript=Some([41;32]);invalid.wire_thread=None;
+        assert!(!invalid.valid());
     }
     #[test]
     fn scoped_run_checkpoint_is_atomic_and_reopens_without_lease(){

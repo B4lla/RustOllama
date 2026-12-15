@@ -107,10 +107,17 @@ impl Instance {
     pub async fn provider_prompt_matches_for(&self, principal: ProviderPrincipal<'_>, owner: &OwnerId, run: &RunId,
         session: &SessionId, conversation: &ConversationId, text: &str,
     ) -> Result<bool> {
-        if text.is_empty() || text.len() > MAX_MESSAGE_BYTES || text.contains('\0') { return Ok(false); }
+        Ok(self.provider_queued_transcript(principal,owner,run,session,conversation,text).await?.is_some())
+    }
+    /// In the same read transaction verify the exact queued prompt is the
+    /// final message and capture the prefix used for final publication.
+    pub async fn provider_queued_transcript(&self,principal:ProviderPrincipal<'_>,owner:&OwnerId,
+        run:&RunId,session:&SessionId,conversation:&ConversationId,text:&str)
+        ->Result<Option<crate::ProviderTranscript>>{
+        if text.is_empty()||text.len()>MAX_MESSAGE_BYTES||text.contains('\0'){return Ok(None);}
         let mut tx=self.pool.begin().await?;
-        if !principal.matches(&mut *tx,owner).await? {return Ok(false);}
-        let id = prompt_id(run)?;
+        if !principal.matches(&mut *tx,owner).await?{return Ok(None);}
+        let id=prompt_id(run)?;
         let ok: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM run r
              JOIN run_session b ON b.owner_id=r.owner_id AND b.run_id=r.run_id
@@ -119,11 +126,16 @@ impl Instance {
              JOIN conversation_message m ON m.owner_id=c.owner_id AND m.conversation_id=c.conversation_id
              WHERE r.owner_id=?1 AND r.run_id=?2
              AND s.session_id=?3 AND s.conversation_id=?4 AND c.deleted_ms IS NULL AND s.closed_ms IS NULL
-             AND r.state='queued' AND r.last_seq=1 AND m.message_id=?5 AND m.role='user' AND m.body=?6)")
+             AND r.state='queued' AND r.last_seq=1 AND m.message_id=?5 AND m.role='user' AND m.body=?6
+             AND m.seq=(SELECT max(last.seq) FROM conversation_message last
+                 WHERE last.owner_id=m.owner_id AND last.conversation_id=m.conversation_id))")
             .bind(owner.as_str()).bind(run.as_str()).bind(session.as_str())
             .bind(conversation.as_str()).bind(id.as_str()).bind(text).fetch_one(&mut *tx).await?;
+        let value=if ok==1{
+            Some(crate::history::provider_transcript_in(&mut *tx,owner.as_str(),conversation.as_str()).await?)
+        }else{None};
         tx.commit().await?;
-        Ok(ok == 1)
+        Ok(value)
     }
 
     /// Final broker receipt has already been accepted by the trusted local

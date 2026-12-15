@@ -80,8 +80,7 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
     // This route is specifically the authorized local chat, not a remote
     // metadata-only native dispatch. No implicit transcript import.
     if !intent.request.capture_response { return Err(Error::Review); }
-    if !db.provider_run_ready_for(principal, &owner, &run, session, &selection.scope.conversation).await?
-        || !db.provider_prompt_matches_for(principal, &owner, &run, session, &conversation, &intent.text).await? {
+    if !db.provider_run_ready_for(principal, &owner, &run, session, &selection.scope.conversation).await? {
         return Err(Error::Review);
     }
     let linked = db.provider_run_session(principal, &owner, &run).await?.ok_or(Error::Review)?;
@@ -103,7 +102,8 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
     // Capture the exact post-queue prefix and correlate it with the
     // bytes actually about to be sent. This snapshot is reused at final
     // publication, rather than trusting a fresh changed transcript.
-    let prefix=db.provider_transcript(principal,&owner,&conversation).await?;
+    let prefix=db.provider_queued_transcript(principal,&owner,&run,session,&conversation,&intent.text)
+        .await?.ok_or(Error::Review)?;
     let prompt=wire_v2::history::message_fingerprint(false,&intent.text).map_err(|_|Error::Review)?;
     let (last,prior)=prefix.fingerprints.split_last().ok_or(Error::Review)?;
     if *last!=prompt{return Err(Error::Review);}
@@ -143,6 +143,8 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
         let saved=journal.checkpoint_view(anchor,&account,&thread).map_err(|_|Error::PublicationContract)?
             .ok_or(Error::PublicationContract)?;
         if saved.last_run!=run{return Err(Error::PublicationContract);}
+        if journal.projected_resume(anchor,&completed.report.segment).map_err(|_|Error::PublicationContract)?.is_some()
+            &&saved.local_transcript.is_none(){return Err(Error::PublicationContract);}
         if let Some(expected)=saved.local_transcript{
             let mut fingerprints=prefix.fingerprints.clone();
             for message in &messages{
