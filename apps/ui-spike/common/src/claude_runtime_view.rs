@@ -44,10 +44,16 @@ fn relative_deadline(anchor:Instant,r:&Reply)->Result<Instant,ControlError>{
 }
 #[derive(Clone)]
 struct Selection{dir:PathBuf,session:String,account:String,mapping:Option<ChatMapping>}
+impl Selection{
+    fn accepts_conversation(&self,chat:&str)->bool{self.mapping.as_ref().is_none_or(|m|m.chat==chat)}
+    fn accepts(&self,p:&Presentation)->bool{self.session==p.session&&self.account==p.account&&self.accepts_conversation(&p.conversation)}
+}
+#[derive(Clone)]
+struct StopReview{revision:u64,withdraw:bool,deadline:Instant,conversation:String}
 #[derive(Default)]
 pub struct View{selection:Option<Selection>,targets:Vec<Selection>,active:usize,selection_revision:u64,generation:u64,busy:bool,
-    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,cursors:Vec<String>,catalog_focus:usize,failed:bool,wake:Option<u64>,stop:Option<(u64,bool,Instant)>,uncertain_stop:bool,inflight_stop:bool}
-pub struct Request{generation:u64,selection:Selection,after:Option<String>,stop:Option<(u64,bool,Instant)>,include_catalog:bool}
+    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,cursors:Vec<String>,catalog_focus:usize,failed:bool,wake:Option<u64>,stop:Option<StopReview>,uncertain_stop:bool,inflight_stop:bool}
+pub struct Request{generation:u64,selection:Selection,after:Option<String>,stop:Option<StopReview>,include_catalog:bool}
 pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>,catalog:Option<(wire::CatalogReply,Instant)>,intent:bool}
 /// A one-shot UI wake, fenced by the same generation as its observation.
 #[derive(Clone,Copy)]
@@ -83,43 +89,44 @@ impl Request{
     }
     async fn read_local(self)->Result<(Presentation,Instant),ControlError>{
         let q=wire::Request{version:wire::VERSION,sequence:1,session:self.selection.session.clone(),
-            account:self.selection.account.clone(),epoch:1,operation:Operation::Status as i32,revision:0};
+            account:self.selection.account.clone(),epoch:1,operation:Operation::Status as i32,revision:0,
+            conversation:self.stop.as_ref().map(|s|s.conversation.clone()).or_else(||self.selection.mapping.as_ref().map(|m|m.chat.clone())).unwrap_or_default()};
         let anchor=Instant::now();
         let r=ai_ipc::linux::claude_runtime_request(&self.selection.dir,q.clone()).await?;
         wire::validate_exchange(&q,&r)?;
-        if r.code!=Code::Ok as i32{return Err(ControlError::Invalid);}
+        if r.code!=Code::Ok as i32||!self.selection.accepts_conversation(&r.conversation){return Err(ControlError::Invalid);}
         let mut deadline=relative_deadline(anchor,&r)?;
-        if let Some((revision,withdraw,original))=self.stop{
-            if r.revision!=revision||if withdraw{!r.stop_pending}else{!r.can_stop}{return Err(ControlError::Invalid);}
+        if let Some(StopReview{revision,withdraw,deadline:original,conversation})=self.stop{
+            if r.conversation!=conversation||r.revision!=revision||if withdraw{!r.stop_pending}else{!r.can_stop}{return Err(ControlError::Invalid);}
             deadline=deadline.min(original);
             let ttl=deadline.checked_duration_since(Instant::now()).filter(|v|!v.is_zero()).ok_or(ControlError::Timeout)?;
             let op=if withdraw{Operation::WithdrawStop}else{Operation::ProposeStop};
-            let request=wire::Request{sequence:2,operation:op as i32,revision,..q};
+            let request=wire::Request{sequence:2,operation:op as i32,revision,conversation,..q};
             let reply=tokio::time::timeout(ttl,ai_ipc::linux::claude_runtime_request(&self.selection.dir,request.clone())).await.map_err(|_|ControlError::Timeout)??;
             wire::validate_exchange(&request,&reply)?;
-            if reply.code!=Code::Ok as i32{return Err(ControlError::Unavailable);}
+            if reply.code!=Code::Ok as i32||reply.conversation!=r.conversation{return Err(ControlError::Unavailable);}
             deadline=deadline.min(relative_deadline(anchor,&reply)?);
             if Instant::now()>=deadline{return Err(ControlError::Timeout);}
-            return Ok((Presentation{session:reply.session,account:reply.account,revision:reply.revision,
+            return Ok((Presentation{session:reply.session,account:reply.account,conversation:reply.conversation,revision:reply.revision,
                 stage:Stage::try_from(reply.stage).map_err(|_|ControlError::Invalid)?,expires_ms:reply.expires_ms,
                 stopping:reply.stopping,recovery_required:reply.recovery_required,can_reselect:reply.can_reselect,
                 can_stop:reply.can_stop,stop_pending:reply.stop_pending,observation:None},deadline));
         }
         let mut observation=None;
         if r.observation_available&&!r.stopping{
-            let read=wire::Request{sequence:2,operation:Operation::ReadObservation as i32,revision:r.revision,..q};
+            let read=wire::Request{sequence:2,operation:Operation::ReadObservation as i32,revision:r.revision,conversation:r.conversation.clone(),..q};
             let anchor=Instant::now();
             let reply=ai_ipc::linux::claude_runtime_request(&self.selection.dir,read.clone()).await?;
             wire::validate_exchange(&read,&reply)?;
             if reply.code!=Code::Ok as i32||reply.stage!=r.stage||reply.stopping!=r.stopping
                 ||reply.recovery_required!=r.recovery_required||reply.can_reselect!=r.can_reselect
                 ||reply.can_stop!=r.can_stop||reply.stop_pending!=r.stop_pending
-                ||reply.observed_ms<r.observed_ms{return Err(ControlError::Invalid);}
+                ||reply.observed_ms<r.observed_ms||reply.conversation!=r.conversation{return Err(ControlError::Invalid);}
             deadline=deadline.min(relative_deadline(anchor,&reply)?);
             observation=reply.observation;
         }
         if Instant::now()>=deadline{return Err(ControlError::Invalid);}
-        Ok((Presentation{session:r.session,account:r.account,revision:r.revision,
+        Ok((Presentation{session:r.session,account:r.account,conversation:r.conversation,revision:r.revision,
             stage:Stage::try_from(r.stage).map_err(|_|ControlError::Invalid)?,expires_ms:r.expires_ms,
             stopping:r.stopping,recovery_required:r.recovery_required,can_reselect:r.can_reselect,
             can_stop:r.can_stop,stop_pending:r.stop_pending,observation},deadline))
@@ -127,6 +134,10 @@ impl Request{
     /// Run on a worker, with the authenticated daemon's clock domain.
     pub async fn run(self,mut clock:impl FnMut()->u64)->Completion{
         let intent=self.stop.is_some();
+        if self.selection.mapping.is_some(){
+            let generation=self.generation;
+            return Completion{generation,result:self.read_local().await,catalog:None,intent};
+        }
         let result=async{
             if intent{return Err(ControlError::Invalid);}
             let mut client=ClaudeRuntimeClient::new(&self.selection.dir,self.selection.session,self.selection.account)?;
@@ -281,12 +292,14 @@ impl View{
         if generation!=self.generation||!self.ready()||self.stop.is_some(){return false;}
         let Some((v,end))=self.snapshot.as_ref().filter(|(_,end)|Instant::now()<*end)else{return false;};
         if if withdraw{!v.stop_pending}else{!v.can_stop}{return false;}
-        self.stop=Some((v.revision,withdraw,*end));self.wake=None;true
+        if !self.selection.as_ref().is_some_and(|s|s.accepts(v)){return false;}
+        self.stop=Some(StopReview{revision:v.revision,withdraw,deadline:*end,conversation:v.conversation.clone()});self.wake=None;true
     }
     pub fn begin(&mut self)->Option<Request>{self.begin_scoped(true)}
     pub(crate) fn begin_scoped(&mut self,include_catalog:bool)->Option<Request>{
         if self.busy{return None;}
         let selection=self.selection.clone()?;
+        if !include_catalog&&selection.mapping.is_none(){return None;}
         self.generation=self.generation.checked_add(1)?;
         self.busy=true;self.failed=false;self.wake=None;self.snapshot=None;self.catalog=None;
         let stop=self.stop.take();self.inflight_stop=stop.is_some();
@@ -298,7 +311,7 @@ impl View{
         self.catalog=None;
         match c.result{
             Ok((v,deadline)) if Instant::now()<deadline
-                &&self.selection.as_ref().is_some_and(|s|s.session==v.session&&s.account==v.account)
+                &&self.selection.as_ref().is_some_and(|s|s.accepts(&v))
                 &&self.snapshot.as_ref().is_none_or(|(old,_)|old.revision<=v.revision)=>{
                 self.catalog=c.catalog.filter(|(page,end)|Instant::now()<*end
                     &&page.session==v.session&&page.account==v.account&&page.after.as_ref()==self.cursors.last()&&!v.stopping);
@@ -329,7 +342,7 @@ impl View{
         self.wake=None;self.snapshot=None;self.catalog=None;true
     }
     pub fn presentation(&self)->Option<&Presentation>{
-        self.snapshot.as_ref().filter(|(_,end)|Instant::now()<*end).map(|(v,_)|v)
+        self.snapshot.as_ref().filter(|(v,end)|Instant::now()<*end&&self.selection.as_ref().is_some_and(|s|s.accepts(v))).map(|(v,_)|v)
     }
     pub fn lines(&self,locale:Locale)->Vec<String>{self.scoped_lines(locale,true)}
     pub(crate) fn chat_lines(&self,locale:Locale)->Vec<String>{self.scoped_lines(locale,false)}
@@ -345,9 +358,11 @@ impl View{
         if self.uncertain_stop{lines.push(tr("Prior stop intent uncertain; no automatic replay","Intención de parada anterior incierta; sin reintento automático"));}
         if self.busy{lines.push(tr("Refreshing…","Actualizando…"));}
         let Some(v)=self.presentation()else{
-            lines.push(if self.failed{tr("Connection unavailable","Conexión no disponible")}else{tr("No current snapshot","Sin datos vigentes")});
+            if let Some(m)=&s.mapping{lines.push(format!("{}: {}",tr("Awaiting daemon confirmation of conversation","Esperando confirmación del daemon de conversación"),m.chat));}
+            lines.push(if self.failed{tr("Connection unavailable or conversation not verified","Conexión no disponible o conversación sin verificar")}else{tr("No current snapshot","Sin datos vigentes")});
             return lines;
         };
+        if !v.conversation.is_empty(){lines.push(format!("{}: {}",tr("Daemon-reported conversation","Conversación informada por daemon"),v.conversation));}
         lines.push(format!("{}: {:?} · {}",tr("State","Estado"),v.stage,v.revision));
         if v.recovery_required{lines.push(tr("Recovery required","Requiere recuperación"));}
         if v.stop_pending{lines.push(tr("Stop requested; independent confirmation required","Parada solicitada; requiere confirmación independiente"));}
@@ -422,6 +437,28 @@ mod tests{
         assert!(!v.matches_chat(Path::new("/history"),"chat"));
         assert!(v.begin().expect("provider request").include_catalog);
     }
+    #[test]fn mapped_chat_rejects_legacy_and_cross_conversation_completions(){
+        let args=vec!["fixture","--claude-chat-runtimes","/runtime","s","a","/history","chat"].into_iter().map(OsString::from).collect();
+        let (_,targets)=split_args(args).unwrap();
+        let mut v=View::default();assert!(v.configure_startup(targets).is_ok());
+        let status=|chat:&str|Presentation{session:"s".into(),account:"a".into(),conversation:chat.into(),revision:1,stage:Stage::Idle,
+            expires_ms:10,stopping:false,recovery_required:false,can_reselect:false,can_stop:true,stop_pending:false,observation:None};
+        let deadline=Instant::now()+Duration::from_secs(10);
+        for chat in ["","other"]{
+            let r=v.begin_scoped(false).unwrap();
+            assert!(v.complete(Completion{generation:r.generation,result:Ok((status(chat),deadline)),catalog:None,intent:false}));
+            assert!(v.presentation().is_none());assert!(!v.stop_intent(v.generation,false));
+        }
+        let r=v.begin_scoped(false).unwrap();
+        assert!(v.complete(Completion{generation:r.generation,result:Ok((status("chat"),deadline)),catalog:None,intent:false}));
+        assert_eq!(v.presentation().unwrap().conversation,"chat");
+        assert!(v.stop_intent(v.generation,false));
+        let r=v.begin_scoped(false).unwrap();
+        assert_eq!(r.stop.as_ref().unwrap().conversation,"chat");
+        assert!(!r.include_catalog);
+        assert!(v.complete(Completion{generation:r.generation,result:Ok((status("other"),deadline)),catalog:None,intent:true}));
+        assert!(v.presentation().is_none());assert!(v.uncertain_stop);
+    }
     #[test]fn inventory_navigation_requires_matching_host_and_supported_epoch(){
         let mut v=View::default();assert!(v.configure(vec![(PathBuf::from("/one"),"s".into(),"a".into()),(PathBuf::from("/two"),"t".into(),"b".into())]).is_ok());
         let mut row=ai_ipc::product_credentials::Account{id:"b".into(),epoch:2,provider:"claude".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None};
@@ -438,7 +475,7 @@ mod tests{
         let Some(r)=v.begin()else{panic!("request");};
         let generation=r.generation;
         let deadline=Instant::now()+Duration::from_secs(10);
-        let status=Presentation{session:"s".into(),account:"a".into(),revision:1,stage:Stage::Idle,
+        let status=Presentation{session:"s".into(),account:"a".into(),conversation:String::new(),revision:1,stage:Stage::Idle,
             expires_ms:10,stopping:false,recovery_required:false,can_reselect:false,
             can_stop:true,stop_pending:false,observation:None};
         let page=wire::CatalogReply{session:"s".into(),account:"a".into(),

@@ -693,7 +693,7 @@ impl Model {
         }
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.claude_chat_visible(){
-            lines.push(if self.locale()==Locale::Es{"Claude · estado de sesión configurada (sin historial de respuestas)".into()}else{"Claude · configured session status (no response history)".into()});
+            lines.push(if self.locale()==Locale::Es{"Claude · estado de sesión sujeto a confirmación del daemon (sin historial de respuestas)".into()}else{"Claude · session status subject to daemon confirmation (no response history)".into()});
             lines.extend(self.claude_runtime.chat_lines(self.locale()));
         }
         #[cfg(all(target_os="linux",feature="history-ipc"))]
