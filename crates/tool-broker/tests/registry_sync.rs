@@ -43,6 +43,11 @@ fn explicit_promotion_then_deprecation_withdraws_catalog_version(){
     x.accept(&s,p,&page(vec![row("com.example/weather","1","active","https://example.com/mcp")],None),3,true).unwrap();
     let snapshot=x.finish(&s,4,100).unwrap();let d=snapshot.records(&s).unwrap().next().unwrap();
     let candidate=snapshot.remote_candidate(&s,&d.key,"https://example.com/mcp","Fixture","Apache-2.0",5).unwrap();
+    let attestation=r::RemoteReview{discovery:d.digest,endpoint:"https://example.com/mcp",publisher:"Fixture",
+        license:"Apache-2.0",manifest:candidate.manifest_sha256,evidence:[3;32],confirmed:false};
+    let fingerprint=snapshot.remote_review_fingerprint(&s,&d.key,&attestation,[7;32],5).unwrap();
+    assert_ne!(fingerprint,snapshot.remote_review_fingerprint(&s,&d.key,&attestation,[8;32],5).unwrap());
+    assert!(snapshot.remote_review_fingerprint(&s,&d.key,&attestation,[7;32],100).is_err());
     assert!(snapshot.review_remote(&s,&d.key,r::RemoteReview{discovery:d.digest,endpoint:"https://example.com/mcp",publisher:"Fixture",license:"Apache-2.0",manifest:[2;32],evidence:[3;32],confirmed:true},5).is_err());
     let review=snapshot.review_remote(&s,&d.key,r::RemoteReview{discovery:d.digest,endpoint:"https://example.com/mcp",publisher:"Fixture",license:"Apache-2.0",manifest:candidate.manifest_sha256,evidence:[3;32],confirmed:true},5).unwrap();
     let mut c=m::Catalog::new(s.clone(),[4;32]).unwrap();let mut manager=ConnectorManager::new(s.clone(),[5;32]).unwrap();

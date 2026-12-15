@@ -316,7 +316,8 @@ impl Catalog{
             let n=Installed{key:key.clone(),digest:*d,manifest:e.manifest_sha256};
             match op{
                 Operation::Install if previous.is_none()=>{if self.installed.len()>=MAX_INSTALLS{return Err(Error::Capacity);}},
-                Operation::Update if previous.as_ref().is_some_and(|p|p!=&n&&p.key.version!=n.key.version)=>{},
+                Operation::Update if previous.as_ref().is_some_and(|p|p!=&n&&p.key.version!=n.key.version)
+                    &&!self.history.get(&key.id).is_some_and(|h|h.iter().any(|old|old.key==n.key))=>{},
                 Operation::Rollback if previous.as_ref().is_some_and(|p|p!=&n)&&self.history.get(&key.id).is_some_and(|h|h.contains(&n))=>{},
                 _=>return Err(Error::Invalid),
             }
@@ -443,7 +444,13 @@ impl Catalog{
                 manager.install_reviewed(Manifest{connector:id.clone(),version:n.key.version.clone(),manifest_sha256:n.manifest,
                     transport:match e.channel{Channel::RemoteHttp=>Transport::RemoteHttp,Channel::LocalStdio=>Transport::LocalStdio}}).map_err(|_|Error::Manager)?;
                 if let Some(p)=change.previous{
-                    let h=self.history.entry(id.clone()).or_default();if !h.contains(&p){if h.len()==16{h.remove(0);}h.push(p);}
+                    let h=self.history.entry(id.clone()).or_default();
+                    // A rollback target becomes active and is no longer an
+                    // inactive history entry. Keep the same newest-first
+                    // activation semantics as the authoritative journal.
+                    h.retain(|old|old.key!=n.key&&old.key!=p.key);
+                    if h.len()==16{h.remove(0);}
+                    h.push(p);
                 }
                 self.installed.insert(id,n.clone());
             }

@@ -89,3 +89,19 @@ fn restore_expired_catalog_without_extending_ttl_or_trust(){
     assert_eq!(p.cards[0].freshness,m::Freshness::Expired);assert_eq!(p.cards[0].trust,m::Trust::Unverified);
     assert_eq!(reopened.prepare(&s,r,m::Operation::Install,&e.key,[2;32],2001).err(),Some(m::Error::Expired));
 }
+
+
+#[test]
+fn historical_label_requires_rollback_not_duplicate_update(){
+    let s=scope("chat");let mut c=m::Catalog::new(s.clone(),[1;32]).unwrap();
+    let mut manager=ConnectorManager::new(s.clone(),[2;32]).unwrap();
+    let a=entry("a","1");let b=entry("a","2");
+    let mut rev=load(&mut c,&s,vec![a.clone(),b.clone()],&[proof(&a),proof(&b)],1);
+    for(op,key,now)in[(m::Operation::Install,&a.key,2),(m::Operation::Update,&b.key,4),(m::Operation::Rollback,&a.key,6)]{
+        let change=c.prepare(&s,rev,op,key,hash(&[now as u8]),now).unwrap();
+        let policy=ask(&change);let approval=change.approve(&policy,now,now+100,true).unwrap();
+        rev=c.apply(&s,change,approval,&mut manager,&policy,now+1,true).unwrap();
+    }
+    assert!(c.prepare(&s,rev,m::Operation::Update,&b.key,[8;32],8).is_err());
+    assert!(c.prepare(&s,rev,m::Operation::Rollback,&b.key,[9;32],9).is_ok());
+}

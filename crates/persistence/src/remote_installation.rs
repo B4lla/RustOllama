@@ -145,6 +145,15 @@ impl Instance {
                 .fetch_one(&mut *tx).await?;
             if cas!=1{return Err(Error::Stale);}
         }else if !step.manifest_ref.is_empty()||step.manifest_bytes.is_some(){return Err(Error::Invalid);}
+        if step.operation==Operation::Update{
+            let r=target.ok_or(Error::Invalid)?;
+            // Version labels identify rollback targets. Reusing an old
+            // label would make restoration ambiguous, even if the cached
+            // history has already dropped that revision.
+            let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM extension_revision WHERE owner_id=? AND installation_id=? AND version_label=?)")
+                .bind(&owner).bind(&step.installation).bind(&r.version).fetch_one(&mut *tx).await?;
+            if exists!=0{return Err(Error::Stale);}
+        }
         if step.operation==Operation::Install{
             sqlx::query("INSERT INTO extension_installation(owner_id,scope_kind,scope_id,installation_id,kind,origin_ref,created_ms) VALUES(?,?,?,?,'connector',?,?)")
                 .bind(&owner).bind(kind).bind(sid).bind(&step.installation).bind(&step.installation).bind(at)
