@@ -126,3 +126,31 @@ fn expired_pending_and_late_dispatch_are_denied() {
     assert_eq!(q.state(&s,"a",10),Ok(State::CancelRequested));
     let (s,mut q,_)=setup(); q.advance(100).unwrap(); assert_eq!(q.state(&s,"a",10),Ok(State::Expired));
 }
+
+#[test]
+fn closing_without_resident_permission_drains_without_losing_pending_jobs(){
+    let(s,mut q,j)=setup();let b=job("b");q.register(&s,b.clone()).unwrap();
+    q.advance(10).unwrap();
+    let lease=q.claim(&s,"a",10,"w",50,&auth(&s,&j)).unwrap();
+    q.start(&s,&lease,&auth(&s,&j)).unwrap();
+    let view=q.set_dispatch_mode(&s,DispatchMode::Draining,true).unwrap();
+    assert_eq!(view.cancellation_requested,vec![lease.clone()]);
+    assert_eq!(view.pending,1);assert_eq!(view.occupied,1);
+    assert!(q.ready(&s).unwrap().is_empty());
+    assert_eq!(q.renew(&s,&lease,50,&auth(&s,&j)),Err(Error::Denied));
+    assert_eq!(q.claim(&s,"b",10,"w2",50,&auth(&s,&b)),Err(Error::Denied));
+    q.set_dispatch_mode(&s,DispatchMode::Attached,true).unwrap();
+    assert_eq!(q.state(&s,"a",10),Ok(State::CancelRequested));
+    q.reconcile(&s,&lease,Outcome::Cancelled,true).unwrap();
+    assert_eq!(q.ready(&s).unwrap(),vec![("b".into(),10)]);
+}
+#[test]
+fn detached_keeps_existing_work_and_clock_failure_can_still_drain(){
+    let(s,mut q,j)=setup();q.advance(10).unwrap();
+    assert_eq!(q.set_dispatch_mode(&s,DispatchMode::Detached,false),Err(Error::Denied));
+    q.set_dispatch_mode(&s,DispatchMode::Detached,true).unwrap();
+    let lease=q.claim(&s,"a",10,"w",50,&auth(&s,&j)).unwrap();
+    assert_eq!(q.advance(9),Err(Error::Clock));
+    assert_eq!(q.set_dispatch_mode(&s,DispatchMode::Attached,true),Err(Error::Clock));
+    assert_eq!(q.set_dispatch_mode(&s,DispatchMode::Draining,true).unwrap().cancellation_requested,vec![lease]);
+}

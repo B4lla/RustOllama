@@ -18,8 +18,13 @@ type Result<T>=std::result::Result<T,Error>;
 /// Supplied only by a trusted resident owner: None means fence lost.
 /// Time is UTC for F16; do not use model-provided timestamps. The host
 /// must separately enforce real monotonic execution deadlines.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Presentation{Attached,Detached{resident_authorized:bool}}
 pub trait Host{
     fn current(&mut self,uid:u32,scope:&Scope,session:&SessionScope)->Option<u64>;
+    /// Observe the real authenticated UI connection and independently
+    /// authorized resident owner. Missing evidence is never "attached".
+    fn presentation(&mut self,uid:u32,scope:&Scope,session:&SessionScope)->Option<Presentation>;
 }
 pub struct Context<'a>{
     db:&'a Instance,uid:u32,scope:&'a Scope,session:&'a SessionScope,
@@ -41,7 +46,7 @@ impl<'a> Context<'a>{
             None=>{self.blocked=true;Err(Error::Stale)}
         }
     }
-    async fn resolve(&mut self,host:&mut impl Host)->Result<(RunBudget,u64)>{
+    async fn resolve(&mut self,host:&mut impl Host)->Result<(RunBudget,u64,scheduler::DispatchMode)>{
         self.sample(host)?;
         self.db.verify_marketplace_session(self.uid,self.scope.owner.as_str(),self.session)
             .await.map_err(|_|Error::Denied)?;
@@ -52,17 +57,36 @@ impl<'a> Context<'a>{
         self.db.verify_marketplace_session(self.uid,self.scope.owner.as_str(),self.session)
             .await.map_err(|_|Error::Denied)?;
         let now=self.sample(host)?;
-        Ok((budget,now))
+        let presentation=host.presentation(self.uid,self.scope,self.session);
+        let mode=dispatch_mode(presentation,effective.profile.continue_jobs_on_close);
+        let now=self.sample(host)?.max(now);
+        Ok((budget,now,mode))
     }
     /// Reapply before listing or claiming. Shrinking concurrency preserves
     /// claimed/running/unknown leases, never cancels or releases them.
     async fn refresh(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host)->Result<RunBudget>{
-        let(budget,now)=self.resolve(host).await?;
         queue.parallel_limit(self.scope).map_err(Error::Scheduler)?;
-        queue.advance(now).map_err(Error::Scheduler)?;
-        queue.set_parallel_limit(self.scope,usize::from(budget.parallel_jobs),
-            usize::from(self.ceiling.parallel_jobs),true).map_err(Error::Scheduler)?;
-        Ok(budget)
+        let resolved=self.resolve(host).await;
+        let result=resolved.and_then(|(budget,now,mode)|{
+            queue.advance(now).map_err(Error::Scheduler)?;
+            queue.set_parallel_limit(self.scope,usize::from(budget.parallel_jobs),
+                usize::from(self.ceiling.parallel_jobs),true).map_err(Error::Scheduler)?;
+            queue.set_dispatch_mode(self.scope,mode,true).map_err(Error::Scheduler)?;
+            Ok(budget)
+        });
+        if result.is_err(){
+            // The context already owns this exact queue. Losing settings,
+            // clock or session authority may only narrow its dispatch.
+            queue.set_dispatch_mode(self.scope,scheduler::DispatchMode::Draining,true).map_err(Error::Scheduler)?;
+        }
+        result
+    }
+    /// Resident owner calls on actual UI attach/detach and settings change.
+    /// Inspect exact stop requests even when resolution fails; failure must
+    /// not be interpreted as physical worker release.
+    pub async fn refresh_lifecycle(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host)->Result<scheduler::Lifecycle>{
+        self.refresh(queue,host).await?;
+        queue.lifecycle(self.scope).map_err(Error::Scheduler)
     }
     pub async fn ready(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host)->Result<Vec<(String,u64)>>{
         let budget=self.refresh(queue,host).await?;
@@ -106,7 +130,8 @@ impl<'a> Context<'a>{
     pub async fn prepare_run(&mut self,host:&mut impl Host,run:RunId,revision:agent::Revision,
         enabled:BTreeSet<ToolKind>,test_profiles:BTreeSet<String>,require_tests:bool,
         children:Option<Children>)->Result<RunControl>{
-        let(budget,_)=self.resolve(host).await?;
+        let(budget,_,mode)=self.resolve(host).await?;
+        if mode!=scheduler::DispatchMode::Attached{return Err(Error::Denied);}
         self.build_run(budget,run,revision,enabled,test_profiles,require_tests,children)
     }
     /// Build the exact admitted job's harness, then transition its existing
@@ -153,6 +178,13 @@ pub struct RunControl{
     pub harness:agent::Harness,pub delegated:Option<delegation::Delegation>,
     pub budget:RunBudget,pub parent_tokens:u64,
 }
+fn dispatch_mode(presentation:Option<Presentation>,preference:Option<bool>)->scheduler::DispatchMode{
+    match presentation{
+        Some(Presentation::Attached)=>scheduler::DispatchMode::Attached,
+        Some(Presentation::Detached{resident_authorized:true}) if preference==Some(true)=>scheduler::DispatchMode::Detached,
+        _=>scheduler::DispatchMode::Draining,
+    }
+}
 fn parent_tokens(total:u64,children:u64)->Result<u64>{
     total.checked_sub(children).filter(|n|*n>0).ok_or(Error::Denied)
 }
@@ -170,6 +202,16 @@ fn scheduled_budget(mut budget:RunBudget,job:&scheduler::Job,now:u64,auth_until:
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn background_dispatch_requires_both_explicit_setting_and_resident_authority(){
+        use scheduler::DispatchMode::*;
+        assert_eq!(dispatch_mode(Some(Presentation::Attached),None),Attached);
+        assert_eq!(dispatch_mode(Some(Presentation::Detached{resident_authorized:true}),Some(true)),Detached);
+        assert_eq!(dispatch_mode(Some(Presentation::Detached{resident_authorized:true}),None),Draining);
+        assert_eq!(dispatch_mode(Some(Presentation::Detached{resident_authorized:true}),Some(false)),Draining);
+        assert_eq!(dispatch_mode(Some(Presentation::Detached{resident_authorized:false}),Some(true)),Draining);
+        assert_eq!(dispatch_mode(None,Some(true)),Draining);
+    }
     #[test]
     fn scheduled_run_keeps_job_budget_and_authorization_deadline(){
         let budget=RunBudget{model_steps:4,tool_calls:4,total_tokens:1000,deadline_ms:500,

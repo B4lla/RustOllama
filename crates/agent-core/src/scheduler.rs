@@ -70,7 +70,16 @@ struct Record {
 struct Entry { job: Job, paused: bool, records: BTreeMap<u64, Record> }
 /// Finite calendar horizon; host resolves TZ IANA/DST outside this module.
 /// Each (job ID, UTC due) remains reserved until the instance is dropped.
-pub struct Scheduler { scope: Scope, now: u64, parallel: usize, clock_blocked: bool, jobs: BTreeMap<String, Entry> }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum DispatchMode { Attached, Detached, Draining }
+/// Outstanding workers are not released by a UI close. The supervisor must
+/// stop and reconcile these exact leases, or retain Unknown on uncertainty.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Lifecycle {
+    pub mode:DispatchMode,pub pending:usize,pub occupied:usize,
+    pub cancellation_requested:Vec<Lease>,pub unknown:Vec<Lease>,
+}
+pub struct Scheduler { scope: Scope, now: u64, parallel: usize, clock_blocked: bool, mode:DispatchMode, jobs: BTreeMap<String, Entry> }
 fn id_ok(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) }
 fn text_ok(s: &str) -> bool { !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control) }
 impl Job {
@@ -93,7 +102,7 @@ impl Job {
 impl Scheduler {
     pub fn new(scope: Scope, now: u64, parallel: usize) -> Result<Self, Error> {
         if !(1..=32).contains(&parallel) { return Err(Error::Limit); }
-        Ok(Self { scope, now, parallel, clock_blocked: false, jobs: BTreeMap::new() })
+        Ok(Self { scope, now, parallel, clock_blocked: false, mode:DispatchMode::Attached, jobs: BTreeMap::new() })
     }
     /// Apply a host-resolved concurrency preference at the next claim.
     /// Existing leases (including Unknown) keep their slots; lowering the
@@ -109,6 +118,32 @@ impl Scheduler {
         self.check(scope)?;
         let occupied=self.jobs.values().flat_map(|e|e.records.values()).filter(|r|r.state.occupies_slot()).count();
         Ok((self.parallel,occupied))
+    }
+    /// A restrictive drain works even after a clock failure. It does not
+    /// alter pending occurrences or turn a cancellation into completion.
+    /// Reattachment never resurrects a cancellation or unknown lease.
+    pub fn set_dispatch_mode(&mut self,scope:&Scope,mode:DispatchMode,host_authorized:bool)->Result<Lifecycle,Error>{
+        self.check(scope)?;
+        if !host_authorized{return Err(Error::Denied);}
+        if self.clock_blocked&&mode!=DispatchMode::Draining{return Err(Error::Clock);}
+        self.mode=mode;
+        if mode==DispatchMode::Draining{
+            for r in self.jobs.values_mut().flat_map(|e|e.records.values_mut()){
+                if matches!(r.state,State::Claimed|State::Running){r.state=State::CancelRequested;}
+            }
+        }
+        self.lifecycle(scope)
+    }
+    pub fn lifecycle(&self,scope:&Scope)->Result<Lifecycle,Error>{
+        self.check(scope)?;
+        let mut view=Lifecycle{mode:self.mode,pending:0,occupied:0,cancellation_requested:Vec::new(),unknown:Vec::new()};
+        for r in self.jobs.values().flat_map(|e|e.records.values()){
+            if r.state==State::Pending{view.pending+=1;}
+            if r.state.occupies_slot(){view.occupied+=1;}
+            if r.state==State::CancelRequested{view.cancellation_requested.push(r.lease.clone().ok_or(Error::State)?);}
+            if r.state==State::Unknown{view.unknown.push(r.lease.clone().ok_or(Error::State)?);}
+        }
+        Ok(view)
     }
     fn check(&self, scope: &Scope) -> Result<(), Error> { if self.scope != *scope { Err(Error::Scope) } else { Ok(()) } }
     pub fn register(&mut self, scope: &Scope, job: Job) -> Result<(), Error> {
@@ -195,7 +230,7 @@ impl Scheduler {
         self.check(scope)?;
         if self.clock_blocked { return Err(Error::Clock); }
         let occupied = self.jobs.values().flat_map(|e| e.records.values()).filter(|r| r.state.occupies_slot()).count();
-        if occupied >= self.parallel { return Ok(Vec::new()); }
+        if self.mode==DispatchMode::Draining||occupied >= self.parallel { return Ok(Vec::new()); }
         let mut candidates = Vec::new();
         for (id, e) in &self.jobs {
             if e.paused || e.records.values().any(|r| r.state.occupies_slot()) { continue; }
@@ -220,6 +255,7 @@ impl Scheduler {
     pub fn claim(&mut self, scope: &Scope, job: &str, due: u64, worker: &str, lease_ms: u64, auth: &Authorization) -> Result<Lease, Error> {
         self.check(scope)?;
         if self.clock_blocked { return Err(Error::Clock); }
+        if self.mode==DispatchMode::Draining{return Err(Error::Denied);}
         self.refresh();
         if !id_ok(worker) || lease_ms == 0 { return Err(Error::Invalid); }
         let until = self.now.checked_add(lease_ms).ok_or(Error::Invalid)?;
@@ -244,6 +280,7 @@ impl Scheduler {
     pub fn start(&mut self, scope: &Scope, lease: &Lease, auth: &Authorization) -> Result<(), Error> {
         self.check(scope)?;
         if self.clock_blocked { return Err(Error::Clock); }
+        if self.mode==DispatchMode::Draining{return Err(Error::Denied);}
         self.refresh();
         let e = self.jobs.get_mut(&lease.job).ok_or(Error::Missing)?;
         if e.paused || !Self::authorized(scope, e, auth, self.now) { return Err(Error::Denied); }
@@ -260,6 +297,7 @@ impl Scheduler {
     pub fn renew(&mut self, scope: &Scope, lease: &Lease, lease_ms: u64, auth: &Authorization) -> Result<(), Error> {
         self.check(scope)?;
         if self.clock_blocked { return Err(Error::Clock); }
+        if self.mode==DispatchMode::Draining{return Err(Error::Denied);}
         self.refresh();
         if lease_ms == 0 { return Err(Error::Invalid); }
         let e = self.jobs.get_mut(&lease.job).ok_or(Error::Missing)?;
