@@ -42,7 +42,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0042_project_display_name.sql"),
     include_str!("../migrations/0043_conversation_title.sql"),
     include_str!("../migrations/0044_credential_journal.sql"),
-    include_str!("../migrations/0045_provider_turn_capability.sql"),
+    include_str!("../migrations/0045_provider_compaction_receipt.sql"),
+    include_str!("../migrations/0046_provider_turn_capability.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -627,5 +628,25 @@ async fn v44_provider_turn_capability_upgrade_preserves_unknown_history() -> Tes
     assert!(sqlx::query("UPDATE provider_turn_binding SET capability_revision=2").execute(&pool).await.is_err());
     pool.close().await;
     Instance::check(dir.path()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn experimental_turn_only_v45_is_not_silently_relabelled() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 44).await?;
+    let pool = connect(dir.path(), false).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(include_str!("../migrations/0046_provider_turn_capability.sql")).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=45").execute(&mut *tx).await?;
+    tx.commit().await?;
+    pool.close().await;
+    assert!(Instance::upgrade(dir.path()).await.is_err());
+    let pool = connect(dir.path(), false).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;
+    assert_eq!(version, 45);
+    let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='provider_turn_capability_birth')").fetch_one(&pool).await?;
+    assert_eq!(exists, 1);
+    pool.close().await;
     Ok(())
 }

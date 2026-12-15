@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–45 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–46 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -133,6 +133,7 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 43, name: "conversation_title", columns: &["owner_id", "conversation_id", "title"] },
     TableSpec { since: 44, name: "credential_registry", columns: &["owner_id", "revision", "snapshot"] },
     TableSpec { since: 44, name: "credential_authority", columns: &["singleton", "owner_id", "revision", "snapshot"] },
+    TableSpec { since: 45, name: "provider_compaction_receipt", columns: &["owner_id", "run_id", "session_id", "previous_run_id", "terminal_seq", "outcome", "before_tokens", "after_tokens", "checkpoint_before", "checkpoint_after", "runtime_generation", "observed_ms"] },
     TableSpec { since: 32, name: "connector_call_binding", columns: &["owner_id", "call_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "activation_version", "exposure_version", "environment", "profile"] },
     TableSpec { since: 31, name: "connector_schema_binding", columns: &["owner_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "scope_kind", "scope_id", "namespace", "object_ref", "schema_hash", "bytes", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
@@ -793,7 +794,12 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (44, "trigger", "credential_authority_birth"),
     (44, "trigger", "credential_authority_revision"),
     (44, "trigger", "credential_authority_no_delete"),
-    (45, "trigger", "provider_turn_capability_birth"),
+    (45, "table", "provider_compaction_receipt"),
+    (45, "trigger", "provider_compaction_birth"),
+    (45, "trigger", "provider_compaction_no_update"),
+    (45, "trigger", "provider_compaction_no_delete"),
+    (45, "trigger", "provider_compaction_duplicate"),
+    (46, "trigger", "provider_turn_capability_birth"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -815,7 +821,7 @@ async fn verify_columns(conn: &mut SqliteConnection, table: &TableSpec, version:
     // xinfo also reports generated/hidden columns; unknown columns fail closed.
     let mut expected_columns = table.columns.to_vec();
     if version >= 13 && table.name == "maintenance_job" { expected_columns.push("cancel_reason"); }
-    if version >= 45 && table.name == "provider_turn_binding" { expected_columns.push("capability_revision"); }
+    if version >= 46 && table.name == "provider_turn_binding" { expected_columns.push("capability_revision"); }
     let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_xinfo(?) ORDER BY cid LIMIT ?")
         .bind(table.name).bind((expected_columns.len()+1) as i64).fetch_all(&mut *conn).await?;
     if !cols.iter().map(String::as_str).eq(expected_columns.into_iter()) {

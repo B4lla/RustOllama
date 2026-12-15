@@ -49,7 +49,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0042_project_display_name.sql"),
     include_str!("../migrations/0043_conversation_title.sql"),
     include_str!("../migrations/0044_credential_journal.sql"),
-    include_str!("../migrations/0045_provider_turn_capability.sql"),
+    include_str!("../migrations/0045_provider_compaction_receipt.sql"),
+    include_str!("../migrations/0046_provider_turn_capability.sql"),
 ];
 pub(crate) const SCHEMA: i64 = MIGRATIONS.len() as i64;
 /// Latest schema supported by this binary. A newer store is never opened for writing.
@@ -439,7 +440,8 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
         (39, include_str!("../queries/node_workspace_authority_integrity.sql")),
         (40, include_str!("../queries/credential_broker_integrity.sql")),
         (41, include_str!("../queries/cas_quota_retention_integrity.sql")),
-        (45, include_str!("../queries/provider_turn_capability_integrity.sql")),
+        (45, include_str!("../queries/provider_compaction_integrity.sql")),
+        (46, include_str!("../queries/provider_turn_capability_integrity.sql")),
     ] {
         if version >= since {
             let bad: i64 = sqlx::query_scalar(query).fetch_one(&mut *conn).await?;

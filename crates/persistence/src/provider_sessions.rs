@@ -61,7 +61,7 @@ pub struct SavedProviderSessionPage {
 
 /// Historical turn reference with the current local state of its immutable session.
 /// The nested binding describes the session at creation. The separate turn
-/// revision is known only for bindings recorded at schema v45 or later.
+/// revision is known only for bindings recorded at schema v46 or later.
 /// No Debug implementation and no authority to resume or send a request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SavedProviderTurn {
