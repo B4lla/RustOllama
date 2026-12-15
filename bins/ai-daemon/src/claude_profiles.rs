@@ -325,6 +325,18 @@ mod tests {
             home,
         )
     }
+    #[test]
+    fn native_auth_modes_require_explicit_foreground_confirmation(){
+        let hash="a".repeat(64);
+        for mode in ["auth-status","auth-login","auth-logout"]{
+            let preview:Vec<OsString>=["account","/bin/claude","/workspace",mode,"--confirm"].into_iter().map(OsString::from).collect();
+            assert!(valid("lab-claude-profile-launch-preview",&preview));
+            let mut run:Vec<OsString>=["account","/bin/claude","/workspace",mode,&hash,"--confirm-unmanaged"].into_iter().map(OsString::from).collect();
+            assert!(valid("lab-claude-profile-run-external",&run));
+            run[5]="--confirm".into();
+            assert!(!valid("lab-claude-profile-run-external",&run));
+        }
+    }
     #[tokio::test(flavor = "current_thread")]
     async fn offline_commands_require_bound_owner_and_both_leases() {
         let d = private();
