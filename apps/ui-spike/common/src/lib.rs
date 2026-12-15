@@ -26,6 +26,8 @@ mod service_review;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 mod product_credentials_view;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+mod claude_native_terminal;
+#[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 pub mod codex_runtime_view;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 pub mod claude_runtime_view;
@@ -295,6 +297,7 @@ struct CloseSnapshot {
     workspace: Option<(u64, bool)>,
     history_operations:Option<(u64,usize,bool)>,
     auth_operation:Option<(u64,u8,bool)>,
+    native_terminal_operation:Option<(u64,u8,bool)>,
     codex_operation:Option<RuntimeCloseState>,
     claude_operation:Option<RuntimeCloseState>,
 }
@@ -1898,6 +1901,8 @@ pub fn model_from_args() -> io::Result<Model> {
 }
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    let (args,claude_native_terminal)=claude_native_terminal::split_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args,codex_runtime)=codex_runtime_view::split_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args,claude_runtime)=claude_runtime_view::split_args(args)?;
@@ -1909,10 +1914,18 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if claude_diagnostic_profile.is_some()&&product_credentials_dir.is_none(){
         return Err(invalid("Claude diagnostic requires explicit product credentials endpoint"));
     }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if claude_native_terminal.is_some()&&(product_credentials_dir.is_none()||!codex_runtime.is_empty()||!claude_runtime.is_empty()){
+        return Err(invalid("native Claude terminal requires exclusive offline product configuration and an inventory directory"));
+    }
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     let (args, provider_auth_ipc) = provider_auth_ipc::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if provider_auth_ipc.is_some()&&claude_native_terminal.is_some(){
+        return Err(invalid("native Claude terminal cannot share authentication intent configuration"));
+    }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     if provider_auth_ipc.is_some()&&(!codex_runtime.is_empty()||!claude_runtime.is_empty()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose runtime observation or authentication intent endpoint; read-only inventory may accompany either"));
@@ -1977,6 +1990,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(dir)=product_credentials_dir{model.service_review.configure_credentials(dir);}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     if let Some(profile)=claude_diagnostic_profile{model.service_review.configure_claude_diagnostic(profile);}
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if let Some(config)=claude_native_terminal{model.service_review.configure_claude_native_terminal(config);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     if let Some(config)=browser_review{model.service_review.configure_browser(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]

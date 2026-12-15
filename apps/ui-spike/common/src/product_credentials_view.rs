@@ -136,6 +136,11 @@ impl Snapshot{
         let row=self.reply.accounts.get(index)?;
         (row.provider=="claude"&&row.billing=="subscription"&&row.revoked_ms.is_none()).then_some(row.id.as_str())
     }
+    pub(crate) fn revocation_profile(&self,index:usize,reconcile:bool)->Option<&str>{
+        if self.reply.state!=State::Suspended as i32{return None;}
+        let row=self.reply.accounts.get(index)?;
+        (row.provider=="claude"&&row.billing=="subscription"&&row.epoch==1&&row.revoked_ms.is_some()==reconcile).then_some(row.id.as_str())
+    }
     pub(crate) fn contains_published(&self,account:&str,epoch:u64)->bool{
         self.request.operation!=Operation::Status as i32&&self.reply.accounts.iter().any(|r|
             r.id==account&&r.epoch==epoch&&r.provider=="codex"&&r.billing=="subscription"&&r.revoked_ms.is_none())
@@ -250,6 +255,19 @@ mod tests{
         let r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,..Default::default()};
         let second=NativeProfiles{after,previous,page:wire::ClaudeProfilePage::from_reply(&q,r).unwrap()};
         assert_eq!(second.previous_page(),Some((String::new(),vec![])));assert!(second.next_page().is_none());
+    }
+    #[test]fn local_revocation_requires_exact_suspended_claude_epoch_and_state(){
+        let mut r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,accounts:vec![wire::Account{
+            id:"a".into(),epoch:1,provider:"claude".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None}],..Default::default()};
+        let p=Snapshot::new(first(),r.clone(),vec![]).unwrap();
+        assert_eq!(p.revocation_profile(0,false),Some("a"));assert!(p.revocation_profile(0,true).is_none());
+        r.accounts[0].revoked_ms=Some(2);let p=Snapshot::new(first(),r.clone(),vec![]).unwrap();
+        assert_eq!(p.revocation_profile(0,true),Some("a"));assert!(p.revocation_profile(0,false).is_none());
+        r.accounts[0].epoch=2;assert!(Snapshot::new(first(),r.clone(),vec![]).unwrap().revocation_profile(0,true).is_none());
+        r.accounts[0].epoch=1;r.accounts[0].provider="codex".into();
+        assert!(Snapshot::new(first(),r.clone(),vec![]).unwrap().revocation_profile(0,true).is_none());
+        r.accounts[0].provider="claude".into();r.state=State::Ready as i32;
+        assert!(Snapshot::new(first(),r,vec![]).unwrap().revocation_profile(0,true).is_none());
     }
     #[test]fn diagnostic_selection_requires_suspended_nonrevoked_claude_subscription(){
         let mut r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,accounts:vec![wire::Account{
