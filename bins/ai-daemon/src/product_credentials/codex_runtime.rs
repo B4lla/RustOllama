@@ -2,6 +2,7 @@
 //! Physical identity, cgroup and release authority remain explicit inputs.
 //! No second F01 lease, synthetic provider thread or automatic account fallback.
 use super::*;
+use super::codex_physical::PhysicalBoundary;
 use crate::{canonical_auth, codex_admission as admission, codex_provider as provider,
     codex_selection as selection, native_registration::Registry, provider_auth_launcher::Terminal};
 use ai_provider_gateway as pg;
@@ -24,12 +25,14 @@ pub struct ProductReserved {
     instance: Arc<Instance>,
 }
 pub struct ProductStarting {
+    physical: PhysicalBoundary,
     restored: bool,
     inner: admission::Starting,
     account: pg::AccountKey,
     instance: Arc<Instance>,
 }
 pub struct ProductReady {
+    physical: PhysicalBoundary,
     restored: bool,
     inner: admission::Ready,
     account: pg::AccountKey,
@@ -37,10 +40,11 @@ pub struct ProductReady {
 }
 pub enum AttachFailure {
     Denied(ProductReady),
-    Rejected(Rejected),
+    Rejected { owner: Rejected, physical: PhysicalBoundary },
 }
 pub struct ProductActive<'a, A: wire_v2::journal_host::Authority> {
     run: ActiveRun<'a, A, LinuxCodexAnchor>,
+    physical: PhysicalBoundary,
     opening: Option<admission::FirstThread>,
     restored: bool,
     restored_opening: Option<admission::RestoredThread>,
@@ -189,18 +193,24 @@ impl ProductReserved {
     /// mandatory. Return the physical owner immediately on success.
     #[allow(clippy::too_many_arguments)]
     pub async fn launch(self, owner: &mut ProductCredentials, journal: &mut ProductCodexJournal,
-        pool: &mut Pool, prepared: process::Prepared, review: process::LaunchReview,
+        pool: &mut Pool, physical: PhysicalBoundary, prepared: process::Prepared, review: process::LaunchReview,
         authority: &mut impl process::admission::Authority, group: process::cgroup::Group,
     ) -> Result<ProductStarting, admission::Error> {
         owner.check_process_owner(&self.instance, journal, &self.account).await?;
+        if physical.check_launch(prepared.executable(), prepared.binary(), prepared.profile(),
+            prepared.cwd(), &group).is_err() {
+            let _ = owner.suspend().await;
+            return Err(admission::Error::Review);
+        }
         let inner = self.inner.launch(pool, prepared, review, &journal.journal,
             &mut journal.anchor, authority, group, clock)?;
-        Ok(ProductStarting { restored: self.restored, inner, account: self.account, instance: self.instance })
+        Ok(ProductStarting { physical, restored: self.restored, inner, account: self.account, instance: self.instance })
     }
 }
 /// Inputs to the foreground startup sequence are independently reviewed
 /// native facts, not deserialized IPC permissions or account labels.
 pub struct StartupPlan<'r> {
+    pub physical: PhysicalBoundary,
     pub prepared: process::Prepared,
     pub launch: process::LaunchReview,
     pub group: process::cgroup::Group,
@@ -252,9 +262,9 @@ impl ProductReserved {
         if self.restored != matches!(&plan.thread, StartupThread::Restored { .. }) {
             return Err(StartupFailure::WrongMode(self));
         }
-        let StartupPlan { prepared, launch, group, bootstrap, connection, observation,
+        let StartupPlan { physical, prepared, launch, group, bootstrap, connection, observation,
             bootstrap_timeout_ms, frame_limit, thread } = plan;
-        let mut starting = match self.launch(owner, journal, pool, prepared, launch,
+        let mut starting = match self.launch(owner, journal, pool, physical, prepared, launch,
             admission_authority, group).await {
             Ok(starting) => starting,
             Err(error) => {
@@ -268,9 +278,12 @@ impl ProductReserved {
             let _ = owner.suspend().await;
             return Err(StartupFailure::Bootstrap { owner: starting, error });
         }
-        let Some(ready) = starting.take_ready() else {
-            let _ = owner.suspend().await;
-            return Err(StartupFailure::NotReady(starting));
+        let ready = match starting.take_ready() {
+            Ok(ready) => ready,
+            Err(starting) => {
+                let _ = owner.suspend().await;
+                return Err(StartupFailure::NotReady(starting));
+            }
         };
         let mut active = match ready.attach(owner, journal, pool, book, active_authority, frame_limit).await {
             Ok(active) => active,
@@ -308,35 +321,51 @@ impl ProductStarting {
         observation: pg::lifecycle::Observation, timeout_ms: u64,
     ) -> Result<(), admission::Error> {
         owner.check_process_owner(&self.instance, journal, &self.account).await?;
+        if self.physical.check().is_err() { let _ = owner.suspend().await; return Err(admission::Error::Review); }
         let result = self.inner.bootstrap(pool, &journal.journal, &mut journal.anchor,
             authority, review, connection, decoder, host, observation, timeout_ms, clock).await;
-        let checked = owner.check_process_owner(&self.instance, journal, &self.account).await;
+        let checked = owner.check_process_owner(&self.instance, journal, &self.account).await
+            .and_then(|_| self.physical.check().map_err(|_| admission::Error::Review));
         if result.is_err() || checked.is_err() { let _ = owner.suspend().await; }
         result.and(checked)
     }
-    pub fn take_ready(&mut self) -> Option<ProductReady> {
-        Some(ProductReady { restored: self.restored, inner: self.inner.take_ready()?, account: self.account.clone(), instance: Arc::clone(&self.instance) })
+    /// Move the physical guard only when Ready has actually been reached.
+    pub fn take_ready(self) -> Result<ProductReady, Self> {
+        let mut this = self;
+        let Some(inner) = this.inner.take_ready() else { return Err(this); };
+        Ok(ProductReady { physical: this.physical, restored: this.restored, inner,
+            account: this.account, instance: this.instance })
     }
-    pub fn into_retirement(self) -> Option<RetiringProcess> { self.inner.into_retirement() }
+    pub fn into_retirement(self) -> Option<(RetiringProcess, PhysicalBoundary)> {
+        self.inner.into_retirement().map(|p| (p, self.physical))
+    }
 }
 impl ProductReady {
-    pub fn into_retirement(self) -> RetiringProcess { self.inner.into_retirement() }
+    pub fn into_retirement(self) -> (RetiringProcess, PhysicalBoundary) { (self.inner.into_retirement(), self.physical) }
     pub async fn attach<'a, A: wire_v2::journal_host::Authority>(
         self, owner: &mut ProductCredentials, journal: &'a mut ProductCodexJournal,
         pool: &'a mut Pool, book: &'a mut Book, authority: &'a mut A, frame_limit: usize,
     ) -> Result<ProductActive<'a, A>, AttachFailure> {
-        if owner.check_process_owner(&self.instance, journal, &self.account).await.is_err() {
+        if self.physical.check().is_err() || owner.check_process_owner(&self.instance, journal, &self.account).await.is_err() {
             return Err(AttachFailure::Denied(self));
         }
         let Ok(now) = SystemClock.now_ms() else { return Err(AttachFailure::Denied(self)); };
-        let (run, expected) = self.inner.attach(pool, book, &mut journal.journal,
-            &mut journal.anchor, authority, now, frame_limit).map_err(AttachFailure::Rejected)?;
-        Ok(ProductActive { run, opening: None, restored: self.restored, restored_opening: None, runtime_bound: false, expected, instance: self.instance })
+        let (run, expected) = match self.inner.attach(pool, book, &mut journal.journal,
+            &mut journal.anchor, authority, now, frame_limit) {
+            Ok(v) => v,
+            Err(owner) => return Err(AttachFailure::Rejected { owner, physical: self.physical }),
+        };
+        Ok(ProductActive { run, physical: self.physical, opening: None, restored: self.restored,
+            restored_opening: None, runtime_bound: false, expected, instance: self.instance })
     }
 }
 impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
     pub fn expected(&self) -> &provider::ExpectedBinding { &self.expected }
     async fn gate(&self, owner: &mut ProductCredentials) -> Result<(), provider::Error> {
+        if self.physical.check().is_err() {
+            let _ = owner.suspend().await;
+            return Err(provider::Error::Binding);
+        }
         let key = &self.run.segment().thread.binding().selection().account;
         owner.native_gate(&self.instance, key).await
     }
@@ -422,7 +451,7 @@ impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
         match (result, maintained) { (Ok(h), Ok(())) => Ok(h), (Err(e), _) | (_, Err(e)) => Err(e) }
     }
     /// Cleanup still requires independent physical release evidence.
-    pub fn into_run(self) -> ActiveRun<'a, A, LinuxCodexAnchor> { self.run }
+    pub fn into_run(self) -> (ActiveRun<'a, A, LinuxCodexAnchor>, PhysicalBoundary) { (self.run, self.physical) }
 }
 /// Foreground driver returns to its owner at a complete operation boundary.
 /// A completed turn has not yet been committed to F01.
@@ -512,7 +541,8 @@ impl<'a> ProductRuntime<'a> {
             self.inventory.serve_once(owner).await?;
             self.hosted.drive_active_terminal(&self.instance, &mut active.run, decoder, terminal, clock).await
         }.await;
-        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding));
+        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding))
+            .and_then(|_| active.physical.check().map_err(|_| HostError::from(provider::Error::Binding)));
         if result.is_err() || maintained.is_err() {
             self.hosted.seal();
             let _ = owner.suspend().await;
@@ -531,7 +561,8 @@ impl<'a> ProductRuntime<'a> {
         active.gate(owner).await?;
         let result = self.hosted.finish_terminal(&self.instance, &mut active.run, decoder,
             store_text, terminal, clock).await;
-        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding));
+        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding))
+            .and_then(|_| active.physical.check().map_err(|_| HostError::from(provider::Error::Binding)));
         if result.is_err() || maintained.is_err() {
             self.hosted.seal();
             let _ = owner.suspend().await;
@@ -550,7 +581,8 @@ impl<'a> ProductRuntime<'a> {
         }
         active.gate(owner).await?;
         let result = self.hosted.park_completed(&mut active.run, observation, checkpoint, decoder, clock);
-        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding));
+        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding))
+            .and_then(|_| active.physical.check().map_err(|_| HostError::from(provider::Error::Binding)));
         if result.is_err() || maintained.is_err() {
             self.hosted.seal();
             let _ = owner.suspend().await;
@@ -579,7 +611,8 @@ impl<'a> ProductRuntime<'a> {
             self.hosted.resume_successor_terminal(db, broker, &mut active.run, decoder,
                 next.clone(), correlation, access, resume, frame_limit, terminal, clock, review).await
         }.await;
-        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding));
+        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding))
+            .and_then(|_| active.physical.check().map_err(|_| HostError::from(provider::Error::Binding)));
         if result.is_err() || maintained.is_err() {
             self.hosted.seal();
             let _ = owner.suspend().await;
