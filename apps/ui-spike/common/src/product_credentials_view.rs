@@ -35,6 +35,36 @@ pub(crate) fn run(dir:&Path,request:Request,cancel:&AtomicBool)->Result<Reply,Fa
     if reply.state==State::Unavailable as i32{return Err(Failure::Invalid);}
     Ok(reply)
 }
+/// Reuse the existing local read worker and its cancellation contract.
+pub(crate) fn read_claude_diagnostic(dir:&Path,profile:&str,sequence:u64,cancel:&AtomicBool)
+    ->Result<wire::ClaudeDiagnosticSnapshot,Failure>{
+    catalog_capture::check(cancel)?;
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
+    let sample=rt.block_on(ai_ipc::linux::product_claude_diagnostic_request(dir,profile,sequence))
+        .map_err(|_|Failure::Io)?;
+    catalog_capture::check(cancel)?;
+    if sample.current(profile).is_none(){return Err(Failure::Invalid);}
+    Ok(sample)
+}
+pub(crate) fn claude_diagnostic_lines(sample:&wire::ClaudeDiagnosticSnapshot,profile:&str,l:Locale)->Vec<String>{
+    let Some(report)=sample.current(profile)else{
+        return vec![tr(l,"Native Claude diagnostic expired; read a newly published sample.",
+            "Diagnóstico nativo de Claude caducado; consulta una nueva muestra publicada.").into()];
+    };
+    let login=match report.login.as_str(){
+        "signed_out"=>tr(l,"Reported signed out","Sesión cerrada según CLI"),
+        "reported_claude_ai"=>tr(l,"Reported Claude.ai session","Sesión Claude.ai según CLI"),
+        "other_method"=>tr(l,"Other authentication method","Otro método de autenticación"),
+        _=>tr(l,"Unknown","Desconocido"),
+    };
+    vec![
+        format!("{}: {}",tr(l,"Native profile diagnostic (temporary sample)","Diagnóstico de perfil nativo (muestra temporal)"),report.profile_id),
+        format!("{}: {login}",tr(l,"Reported login","Inicio de sesión informado")),
+        format!("{}: {}",tr(l,"Reported plan","Plan informado"),report.plan),
+        tr(l,"Native CLI claim only; not verified identity, registered account authorization, usage or dispatch permission.",
+            "Solo declaración de la CLI nativa; no verifica identidad, autorización de la cuenta registrada, consumo ni permiso de ejecución.").into(),
+    ]
+}
 fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
 pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
     let state=match State::try_from(page.state).ok(){
