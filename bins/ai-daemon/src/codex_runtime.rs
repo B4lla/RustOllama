@@ -520,6 +520,29 @@ impl<B: OsStore> Runtime<B> {
             &mut observer,clock,registration_evidence).await
     }
 
+    /// Local UI stream and cancellation channel. Commit is reported only
+    /// after the broker receipt and F01 assistant-message transaction.
+    pub async fn send_with_progress<A,H>(&mut self,session:&SessionId,correlation:CorrelationId,
+        intent:codex_runner::Intent,authority:&mut A,driver:&mut H,
+        startup_decoder:&mut wire_startup::Decoder,decoder:&mut wire_v2::Decoder,
+        clock:&impl Clock,registration_evidence:EvidenceId,mut progress:crate::codex_progress::Writer,
+    )->Result<codex_runner::Completed,Error>
+    where A:admission::Authority+journal_host::Authority+retirement::RetainedExitAuthority,H:turn_driver::Host,
+    {
+        let selection=&intent.request.selection;
+        if !progress.matches(&self.owner,&selection.scope.conversation,&selection.run){
+            return Err(Error::Principal);
+        }
+        let cancel=progress.start();
+        let result={
+            let mut observed=crate::codex_progress::Host{inner:driver,progress:&mut progress};
+            self.send_with_fixed_lease(session,correlation,intent,authority,&mut observed,
+                startup_decoder,decoder,clock,registration_evidence,cancel).await
+        };
+        if let Ok(completed)=&result{progress.committed(&completed.report);}
+        result
+    }
+
     /// Close never implicitly activates or removes credentials.
     pub async fn shutdown(self, clock: &impl Clock) -> Result<(), Error> {
         let Self { service, registry, journal, profile_anchor, pool, book, db, .. } = self;
