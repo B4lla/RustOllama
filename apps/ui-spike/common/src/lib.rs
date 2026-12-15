@@ -504,17 +504,19 @@ impl Model {
     #[cfg(feature="manual-pty")]
     pub fn manual_pty_visible(&self)->bool{self.manual_pty.visible(self.display.panel)}
     #[cfg(feature="manual-pty")]
-    pub fn manual_pty_controls(&self)->Vec<ControlSpec>{self.manual_pty.controls(self.display.panel)}
+    pub fn manual_pty_controls(&self)->Vec<ControlSpec>{let mut controls=self.manual_pty.controls(self.display.panel);for c in &mut controls{if c.action.is_some_and(|a|!self.mapped_action_allowed(a)){c.action=None;}}controls}
     #[cfg(feature="manual-pty")]
     pub fn manual_pty_lines(&self)->Vec<String>{self.manual_pty.lines(self.display.panel,self.locale())}
     #[cfg(feature="manual-pty")]
     pub fn manual_pty_draft(&self)->Option<&str>{self.manual_pty.draft(self.display.panel)}
     #[cfg(feature="manual-pty")]
-    pub fn manual_pty_key(&mut self,key:Key<'_>)->bool{self.manual_pty.key(self.display.panel,key)}
+    pub fn manual_pty_key(&mut self,key:Key<'_>)->bool{if !self.mapped_scope_current(){return false;}self.manual_pty.key(self.display.panel,key)}
     pub fn diagnostic_visible(&self)->bool { self.diagnostic.visible(self.display.panel)||self.service_review.visible(self.display.panel) }
     pub fn diagnostic_lines(&self) -> Vec<String> {
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
         lines.extend(self.service_review.lines(self.display.panel,self.locale()));
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        lines.extend(self.service_review.active_check_lines(self.locale()));
         if self.display.panel==Panel::Chat&&self.service_review.offline_chat_configured()&&self.composer.has_draft(){lines.push(self.text(Text::OfflineChatDraftBlocked).into());}
         #[cfg(all(target_os="linux",feature="offline-db"))]
         if self.display.panel==Panel::Chat&&!self.service_review.message_confirmation_matches(self.composer.revision(),self.composer.body_text(),self.composer.confirming()){
@@ -541,6 +543,7 @@ impl Model {
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
             let mapped=self.workspace_view.mapped_scope().is_some();
+            controls.extend(self.service_review.active_check_controls(self.display.panel));
             controls.retain(|c|c.id!="offline-deactivate-files"||mapped);
             for control in &mut controls{
                 if control.id=="offline-deactivate-files"&&!self.can_deactivate_file_binding(){control.action=None;}
@@ -578,7 +581,7 @@ impl Model {
     }
     pub fn workspace_active(&self) -> bool { self.display.panel == Panel::Explorer && self.workspace_view.active() }
     pub fn workspace_controls(&self) -> Vec<ControlSpec> {
-        if self.display.panel == Panel::Explorer { self.workspace_view.controls() } else { Vec::new() }
+        if self.display.panel != Panel::Explorer{return Vec::new();}let mut controls=self.workspace_view.controls();for c in &mut controls{if c.action.is_some_and(|a|!self.mapped_action_allowed(a)){c.action=None;}}controls
     }
     pub fn workspace_tabs(&self)->Vec<WorkspaceTabView>{
         if self.workspace_active(){self.workspace_view.tabs()}else{Vec::new()}
@@ -603,7 +606,7 @@ impl Model {
         self.workspace_view.draft_selection(revision)
     }
     pub fn workspace_draft_key(&mut self, revision:u64, key:Key<'_>) -> bool {
-        if self.workspace_draft_token()!=Some(revision){return false;}
+        if self.workspace_draft_token()!=Some(revision)||(!self.mapped_scope_current()&&key==Key::Enter&&self.workspace_view.draft_enter_reads_disk()){return false;}
         let locale=self.locale();self.workspace_view.draft_key(revision,key,locale)
     }
     pub fn workspace_ready(&self) -> bool { self.workspace_view.ready() }
@@ -622,16 +625,32 @@ impl Model {
         if accepted{if let Some(kind)=self.workspace_view.completion_notice(was_write){self.notify(Panel::Explorer,kind);}}
         accepted
     }
+    fn mapped_scope_current(&self)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {self.workspace_view.mapped_scope().is_none()||self.service_review.mapped_current()}
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {true}
+    }
+    fn mapped_action_allowed(&self,action:Action)->bool{
+        if self.mapped_scope_current(){return true;}
+        match action{
+            Action::WorkspaceView{command,..}=>!command.needs_fresh_scope(),
+            Action::GitCapture{command,..}=>matches!(command,GitCaptureCommand::Close|GitCaptureCommand::Cancel|GitCaptureCommand::DiscardCommit|GitCaptureCommand::DiscardIndex|GitCaptureCommand::DiscardSwitch|GitCaptureCommand::BranchBack|GitCaptureCommand::DiffBack),
+            #[cfg(feature="manual-pty")]
+            Action::ManualPty{command,..}=>matches!(command,ManualPtyCommand::Refresh|ManualPtyCommand::Close|ManualPtyCommand::Interrupt|ManualPtyCommand::Acknowledge|ManualPtyCommand::Reset),
+            _=>true,
+        }
+    }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     fn can_activate_file_binding(&self,binding:&db_review::FileBinding)->bool{
-        if !self.workspace_view.can_switch_files(binding)||!self.git_capture.can_map_project(&binding.root,&binding.label(),binding.write_lab){return false;}
+        if self.workspace_view.mapped_scope().is_some()||!self.workspace_view.can_switch_files(binding)||!self.git_capture.can_map_project(&binding.root,&binding.label(),binding.write_lab){return false;}
         #[cfg(feature="manual-pty")]
         if !self.manual_pty.can_map_project(&binding.root,&binding.label(),binding.write_lab){return false;}
         true
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     fn can_deactivate_file_binding(&self)->bool{
-        if !self.workspace_view.can_unmap_files()||!self.git_capture.can_unmap_project(){return false;}
+        if self.service_review.active_check_pending()||!self.workspace_view.can_unmap_files()||!self.git_capture.can_unmap_project(){return false;}
         #[cfg(feature="manual-pty")]
         if !self.manual_pty.can_unmap_project(){return false;}
         true
@@ -646,6 +665,7 @@ impl Model {
     pub fn git_capture_controls(&self) -> Vec<ControlSpec> {
         if self.display.panel != Panel::Changes{return Vec::new();}
         let mut controls=self.git_capture.controls();
+        for c in &mut controls{if c.action.is_some_and(|a|!self.mapped_action_allowed(a)){c.action=None;}}
         if !self.workspace_view.can_change_worktree(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-ff-prepare"|"git-branch-confirm"){c.action=None;}}}
         if self.mapped_terminal_blocks_git(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-ff-prepare"|"git-branch-confirm"|"git-stage"|"git-unstage"|"git-index-confirm"|"git-branch-create"|"git-commit-begin"|"git-commit-review"|"git-commit-confirm"){c.action=None;}}}
         controls
@@ -663,7 +683,7 @@ impl Model {
     pub fn git_commit_token(&self)->Option<u64>{if self.git_capture_active(){self.git_capture.commit_token()}else{None}}
     pub fn git_commit_input(&self)->String{if self.git_commit_token().is_some(){self.git_capture.commit_input()}else{String::new()}}
     pub fn git_commit_key(&mut self,revision:u64,key:Key<'_>)->bool{
-        if self.git_commit_token()!=Some(revision)||(key==Key::Enter&&self.mapped_terminal_blocks_git()){return false;}
+        if self.git_commit_token()!=Some(revision)||(key!=Key::Escape&&!self.mapped_scope_current())||(key==Key::Enter&&self.mapped_terminal_blocks_git()){return false;}
         let locale=self.locale();self.git_capture.commit_key(revision,key,locale)
     }
     pub fn git_capture_ready(&self) -> bool { self.git_capture.ready() }
@@ -728,10 +748,27 @@ impl Model {
         if self.service_review.database_write_in_flight()&&!matches!(action,Action::SetLocale(_)|Action::SetTheme(_)|Action::ServiceReview{command:ServiceReviewCommand::PollWrite,..}){return false;}
         if self.git_capture_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::SetDiffMode(_)) { return false; }
         if self.workspace_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::ToggleFolder(_) | Action::OpenFile { .. } | Action::ExplorerFilter { .. } | Action::ExplorerClear { .. } | Action::ExplorerEdge { .. } | Action::ExplorerOpen { .. } | Action::ExplorerContentOpen { .. }) { return false; }
+        if !self.mapped_action_allowed(action){return false;}
         let (panel, start) = match action {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if matches!(command,ServiceReviewCommand::RecheckActiveFiles|ServiceReviewCommand::PollActiveFiles){
+                    let (changed,notice)=self.service_review.apply_active_check(panel,revision,command);
+                    if changed&&self.service_review.mapped_revoked(){
+                        #[cfg(feature="manual-pty")]
+                        self.manual_pty.revoke_project();
+                        if self.can_deactivate_file_binding(){
+                            let _=self.workspace_view.unmap_files();let _=self.git_capture.unmap_project();
+                            #[cfg(feature="manual-pty")]
+                            let _=self.manual_pty.unmap_project();
+                            self.service_review.forget_active_files();self.update_display(panel,0,true);
+                        }
+                    }
+                    if notice.is_some(){self.notify(panel,notifications::Kind::ServiceReviewFailed);}
+                    return changed;
+                }
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 if (self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command))||(self.workspace_view.mapped_scope().is_some()&&(self.service_review.changes_mapped_scope(panel,command)||matches!(command,ServiceReviewCommand::ReadMappings|ServiceReviewCommand::ApplyMappings|ServiceReviewCommand::SaveMappings|ServiceReviewCommand::RemoveMapping|ServiceReviewCommand::RestrictMapping|ServiceReviewCommand::EditMappings|ServiceReviewCommand::ReviewMappingDraft))){return false;}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
