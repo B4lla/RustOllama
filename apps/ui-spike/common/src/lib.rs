@@ -617,6 +617,12 @@ impl Model {
         if !self.workspace_view.can_change_worktree(){rows.push(self.locale().text(Text::GitBranchEditorBlocked).into());}
         rows
     }
+    pub fn git_commit_token(&self)->Option<u64>{if self.git_capture_active(){self.git_capture.commit_token()}else{None}}
+    pub fn git_commit_input(&self)->String{if self.git_commit_token().is_some(){self.git_capture.commit_input()}else{String::new()}}
+    pub fn git_commit_key(&mut self,revision:u64,key:Key<'_>)->bool{
+        if self.git_commit_token()!=Some(revision){return false;}
+        let locale=self.locale();self.git_capture.commit_key(revision,key,locale)
+    }
     pub fn git_capture_ready(&self) -> bool { self.git_capture.ready() }
     pub fn take_git_capture(&mut self) -> Option<GitCaptureRequest> { self.git_capture.take() }
     pub fn complete_git_capture(&mut self, completion: GitCaptureCompletion) -> bool {
