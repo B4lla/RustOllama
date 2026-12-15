@@ -105,23 +105,41 @@ pub async fn discover<H,C,F>(manager:&mut ConnectorManager,book:&mut Book,bindin
     host_authorized:bool,mut cancel:F)->Result<mcp::Snapshot>
 where H:Host,C:Future<Output=()>,F:FnMut()->C{
     if !host_authorized||!matches_target(binding,target){return Err(Error::Denied);}
-    let now=clock(host,deadline)?;
-    let token=book.token(manager,binding,&target.endpoint,target.authorization,now).map_err(Error::OAuth)?;
-    let deadline=deadline.min(token.expires());
-    let mut session=mcp::Session::start(manager,target.clone(),fresh()?,now,deadline,true).map_err(Error::Mcp)?;
-    loop{
-        let now=clock(host,deadline)?;
-        let page=session.next(target,now).map_err(Error::Mcp)?;
-        let step=ask(host,policy,page.request(),&format!("Review tools/list page {} for {}",page.id(),page.endpoint()),deadline)?;
-        let dns=http::tools_dns(remote,&page,target,token,clock(host,deadline)?).map_err(Error::Http)?;
-        let (answers,selected)=resolve(host,policy,dns,&format!("Resolve MCP endpoint {}",page.endpoint()),deadline,cancel()).await?;
-        let post=http::tools_post(remote,&page,target,token,clock(host,deadline)?,&answers,selected).map_err(Error::Http)?;
-        let a=ask(host,policy,post.request(),&format!("POST reviewed tools/list to {} via {}",post.endpoint(),post.peer()),deadline)?;
+    let now = clock(host, deadline)?;
+    let token = book.token(manager, binding, &target.endpoint, target.authorization, now)
+        .map_err(Error::OAuth)?;
+    let deadline = deadline.min(token.expires());
+    let mut time = legacy_clock(now, deadline, 300_000)?;
+    let mut session = mcp::Session::start(manager, target.clone(), fresh()?, now, deadline, true)
+        .map_err(Error::Mcp)?;
+    loop {
+        let now = time.now(host)?;
+        let page = session.next(target, now).map_err(Error::Mcp)?;
+        let step = legacy_ask(host, policy, page.request(),
+            &format!("Review tools/list page {} for {}", page.id(), page.endpoint()), &mut time)?;
+        let now = time.now(host)?;
+        let dns = http::tools_dns(remote, &page, target, token, now).map_err(Error::Http)?;
+        let answers = legacy_resolve(host, policy, dns,
+            &format!("Resolve MCP endpoint {}", page.endpoint()), &mut time, &mut cancel).await?;
+        let selected = answers.iter().find_map(|ip| match ip {
+            IpAddr::V4(v) => Some(*v), _ => None,
+        }).ok_or(Error::Denied)?;
+        let now = time.now(host)?;
+        let post = http::tools_post(remote, &page, target, token, now, &answers, selected)
+            .map_err(Error::Http)?;
+        let approval = legacy_ask(host, policy, post.request(),
+            &format!("POST reviewed tools/list to {} via {}", post.endpoint(), post.peer()), &mut time)?;
         drop(post);
-        if http::fetch_tools(remote,&mut session,page,target,token,&answers,selected,policy,step,a,
-            ||host.current(),cancel()).await.map_err(Error::Http)?{break;}
+        let remaining = time.remaining(host)?;
+        let done = tokio::time::timeout(remaining,
+            http::fetch_tools(remote, &mut session, page, target, token, &answers, selected,
+                policy, step, approval, || time.observe(host), cancel()))
+            .await.map_err(|_| Error::Expired)?.map_err(Error::Http)?;
+        time.now(host)?;
+        if done {
+            return session.finish(target, time.now(host)?).map_err(Error::Mcp);
+        }
     }
-    session.finish(target,clock(host,deadline)?).map_err(Error::Mcp)
 }
 fn matches_target(binding:&oauth::Binding,target:&mcp::Target)->bool{
     binding.scope==target.scope&&binding.connector==target.binding.key.connector&&binding.account==target.binding.key.account
@@ -451,7 +469,8 @@ where
 /// Close a discovered stateful session exactly once after explicit review.
 /// Consume the completed handle, so it cannot be reused after closure.
 /// None means no session was allocated; Unknown never authorizes a retry.
-/// No provider logout, token revocation or tool invocation is implied.
+/// Retires local authorization and exposure, not the provider token.
+/// No remote OAuth revocation or tool invocation is implied.
 pub async fn close_legacy<H, C, F>(
     manager: &mut ConnectorManager,
     book: &mut Book,
@@ -475,54 +494,71 @@ where
         return Err(Error::Denied);
     }
     let now = clock(host, deadline)?;
-    let token = book.token(manager, binding, &target.endpoint, target.authorization, now)
-        .map_err(Error::OAuth)?;
-    let deadline = deadline.min(token.expires()).min(now.checked_add(60_000).ok_or(Error::Expired)?);
+    let token_expiry = book.token(manager, binding, &target.endpoint, target.authorization, now)
+        .map_err(Error::OAuth)?.expires();
+    let deadline = deadline.min(token_expiry).min(now.checked_add(60_000).ok_or(Error::Expired)?);
     let mut time = legacy_clock(now, deadline, 60_000)?;
     let Some(plan) = completed.prepare_close(target, now, true).map_err(Error::Legacy)? else {
         return Ok(None);
     };
     let approval = legacy_ask(
         host, policy, plan.request(),
-        &format!("Close the exact reviewed MCP session for {}", target.endpoint),
+        &format!("Close the exact reviewed MCP session and retire its local account authorization for {}", target.endpoint),
         &mut time,
     )?;
     let now = time.now(host)?;
     let attempt = plan.authorize(target, policy, approval, now).map_err(Error::Legacy)?;
     let id = attempt.id();
-    let dns = http::session_close::plan_dns(remote, &attempt, binding, token, now)
-        .map_err(Error::Http)?;
-    let answers = legacy_resolve(
-        host, policy, dns, &format!("Resolve reviewed close endpoint {}", target.endpoint),
-        &mut time, &mut cancel,
-    ).await?;
-    let selected = answers.iter().find_map(|ip| match ip {
-        IpAddr::V4(v) => Some(*v),
-        _ => None,
-    }).ok_or(Error::Denied)?;
-    let now = time.now(host)?;
-    let delete = http::session_close::plan_delete(remote, &attempt, binding, token, now, &answers, selected)
-        .map_err(Error::Http)?;
-    let approval = legacy_ask(
-        host, policy, delete.request(),
-        &format!("DELETE exact MCP session at {} via {selected}:443", target.endpoint),
-        &mut time,
-    )?;
-    drop(delete);
-    let remaining = time.remaining(host)?;
-    let receipt = tokio::time::timeout(
-        remaining,
-        http::session_close::send(
-            remote, attempt, binding, token, &answers, selected, policy, approval,
-            |observed| if observed == id { time.observe(host) } else { None },
-            cancel(),
-        ),
-    ).await;
-    match receipt {
-        Ok(r) if r.id() == id && time.now(host).is_ok() => Ok(Some(r.outcome())),
-        // Timeout or lost authority after dispatch is ambiguous, not a
-        // positive acknowledgement or a reason to retry the DELETE.
-        _ => Ok(Some(Outcome::Unknown)),
+    // Withdraw ordinary credentials and tool exposure before the first
+    // network effect. Only this exact Closing attempt can borrow the token.
+    book.begin_session_close(manager, binding, &attempt, now, true).map_err(Error::OAuth)?;
+    let result: Result<crate::mcp_legacy::close::Receipt> = async {
+        let now = time.now(host)?;
+        let token = book.closing_token(manager, binding, &attempt, now).map_err(Error::OAuth)?;
+        let dns = http::session_close::plan_dns(remote, &attempt, binding, token, now)
+            .map_err(Error::Http)?;
+        let answers = legacy_resolve(
+            host, policy, dns, &format!("Resolve reviewed close endpoint {}", target.endpoint),
+            &mut time, &mut cancel,
+        ).await?;
+        let selected = answers.iter().find_map(|ip| match ip {
+            IpAddr::V4(v) => Some(*v), _ => None,
+        }).ok_or(Error::Denied)?;
+        let now = time.now(host)?;
+        let delete = http::session_close::plan_delete(remote, &attempt, binding, token, now, &answers, selected)
+            .map_err(Error::Http)?;
+        let approval = legacy_ask(
+            host, policy, delete.request(),
+            &format!("DELETE exact MCP session at {} via {selected}:443", target.endpoint),
+            &mut time,
+        )?;
+        drop(delete);
+        let remaining = time.remaining(host)?;
+        let receipt = tokio::time::timeout(
+            remaining,
+            http::session_close::send(
+                remote, attempt, binding, token, &answers, selected, policy, approval,
+                |observed| if observed == id { time.observe(host) } else { None },
+                cancel(),
+            ),
+        ).await.map_err(|_| Error::Expired)?;
+        if receipt.id() != id {
+            return Err(Error::Stale);
+        }
+        time.now(host)?;
+        Ok(receipt)
+    }.await;
+    match result {
+        Ok(receipt) => {
+            let (outcome, _) = book.finish_session_close(binding, receipt, time.last, false, true)
+                .map_err(Error::OAuth)?;
+            Ok(Some(outcome))
+        }
+        Err(_) => {
+            // No replay or restored token on any lost close fence.
+            book.lose_session_close(binding, id, time.last, true).map_err(Error::OAuth)?;
+            Ok(Some(Outcome::Unknown))
+        }
     }
 }
 
