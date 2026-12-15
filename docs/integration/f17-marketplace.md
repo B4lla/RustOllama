@@ -32,3 +32,11 @@ cargo test -p ai-model-store --test marketplace --test upstream
 cargo test -p ai-persistence --test marketplace_cache
 cargo test -p ai-daemon --features credential-marketplace
 ```
+
+## Canonical account inventory (PR #13)
+
+Ported the read-only account page from #13 `f2bc582e7afc2163fb359d0f9c9eb884dd8ffa29` to the existing F01 schema and Linux canonical metadata CLI. Exact installation scope, latest account epoch, bounded cursor, activation/seal/clock and expiry classification. The catalog query now rejects pre-reactivation observations and older account epochs. The response exposes no vault locator, token, endpoint or execution grant. No additional database or migration.
+
+`ai-daemon lab-canonical-metadata <data> <global|workspace|project> <id> connector-accounts <installation> <after|-> <limit>`
+
+Written regressions extend the canonical persistence test. Not compiled or run. Next: reconcile #23 canonical remote manifest and installation authority, #13 dispatch backend and F18 admission, then IPC/UI. No physical effects enabled.

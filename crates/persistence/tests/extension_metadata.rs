@@ -232,6 +232,10 @@ async fn connector_catalog_epoch_ttl_and_scope() -> TestResult {
             .await?
             .is_some()
     );
+    let page = db.list_connector_accounts(UID, &scope, "inst", None, 1, 110).await?;
+    assert_eq!(page.records[0].catalog_state, ConnectorCatalogState::Reviewed);
+    let page = db.list_connector_accounts(UID, &scope, "inst", None, 1, 200).await?;
+    assert_eq!(page.records[0].catalog_state, ConnectorCatalogState::Expired);
     let key2 = db
         .append_connector_catalog(UID, &scope, &account, 1, &d, 111)
         .await?;
@@ -267,6 +271,14 @@ async fn connector_catalog_epoch_ttl_and_scope() -> TestResult {
         )
         .await?;
     assert_eq!(newer.epoch, 2);
+    let page = db.list_connector_accounts(UID, &scope, "inst", None, 1, 115).await?;
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].key, newer);
+    assert_eq!(page.records[0].catalog_state, ConnectorCatalogState::Missing);
+    assert!(page.next.is_none());
+    assert!(db.list_connector_accounts(UID, &other, "inst", None, 1, 115).await.is_err());
+    assert!(db.list_connector_accounts(UID, &scope, "inst", None, 0, 115).await.is_err());
+    assert!(db.read_connector_catalog(UID, &scope, &account, 115).await?.is_none());
     assert!(
         db.read_connector_catalog(UID, &scope, &newer, 115)
             .await?

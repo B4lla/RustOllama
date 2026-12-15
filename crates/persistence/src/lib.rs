@@ -117,7 +117,7 @@ pub use compaction_policy::{
 pub use connector_call::ConnectorCallSpec;
 pub use connector_metadata::{
     CatalogDraft, CatalogKey, CatalogSnapshot, CatalogTool, ConnectorAccountKey,
-    ConnectorEnvironment, ExposureMode, ExposureSelection,
+    ConnectorAccountPage, ConnectorAccountSummary, ConnectorCatalogState, ConnectorEnvironment, ExposureMode, ExposureSelection,
 };
 pub use context_attachment::{ContextAttachmentDraft, ContextAttachmentStatus};
 pub use context_metadata::{
