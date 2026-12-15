@@ -1277,6 +1277,12 @@ async fn first_native_codex_run_is_atomic_and_never_replayed()->TestResult{
     db.append_provider_terminal(UID,&s,&scope.conversation,&account,1,"native-thread",&run,"native-turn",&[],terminal,||113).await?;
     assert_eq!(db.model_run_sequence(UID,&s,&run).await?,None);
     assert!(db.create_successor_codex_model_run(UID,&scope,&run,"wrong-thread",&successor,&next_corr,&account,1,H,150,||Ok(114)).await.is_err());
+    // The deferred maintenance proposal has no durable run if the
+    // canonical admission deadline expires inside the transaction.
+    let mut samples=[114,150].into_iter();
+    assert!(db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&successor,&next_corr,
+        &account,1,H,150,||samples.next().ok_or(StoreError::InvalidEvent)).await.is_err());
+    assert_eq!(db.run_session(UID,&successor).await?,None);
     db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&successor,&next_corr,&account,1,H,150,||Ok(114)).await?;
     assert_eq!(db.model_run_sequence(UID,&s,&successor).await?,Some(3));
     assert!(db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&RunId::parse("duplicate-next")?,&next_corr,&account,1,H,150,||Ok(115)).await.is_err());
