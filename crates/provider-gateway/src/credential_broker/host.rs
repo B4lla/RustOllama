@@ -464,8 +464,39 @@ impl<B: OsStore> Service<B> {
         if !self.stop_registry.empty()? || !self.git_custody.same_slot(slot) {
             return Err(Error::Recovery);
         }
-        slot.require_unclaimed(&grant, &live.access)?;
-        self.redeem_checked(now, grant, peer, live).await
+        self.admit(now,&live.access)?;
+        let inventory=slot.require_unclaimed(&grant,&live.access)?;
+        let dispatch=self.broker.redeem_with_inventory(now,grant,peer,live,Some(inventory)).await?;
+        self.git_outcome=None;
+        Ok(dispatch)
+    }
+
+    /// Discard a reservation only when BOTH anchored journals and the
+    /// physical registry confirm idle and the service is suspended.
+    /// No generic slot access can discard a redeemed inventory.
+    #[cfg(target_os="linux")]
+    pub async fn discard_unstarted_git(&mut self,grant:&Grant,confirmed:bool)->Result<(),Error>{
+        self.verify().await?;
+        if !confirmed || self.available() || self.dispatch_held()
+            || self.vault.pending().is_some() || !self.stop_registry.empty()?
+        {return Err(Error::Recovery);}
+        self.git_custody.discard_unclaimed(grant)
+    }
+
+    /// Startup may have failed before the redemption CAS. With no hold
+    /// on either authenticated journal, clear ONLY a never-claimed
+    /// reservation and reattach the same slot while suspended.
+    #[cfg(target_os="linux")]
+    pub(crate) async fn restore_unstarted_git_custody(
+        &mut self,slot:&contained_git::staging::cleanup::restart::CustodySlot,
+        grant:&Grant,confirmed:bool,
+    )->Result<(),Error>{
+        self.verify().await?;
+        if !confirmed || self.available() || self.reconciliation_required() {
+            return Err(Error::Recovery);
+        }
+        slot.discard_unclaimed(grant)?;
+        self.restore_git_custody(slot)
     }
 
     async fn redeem_checked(

@@ -209,7 +209,7 @@ impl Checkpoint {
                 || !valid_account(&h.account)
                 || !h.service.version_matches(self.version)
                 || h.git_inventory.as_ref().is_some_and(|inventory|
-                    !h.vault_use || h.service.service()!=Service::Git || !inventory.valid())
+                    h.service.service()!=Service::Git || !inventory.valid())
                 || !self.locators.iter().any(|(id, a, service, _)| {
                     *id == h.locator && *a == h.account && service.service() == h.service.service()
                 })
@@ -751,9 +751,29 @@ impl DurableBroker {
         authenticated: Node,
         live: &Live,
     ) -> Result<Dispatch, JournalError> {
+        self.redeem_with_inventory(now, grant, authenticated, live, None).await
+    }
+
+    /// The physical inventory is anchored in the same CAS as redemption,
+    /// not first written when a token is borrowed. vault_use remains false
+    /// until the separate Use dependency is persisted.
+    pub(super) async fn redeem_with_inventory(
+        &mut self,now:u64,grant:Grant,authenticated:Node,live:&Live,
+        inventory:Option<super::recovery::LinuxGitInventory>,
+    )->Result<Dispatch,JournalError>{
         self.ready()?;
+        if let Some(record)=&inventory {
+            let Operation::Git(op)=&live.access.operation else {
+                return Err(JournalError::Recovery);
+            };
+            if !matches!(op.action,GitAction::Clone|GitAction::Fetch)
+                || !record.valid() || record.repository!=op.repository
+            {return Err(JournalError::Recovery);}
+        }
         let dispatch = self.broker.redeem(now, grant, authenticated, live)?;
-        self.hold = Some(Hold::from_dispatch(&dispatch));
+        let mut hold=Hold::from_dispatch(&dispatch);
+        hold.git_inventory=inventory;
+        self.hold = Some(hold);
         self.live = Some(grant);
         self.connector_outcome = None;
         self.push_outcome = None;
@@ -784,7 +804,7 @@ impl DurableBroker {
         if matches!(
             &d.access().operation,
             Operation::Connector(_) | Operation::Native(_)
-        ) {
+        ) || self.hold.as_ref().is_some_and(|h|h.git_inventory.is_some()) {
             return Err(JournalError::Broker(Error::Denied));
         }
         self.use_vault_secret_inner(vault, now, d, live, consume)
@@ -916,7 +936,7 @@ impl DurableBroker {
                 ));
             }
         };
-        if self.hold.as_ref().is_some_and(|h| h.vault_use)
+        if self.hold.as_ref().is_some_and(|h| h.vault_use || h.git_inventory.is_some())
             || !self.broker.claim_local_secret(now, d)?
         {
             return Err(JournalError::Busy);
@@ -1008,7 +1028,7 @@ impl DurableBroker {
         let prepared = super::git_adapter::prepare(now, d, repository, request, host)
             .map_err(|_| JournalError::Broker(Error::Denied))?;
         let deadline = self.limit_flight(now, d, slot_deadline.min(host.valid_until_ms))?;
-        if self.hold.as_ref().is_some_and(|h| h.vault_use)
+        if self.hold.as_ref().is_some_and(|h| h.vault_use || h.git_inventory.is_some())
             || !self.broker.claim_local_secret(now, d)?
         {
             return Err(JournalError::Busy);
@@ -1041,7 +1061,7 @@ impl DurableBroker {
         let prepared = super::git_adapter::prepare_push(now, d, repository, plan, host)
             .map_err(|_| JournalError::Broker(Error::Denied))?;
         let deadline = self.limit_flight(now, d, slot_deadline.min(prepared.deadline_ms()))?;
-        if self.hold.as_ref().is_some_and(|h| h.vault_use)
+        if self.hold.as_ref().is_some_and(|h| h.vault_use || h.git_inventory.is_some())
             || !self.broker.claim_local_secret(now, d)?
         {
             return Err(JournalError::Busy);
@@ -1080,8 +1100,15 @@ impl DurableBroker {
         let super::git_adapter::Invocation::Git { staging, .. } = prepared.invocation() else {
             return Err(JournalError::Broker(Error::Denied));
         };
+        let hold=self.hold.as_ref().ok_or(JournalError::Recovery)?;
+        if hold.vault_use {return Err(JournalError::Busy);}
+        let expected_inventory=hold.git_inventory.clone();
+        let deadline = self.limit_flight(now, d, slot_deadline.min(prepared.deadline_ms()))?;
         let inventory = supervisor.recovery_inventory(&d.grant(), &prepared)
             .map_err(|_| JournalError::Recovery)?;
+        // Never attach/replace the physical inventory after redemption.
+        // Legacy in-memory fixtures may still have None on both sides.
+        if inventory!=expected_inventory{return Err(JournalError::Recovery);}
         if let Some(record) = &inventory {
             let Operation::Git(op) = &d.access().operation else {
                 return Err(JournalError::Recovery);
@@ -1090,10 +1117,9 @@ impl DurableBroker {
                 return Err(JournalError::Recovery);
             }
         }
-        let deadline = self.limit_flight(now, d, slot_deadline.min(prepared.deadline_ms()))?;
-        // use_vault_secret_inner persists this exact inventory together
-        // with vault_use before the OS store can expose the token.
-        self.hold.as_mut().ok_or(JournalError::Recovery)?.git_inventory = inventory;
+        // The inventory is already anchored by redemption. The inner
+        // helper persists the additional vault_use dependency before the
+        // OS store can expose any token.
         let (stop, control) = super::supervised::StopSource::pair(now, deadline);
         let mut launched = None;
         self.use_vault_secret_inner(vault, now, d, live, |secret| {
@@ -1195,7 +1221,7 @@ impl DurableBroker {
             super::native_adapter::prepare(now, d, live, request, host, supervisor.surface())
                 .map_err(|_| JournalError::Broker(Error::Denied))?;
         let deadline = self.limit_flight(now, d, prepared.deadline_ms())?;
-        if self.hold.as_ref().is_some_and(|h| h.vault_use)
+        if self.hold.as_ref().is_some_and(|h| h.vault_use || h.git_inventory.is_some())
             || !self.broker.claim_local_secret(now, d)?
         {
             return Err(JournalError::Busy);
@@ -1303,7 +1329,10 @@ impl DurableBroker {
         live: &Live,
     ) -> Result<(), JournalError> {
         self.same_live(&d.grant())?;
-        if self.flight.is_some() {
+        if self.flight.is_some()
+            || (self.hold.as_ref().is_some_and(|h|h.git_inventory.is_some())
+                && self.accepted.is_none())
+        {
             return Err(JournalError::Busy);
         }
         if self.accepted.as_ref().is_some_and(|accepted| {
@@ -1367,7 +1396,7 @@ impl DurableBroker {
                 return Err(JournalError::Broker(Error::Denied));
             }
         };
-        if self.hold.as_ref().is_some_and(|h| h.vault_use) {
+        if self.hold.as_ref().is_some_and(|h| h.vault_use || h.git_inventory.is_some()) {
             return Err(JournalError::Busy);
         }
         // Reuse the local one-shot effect latch: neither the Git adapter

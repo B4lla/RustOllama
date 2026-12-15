@@ -65,6 +65,8 @@ pub struct Effect {
     pub account: AccountKey,
     pub service: Service,
     pub vault_use: bool,
+    /// Can be present even before vault_use: the inventory is anchored
+    /// at redemption and the separate Use dependency may not have begun.
     pub git_inventory: Option<LinuxGitInventory>,
 }
 impl Effect {

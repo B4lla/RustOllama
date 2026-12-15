@@ -103,7 +103,7 @@ impl Custody {
             && effect.locator==self.access.credential.id
             && effect.generation==self.access.credential.generation
             && effect.account==self.access.credential.account
-            && effect.service==crate::credential_broker::Service::Git && effect.vault_use
+            && effect.service==crate::credential_broker::Service::Git
     }
 
     fn check(&mut self,effect:&Effect,inventory:&LinuxGitInventory)->Result<(),Error>{
@@ -178,7 +178,7 @@ impl CustodySlot {
         std::sync::Arc::ptr_eq(&self.inner,&other.inner)
     }
 
-    pub(crate) fn require_unclaimed(&self,grant:&Grant,access:&Access)->Result<(),Error>{
+    pub(crate) fn require_unclaimed(&self,grant:&Grant,access:&Access)->Result<LinuxGitInventory,Error>{
         let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
         let pending=slot.as_mut().ok_or(Error::Recovery)?;
         if pending.claimed || pending.custody.grant!=*grant || pending.custody.access!=*access{
@@ -191,7 +191,7 @@ impl CustodySlot {
                 .map_err(|_|Error::Recovery)?.len()!=0
             {return Err(Error::Recovery);}
         }
-        Ok(())
+        Ok(inventory)
     }
 
     pub(super) fn retain(&self,custody:Custody)->Result<(),Error>{
@@ -252,7 +252,7 @@ impl CustodySlot {
     /// Explicit local management escape hatch ONLY before the authority
     /// has claimed an inventory. No credential could have been delivered
     /// by this slot. Leave the two empty original files to the provisioner.
-    pub fn discard_unclaimed(&self,grant:&Grant)->Result<(),Error>{
+    pub(crate) fn discard_unclaimed(&self,grant:&Grant)->Result<(),Error>{
         let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
         let pending=slot.as_mut().ok_or(Error::Recovery)?;
         if pending.claimed || pending.custody.grant!=*grant{return Err(Error::Recovery);}
@@ -277,7 +277,14 @@ impl CustodySlot {
         use crate::credential_broker::recovery::Error as RecoveryError;
         let mut slot=self.inner.lock().await;
         let pending=slot.as_mut().ok_or(RecoveryError::Mismatch)?;
-        if !pending.claimed{return Err(RecoveryError::Mismatch);}
+        // A crash between redemption CAS and secret Use can retain an
+        // unclaimed slot; its inventory is already anchored. A Use
+        // dependency without the local claim is contradictory.
+        let effect=approval.plan.effect.as_ref().ok_or(RecoveryError::Mismatch)?;
+        let inventory=effect.git_inventory.as_ref().ok_or(RecoveryError::Mismatch)?;
+        if !pending.custody.exact(effect,inventory) || (effect.vault_use && !pending.claimed){
+            return Err(RecoveryError::Mismatch);
+        }
         let mut observer=pending.custody.observer(boundary);
         let mut service=session.reconcile_git_inventory(now,approval,&mut observer).await?;
         *slot=None;

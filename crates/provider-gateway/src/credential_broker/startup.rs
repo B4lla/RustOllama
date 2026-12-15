@@ -139,6 +139,20 @@ impl<B:OsStore> Started<B> {
         }
     }
 
+    /// Recover a reservation interrupted BEFORE a durable redemption.
+    /// This path is only for a suspended startup with no pending hold or
+    /// vault intent. The original slot must be unclaimed and empty of
+    /// secret bytes; an ambiguous claimed slot is never discarded.
+    #[cfg(target_os="linux")]
+    pub async fn discard_unstarted_git_slot(
+        &mut self,slot:&host::contained_git::staging::cleanup::restart::CustodySlot,
+        grant:&super::Grant,confirmed:bool,
+    )->Result<(),Error>{
+        let Self::Suspended(service)=self else {return Err(Error::Invalid);};
+        service.restore_unstarted_git_custody(slot,grant,confirmed)
+            .await.map_err(Error::Host)
+    }
+
     /// Daemon-facing single-slot recovery. Retain the slot on error or
     /// cancellation; only a successfully reconciled suspended service
     /// allows it to be reused. No release of the original writer lease
