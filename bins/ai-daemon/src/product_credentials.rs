@@ -311,6 +311,59 @@ where
     }
 }
 
+/// Recovery and registration operate under the original credential owner;
+/// they never reopen SQLite or accept an alternate broker.
+impl ProductCredentials {
+    pub async fn recover_codex_registration<V>(
+        &mut self,
+        journal: &mut ai_provider_gateway::codex::profile_journal::Journal,
+        store: &mut impl ai_provider_gateway::codex::profile_journal::AnchorStore,
+        key: &ai_provider_gateway::AccountKey,
+        scope: &ai_provider_gateway::Scope,
+        source: &mut V,
+        confirmed: bool,
+        clock: impl FnMut() -> u64,
+    ) -> Result<ProviderAccountKey, crate::provider_auth_launcher::Error>
+    where
+        V: crate::native_registration::PendingRecoverySource + crate::native_registration::SelectionSource,
+    {
+        use crate::{native_registration::Registry, provider_auth_launcher::Error as LaunchError};
+        if !confirmed { return Err(LaunchError::Denied); }
+        let (instance, broker) = self.ready_parts().map_err(|_| LaunchError::Denied)?;
+        broker.maintain_once(&SystemClock, 0).await.map_err(LaunchError::Broker)?;
+        let registry = Registry::open(instance.as_ref()).await.map_err(LaunchError::Registry)?;
+        let result = registry.recover_account(journal, store, broker, key, scope, source, true, clock)
+            .await.map_err(LaunchError::Registry);
+        let maintained = broker.maintain_once(&SystemClock, 0).await.map_err(LaunchError::Broker);
+        match (result, maintained) {
+            (Ok(epoch), Ok(())) => Ok(epoch),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    /// An uncertain native effect is reconciled under the management gate,
+    /// even when the broker is suspended. This cannot reactivate an epoch.
+    pub async fn reconcile_codex_uncertain(
+        &mut self,
+        journal: &mut ai_provider_gateway::codex::profile_journal::Journal,
+        store: &mut impl ai_provider_gateway::codex::profile_journal::AnchorStore,
+        key: &ai_provider_gateway::AccountKey,
+        epoch: Option<&ProviderAccountKey>,
+        source: &mut impl crate::canonical_auth::UncertainRecoverySource,
+        confirmed: bool,
+        clock: impl FnMut() -> u64,
+    ) -> Result<(), crate::canonical_auth::Error> {
+        use crate::canonical_auth::{self, Error as AuthError};
+        if !confirmed { return Err(AuthError::Mismatch); }
+        let (instance, broker) = self.management_parts().map_err(|_| AuthError::Mismatch)?;
+        let result = canonical_auth::reconcile_uncertain_codex(
+            instance.as_ref(), journal, store, broker, key, epoch, source, true, clock,
+        ).await;
+        let maintained = broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker);
+        result.and(maintained)
+    }
+}
+
 /// The product Claude controller borrows the same credential owner for its
 /// entire lifetime. Closing a native session cannot close the broker lease.
 #[cfg(feature = "claude-session-lab")]
