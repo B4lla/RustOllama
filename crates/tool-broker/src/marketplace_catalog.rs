@@ -757,6 +757,38 @@ impl Catalog {
             request,
         })
     }
+    /// Consume the catalog review for an inert CAS stage only. The activation
+    /// path still needs its own live approvals and resident credential fence.
+    pub fn authorize_manifest_stage(&self, scope:&Scope, change:&Change, review:Review,
+        manager:&ConnectorManager, policy:&Policy, now:u64, deadline:u64)->Result<(),Error>{
+        self.check(scope,change.revision,now)?;
+        if manager.scope()!=scope||&change.scope!=scope||change.epoch!=self.epoch
+            ||scope.conversation.is_none()||policy.decide(&change.request)!=Decision::Ask{
+            return Err(Error::Denied);
+        }
+        if now>=review.expires||now>=self.expires||now>=deadline||deadline>review.expires{
+            return Err(Error::Expired);
+        }
+        let entry=change.entry().ok_or(Error::Invalid)?;
+        remote_manifest::bytes(entry)?;
+        let next=change.next().ok_or(Error::Invalid)?;
+        let (current,digest,trust)=self.entries.get(&next.key).ok_or(Error::Stale)?;
+        if current!=entry||*digest!=next.digest||*trust==Trust::Unverified
+            ||entry_digest(entry)?!=next.digest||self.installed.get(&next.key.id)!=change.previous(){
+            return Err(Error::Stale);
+        }
+        let live=manager.installed().find(|m|m.connector==next.key.id);
+        if match (change.previous(),live){
+            (None,None)=>false,
+            (Some(p),Some(m))=>p.key.version!=m.version||p.manifest!=m.manifest_sha256
+                ||m.transport!=Transport::RemoteHttp,
+            _=>true,
+        }{return Err(Error::Stale);}
+        if !policy.authorize(&change.request,Some(review.approval),now)
+            .map_err(|_|Error::Denied)?.matches(&change.request,now){return Err(Error::Denied);}
+        Ok(())
+    }
+
     /// Product candidate for own signed local packages. Persistence is
     /// authoritative: verify exact journal receipt and current signed bytes
     /// before projecting the metadata. Failure requires host reconciliation,

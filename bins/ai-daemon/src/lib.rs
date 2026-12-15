@@ -20,6 +20,9 @@ pub mod claude_service;
 #[cfg(all(target_os = "linux", feature = "credential-marketplace"))]
 pub mod credential_marketplace;
 
+#[cfg(all(target_os = "linux", feature = "credential-marketplace"))]
+pub mod connector_installation;
+
 #[cfg(all(target_os = "linux", feature = "rpc-transport-host"))]
 pub mod inference_stop;
 #[cfg(all(target_os = "linux", feature = "rpc-transport-host"))]

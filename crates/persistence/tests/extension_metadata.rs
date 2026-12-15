@@ -1015,3 +1015,27 @@ async fn connector_manifest_exact_physical_scope_and_activation() -> TestResult 
     assert!(db.read_active_connector_manifest(UID, &scope, "mcp", 1, 3, 112).await.is_ok());
     Ok(())
 }
+
+#[tokio::test]
+async fn remote_manifest_staging_preserves_exact_head_and_tombstones() -> TestResult {
+    let (_dir,mut db)=fixture().await?;
+    let scope=PreferenceScope::Workspace(WorkspaceId::parse("w")?);
+    let raw=b"canonical bytes fixture";
+    let hash=digest(raw);
+    let result=db.stage_remote_manifest(UID,"alice",&scope,"remote",None,"remote-stage",hash,raw,
+        104,true,physical_limits()).await.map_err(|_|StoreError::ExtensionTransition)?;
+    assert_eq!(result.as_slice(),raw);
+    assert!(db.remote_installation_head(UID,"alice",&scope,"remote").await
+        .map_err(|_|StoreError::ExtensionTransition)?.is_none());
+    assert!(db.stage_remote_manifest(UID,"alice",&scope,"remote",None,"remote-stage",hash,raw,
+        105,false,physical_limits()).await.is_ok());
+    assert!(db.stage_remote_manifest(UID,"alice",&scope,"remote",None,"absent",hash,raw,
+        105,false,physical_limits()).await.is_err());
+    assert!(db.stage_remote_manifest(UID,"other",&scope,"remote",None,"remote-stage",hash,raw,
+        105,true,physical_limits()).await.is_err());
+    let object=CasObject{namespace:CasNamespace::Artifact,id:"remote-stage".into()};
+    db.tombstone_cas_reference(UID,&scope,&object,hash,106).await?;
+    assert!(db.stage_remote_manifest(UID,"alice",&scope,"remote",None,"remote-stage",hash,raw,
+        107,true,physical_limits()).await.is_err());
+    Ok(())
+}

@@ -423,3 +423,4 @@ mod tool_scope;
 
 // Rebuildable metadata cache, separate from the product state DB.
 pub mod marketplace_cache;
+pub mod remote_installation;

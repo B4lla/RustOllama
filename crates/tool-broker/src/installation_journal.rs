@@ -234,6 +234,15 @@ impl Plan {
         let request = journal_request(scope, self)?;
         require_review(&request, policy, approval, now)
     }
+    /// Match the exact catalog change before any physical stage.
+    pub fn matches_change(&self, scope:&Scope, change:&Change)->bool{
+        &self.scope==scope && &change.request().scope==scope
+            && self.change_fingerprint==change.request().fingerprint
+            && self.step.operation==change.operation()
+            && self.step.next.as_ref()==change.next()
+            && self.step.previous.as_ref().map(|v|&v.installed)==change.previous()
+            && self.entry.as_ref()==change.entry()
+    }
     pub fn step(&self) -> &JournalStep {
         &self.step
     }

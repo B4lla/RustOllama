@@ -50,3 +50,7 @@ F01 now resolves an exact active connector revision and activation under the own
 `ai-daemon lab-canonical-metadata <data> <global|workspace|project> <id> connector-manifest <installation> <revision> <activation>`
 
 Written tests cover codec and legacy rejection, scope, clock, disable/reactivate. Not built or executed. Next: reconcile durable installation orchestration, approval, physical CAS stage and F18 barrier; no mutation host imported yet.
+
+## F01 remote installation preparation and approved CAS staging
+
+Selectively ported #23 `469c2f26a540721ea169352018e5936c03e193cc` exact installation head and bounded previously activated history. Reuse F01 owner binding, no new schema. The daemon verifies prior/historical manifest bytes and derives the existing journal Plan; consumes two exact reviews before physical CAS staging. Rechecks canonical head and scope, never recreates tombstones or writes during rollback. New artifact staging does not publish an installation; the next operation requires live activation reviews and the F18 credential fence. The read-only CLI `connector-installation <owner> <installation>` exposes head/history only, not physical verification or credentials. Trusted in-process adapter is gated by credential-marketplace; no mutation IPC/CLI. Written regressions, no builds/tests/CI manual. The source #23 atomic activation transaction is deliberately deferred until its mandatory F18 barrier is connected.
