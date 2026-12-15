@@ -67,6 +67,8 @@ pub enum Operation{Install,Update,Rollback,Remove}
 pub struct Change{scope:Scope,epoch:Hash,revision:u64,op:Operation,previous:Option<Installed>,
     next:Option<Installed>,entry:Option<Entry>,request:Request}
 pub struct Review{approval:Approval,expires:u64}
+/// Trusted journal readback, not registry/cache input. History contains only previously activated versions.
+pub struct RemoteInstallation{pub head:crate::installation_journal::Head,pub entry:Entry,pub history:Vec<Installed>}
 pub struct AuthorizedRemote{change:Change,issued:u64,deadline:u64}
 impl AuthorizedRemote{
     pub fn change(&self)->&Change{&self.change}
@@ -253,6 +255,44 @@ impl Catalog{
     }
     pub fn installed(&self,scope:&Scope)->Result<Vec<Installed>,Error>{
         if scope!=&self.scope{return Err(Error::Denied);}Ok(self.installed.values().cloned().collect())
+    }
+    /// Restore only verified authoritative remote metadata into a fresh
+    /// manager/catalog. Offline cache cannot supply these records. Neither
+    /// trust nor account authorization is reconstructed; tools start Off.
+    pub fn restore_remote_installations(&mut self,scope:&Scope,expected:u64,manager:&mut ConnectorManager,
+        records:Vec<RemoteInstallation>,now:u64,host_authorized:bool)->Result<u64,Error>{
+        self.check(scope,expected,now)?;
+        if !host_authorized||manager.scope()!=scope||!self.installed.is_empty()||!self.history.is_empty()
+            ||manager.installed().next().is_some()||records.len()>MAX_INSTALLS{return Err(Error::Denied);}
+        let mut installed=BTreeMap::new();
+        let mut history=BTreeMap::new();
+        let mut entries=self.entries.clone();
+        let mut manifests=Vec::new();
+        for r in records{
+            let h=&r.head;
+            let v=h.active.as_ref().ok_or(Error::Invalid)?;
+            if h.retired||h.revision==0||h.activation==0||v.revision==0||v.revision>h.revision
+                ||h.installation!=r.entry.key.id||v.installed.key!=r.entry.key
+                ||v.installed.manifest!=r.entry.manifest_sha256||v.installed.digest!=entry_digest(&r.entry)?
+                ||r.entry.channel!=Channel::RemoteHttp||r.history.len()>16{return Err(Error::Invalid);}
+            if installed.insert(h.installation.clone(),v.installed.clone()).is_some(){return Err(Error::Duplicate);}
+            let mut seen=BTreeSet::new();
+            for old in &r.history{
+                if old.key.id!=h.installation||!part(&old.key.version)||old.digest==[0;32]||old.manifest==[0;32]
+                    ||old==&v.installed||!seen.insert(old.key.clone()){return Err(Error::Invalid);}
+            }
+            history.insert(h.installation.clone(),r.history);
+            manifests.push(Manifest{connector:h.installation.clone(),version:r.entry.key.version.clone(),
+                manifest_sha256:r.entry.manifest_sha256,transport:Transport::RemoteHttp});
+            // Only fill missing cards; never replace a newer registry
+            // observation or infer review/trust from installed bytes.
+            entries.entry(r.entry.key.clone()).or_insert((r.entry,v.installed.digest,Trust::Unverified));
+        }
+        if entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+        let next=self.next()?;
+        manager.restore_remote_manifests(manifests).map_err(|_|Error::Manager)?;
+        self.installed=installed;self.history=history;self.entries=entries;
+        self.revision=next;self.observed=now;Ok(next)
     }
     /// Prepare a metadata install/update/rollback/removal. Unreviewed entries
     /// never install; local stdio additionally needs signature attestation,
