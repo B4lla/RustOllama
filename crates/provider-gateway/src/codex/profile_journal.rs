@@ -1571,6 +1571,40 @@ impl Journal {
         Ok(())
     }
 
+    /// Prove that this is a genuinely new native opening, including the
+    /// exact destination of a published no-transfer account switch. An
+    /// arbitrary Handoff/Fork/Move is not a switch proof.
+    pub fn review_fresh_opening(
+        &self,store:&mut impl AnchorStore,segment:&Segment,profile_generation:u64,
+    )->Result<(),Error>{
+        self.require_published(store)?;
+        let stamp=Stamp::from_segment(segment).ok_or(Error::Review)?;
+        let key=Key::from(&segment.thread.binding().selection().account);
+        let profile=self.state.profiles.get(&key).ok_or(Error::State)?;
+        if profile.generation!=profile_generation
+            ||self.state.switches.contains_key(&stamp.thread)
+            ||self.state.checkpoints.keys().any(|(_,t)|t==&stamp.thread){
+            return Err(Error::Stale);
+        }
+        match segment.thread.origin(){
+            crate::ThreadOrigin::New if segment.generation==1=>{
+                if self.state.switches.values().any(|r|r.destination.thread==stamp.thread){
+                    return Err(Error::Stale);
+                }
+            }
+            crate::ThreadOrigin::Handoff{previous,review}=>{
+                let saved=self.state.switches.get(previous.as_str()).ok_or(Error::Review)?;
+                if saved.evidence!=review.as_str()||saved.target_key!=key
+                    ||saved.target_generation!=profile_generation||saved.destination!=stamp
+                    ||saved.source.generation.checked_add(1)!=Some(segment.generation){
+                    return Err(Error::Stale);
+                }
+            }
+            _=>return Err(Error::Review),
+        }
+        Ok(())
+    }
+
     /// Switch the current Codex conversation to a different explicit
     /// account, without copying any old native state or messages.
     /// Stage Book first, then append+publish; never expose the new segment
