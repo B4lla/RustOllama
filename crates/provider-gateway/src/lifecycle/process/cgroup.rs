@@ -176,6 +176,24 @@ impl Group {
     pub fn fingerprint(&self) -> Digest {
         self.fingerprint
     }
+
+    /// Compare the retained kernel group and pre-exec gate with the
+    /// principal's independently opened local boundary.
+    pub fn matches_local_boundary(
+        &self, path: &Path, device: u64, inode: u64,
+        gate: &Path, digest: Digest,
+    ) -> Result<(), Error> {
+        self.check_handles()?;
+        self.verify_gate()?;
+        let meta = self.directory.metadata().map_err(|_| Error::Io)?;
+        if self.path != path || meta.dev() != device || meta.ino() != inode
+            || self.gate.as_ref().is_none_or(|g| g.executable != gate || g.digest != digest)
+        {
+            return Err(Error::Review);
+        }
+        Ok(())
+    }
+
     /// Opt in to the reviewed Linux pre-provider-exec gate. Only this
     /// launcher runs before attachment; it never forks or reads RPC input.
     pub fn with_gate(mut self, review: GateReview) -> Result<Self, Error> {
