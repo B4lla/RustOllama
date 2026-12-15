@@ -1,0 +1,155 @@
+//! Trusted foreground consumer of the existing connector custody journal.
+//! No new store, automatic login, token export or IPC endpoint. The caller
+//! must hold the OS principal and account fence throughout the operation.
+use crate::operational_policy::Effective;
+use ai_persistence::{Instance,connector_vault_journal as store};
+use ai_tool_broker::{
+    Action, Approval, Decision, Request,
+    connector_oauth::{Binding, Metadata, custody::{Book,View}, vault::{self,Plan,Reference,Vault}},
+    connectors::ConnectorManager,
+};
+
+#[derive(Debug)]
+pub enum Error { Denied, Expired, Journal(store::Error), Vault(vault::Error), Reconcile }
+
+/// Reference retention is a private metadata obligation, not a second
+/// credential store. The host must persist the exact opaque reference and
+/// binding before OS effects so a pending locator can be recovered.
+pub trait Authority {
+    fn current(&mut self, binding:&Binding, settings_revision:u64)->Option<u64>;
+    fn approve(&mut self,request:&Request,description:&str,deadline:u64)->Result<Approval,Error>;
+    fn retain_reference(&mut self,binding:&Binding,reference:Reference)->Result<(),Error>;
+}
+
+struct Clock { last:u64, deadline:u64, blocked:bool }
+impl Clock {
+    fn sample(&mut self,authority:&mut impl Authority,binding:&Binding,revision:u64)->Result<u64,Error>{
+        if self.blocked{return Err(Error::Expired);}
+        match authority.current(binding,revision).filter(|n|*n>0&&*n>=self.last&&*n<self.deadline){
+            Some(n)=>{self.last=n;Ok(n)}
+            None=>{self.blocked=true;Err(Error::Expired)}
+        }
+    }
+}
+
+fn intent(i:vault::JournalIntent)->store::Intent{
+    store::Intent{slot:i.slot,locator:i.locator,record:i.record,request:i.request,
+        operation:match i.operation{
+            vault::Operation::Park=>store::Operation::Park,
+            vault::Operation::Take=>store::Operation::Take,
+            vault::Operation::Erase=>store::Operation::Erase,
+        },issued_ms:i.issued_ms,deadline_ms:i.deadline_ms,token_expires_ms:i.token_expires_ms}
+}
+
+pub struct Context<'a,A>{
+    db:&'a mut Instance,
+    uid:u32,
+    binding:&'a Binding,
+    effective:&'a Effective,
+    authority:&'a mut A,
+    clock:Clock,
+}
+impl<'a,A:Authority> Context<'a,A>{
+    pub async fn new(db:&'a mut Instance,uid:u32,binding:&'a Binding,effective:&'a Effective,
+        authority:&'a mut A,deadline:u64)->Result<Self,Error>{
+        if binding.scope.conversation.is_none()||!effective.restrictions.credential_operations{
+            return Err(Error::Denied);
+        }
+        let mut ctx=Self{db,uid,binding,effective,authority,clock:Clock{last:0,deadline,blocked:false}};
+        ctx.current().await?;
+        Ok(ctx)
+    }
+    async fn current(&mut self)->Result<u64,Error>{
+        self.clock.sample(self.authority,self.binding,self.effective.revision)?;
+        let saved=self.db.operational_settings_for_owner(self.uid,self.binding.scope.owner.as_str())
+            .await.map_err(|_|Error::Denied)?;
+        if saved.revision!=self.effective.revision{
+            self.clock.blocked=true;return Err(Error::Denied);
+        }
+        self.clock.sample(self.authority,self.binding,self.effective.revision)
+    }
+    async fn authorize(&mut self,plan:Plan,expected:u64,description:&str)
+        ->Result<(vault::Permit,store::Fence,u64),Error>{
+        let i=intent(plan.journal_intent());
+        let deadline=self.clock.deadline.min(i.deadline_ms);
+        let now=self.current().await?;
+        if now>=deadline||plan.request().scope!=self.binding.scope
+            ||plan.request().action!=Action::Credential
+            ||self.effective.policy.decide(plan.request())!=Decision::Ask{
+            return Err(Error::Denied);
+        }
+        let approval=self.authority.approve(plan.request(),description,deadline)?;
+        if approval.expires_ms()<deadline{return Err(Error::Expired);}
+        let now=self.current().await?;
+        if now>=deadline{return Err(Error::Expired);}
+        // A crash before the pending row leaves only an inert reference.
+        // Never allow an OS effect without its exact persisted journal row.
+        self.authority.retain_reference(self.binding,plan.reference())?;
+        let now=self.current().await?;
+        if now>=deadline{return Err(Error::Expired);}
+        let fence=self.db.begin_vault_custody(self.uid,i,expected,now,true).await.map_err(Error::Journal)?;
+        let dispatch=async{
+            let now=self.current().await?;
+            if !self.db.vault_fence_live(self.uid,&fence,&i,now,true).await.map_err(Error::Journal)?{
+                return Err(Error::Reconcile);
+            }
+            let now=self.current().await?;
+            if now>=deadline{return Err(Error::Expired);}
+            let permit=plan.authorize_journaled(&self.effective.policy,approval,self.binding,now,
+                |live|intent(*live)==i).map_err(Error::Vault)?;
+            Ok((permit,now))
+        }.await;
+        match dispatch{
+            Ok((permit,now))=>Ok((permit,fence,now)),
+            Err(_)=>{
+                self.db.settle_vault_custody(self.uid,fence,store::Outcome::Unknown,self.clock.last,true)
+                    .await.map_err(Error::Journal)?;
+                Err(Error::Reconcile)
+            }
+        }
+    }
+    async fn settle(&mut self,fence:store::Fence,ack:bool,expected:store::State)->Result<u64,Error>{
+        let now=self.current().await;
+        let outcome=if ack&&now.is_ok(){store::Outcome::Acknowledged}else{store::Outcome::Unknown};
+        let at=now.unwrap_or(self.clock.last);
+        let state=self.db.settle_vault_custody(self.uid,fence,outcome,at,true).await.map_err(Error::Journal)?;
+        if state!=expected{return Err(Error::Reconcile);}
+        self.current().await
+    }
+
+    /// Withdraw exposure before the OS write. The reference is not
+    /// published as parked until the write and journal both acknowledge.
+    pub async fn park(&mut self,manager:&mut ConnectorManager,book:&mut Book,vault:&mut Vault)
+        ->Result<Reference,Error>{
+        let now=self.current().await?;
+        let plan=book.preview_park(manager,self.binding,now,true).map_err(Error::Vault)?;
+        let (permit,fence,at)=self.authorize(plan,0,"Store the reviewed account in the private OS credential store").await?;
+        let result=book.stage_park(manager,self.binding,vault,permit,at);
+        let now=self.settle(fence,result.is_ok(),store::State::Parked).await?;
+        book.finish_staged_park(manager,self.binding,result.map_err(Error::Vault)?,now,true).map_err(Error::Vault)
+    }
+
+    /// The restored credential stays in an opaque staged value until the
+    /// durable locator is Retired. Cancellation cannot publish it early.
+    pub async fn resume(&mut self,manager:&mut ConnectorManager,book:&mut Book,vault:&mut Vault,
+        metadata:&Metadata,reference:Reference,expected:u64)->Result<View,Error>{
+        let now=self.current().await?;
+        let plan=Plan::take(self.binding,metadata,reference,now,true).map_err(Error::Vault)?;
+        let (permit,fence,at)=self.authorize(plan,expected,"Resume the exact reviewed parked account").await?;
+        let result=book.stage_resume_parked(manager,self.binding,metadata,vault,permit,at);
+        let now=self.settle(fence,result.is_ok(),store::State::Retired).await?;
+        book.finish_staged_resume(manager,self.binding,result.map_err(Error::Vault)?,now,true).map_err(Error::Vault)
+    }
+
+    /// Explicit local erasure of a parked or quarantined locator. Never
+    /// equate an OS deletion with revocation at the remote issuer.
+    pub async fn erase(&mut self,manager:&mut ConnectorManager,book:&mut Book,vault:&mut Vault,
+        reference:Reference,expected:u64)->Result<(),Error>{
+        let now=self.current().await?;
+        let plan=Plan::erase(self.binding,reference,now,true).map_err(Error::Vault)?;
+        let (permit,fence,at)=self.authorize(plan,expected,"Erase the exact reviewed local account reference").await?;
+        let result=book.stage_erase(manager,self.binding,vault,permit,at);
+        let now=self.settle(fence,result.is_ok(),store::State::Retired).await?;
+        book.finish_staged_erase(manager,self.binding,result.map_err(Error::Vault)?,now,true).map_err(Error::Vault)
+    }
+}
