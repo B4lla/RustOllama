@@ -22,12 +22,15 @@ pub enum Error {
     Host(host::Error),
     Directory,
     Denied,
+    CodexJournal(ai_provider_gateway::codex::profile_journal::Error),
 }
 /// Keep the exact originating instance and broker together across startup
 /// and recovery. No second database open or synthetic credential backend.
 pub struct ProductCredentials {
     state: Started<LinuxStore>,
     instance: Arc<Instance>,
+    installation: Hash,
+    witness_collection: String,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
@@ -117,7 +120,7 @@ impl ProductCredentials {
                 .await
         }
         .map_err(Error::Startup)?;
-        Ok(Self { state, instance })
+        Ok(Self { state, instance, installation, witness_collection: witness_collection.to_owned() })
     }
     pub fn recovery_required(&self) -> bool {
         matches!(&self.state, Started::Recovery(_))
@@ -167,7 +170,7 @@ impl ProductCredentials {
     /// durable recovery protocol. A successful result remains suspended.
     /// Approval must come from independent physical recovery review.
     pub async fn reconcile(self, approval: recovery::Approval) -> Result<Self, Error> {
-        let Self { state, instance } = self;
+        let Self { state, instance, installation, witness_collection } = self;
         let Started::Recovery(session) = state else {
             return Err(Error::Denied);
         };
@@ -179,6 +182,8 @@ impl ProductCredentials {
         Ok(Self {
             state: Started::Suspended(broker),
             instance,
+            installation,
+            witness_collection,
         })
     }
     /// One complete foreground cycle. Recovery has no maintenance mutation;
@@ -255,6 +260,114 @@ impl ProductCredentials {
             }
             _ => Err(Error::Denied),
         }
+    }
+}
+/// Locked native journal plus its independent OS witness. The private
+/// owner reference prevents use with another product installation/lease.
+pub struct ProductCodexJournal {
+    journal: ai_provider_gateway::codex::profile_journal::Journal,
+    anchor: ai_provider_gateway::credential_vault::linux_store::LinuxCodexAnchor,
+    instance: Arc<Instance>,
+    path: std::path::PathBuf,
+    uid: u32,
+}
+fn codex_journal_id(installation: Hash, owner: &ai_domain::OwnerId) -> Hash {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"rustollama.product.codex.journal.v1");
+    h.update(installation);
+    let name = owner.as_str().as_bytes();
+    h.update((name.len() as u64).to_be_bytes());
+    h.update(name);
+    h.finalize().into()
+}
+impl ProductCodexJournal {
+    fn check(&mut self, instance: &Arc<Instance>) -> Result<(), Error> {
+        if !Arc::ptr_eq(&self.instance, instance) { return Err(Error::Denied); }
+        self.journal.check_private_path(&self.path, self.uid).map_err(Error::CodexJournal)?;
+        self.journal.require_published(&mut self.anchor).map_err(Error::CodexJournal)?;
+        Ok(())
+    }
+}
+impl ProductCredentials {
+    /// Explicit new journal only. Existing journal/witness mismatches are
+    /// recovery cases, never permission to recreate an authority.
+    pub async fn initialize_codex_journal(&mut self, confirmed: bool) -> Result<(), Error> {
+        if !confirmed || self.recovery_required() || self.summary().available
+            || self.summary().dispatch_held != Some(false) { return Err(Error::Denied); }
+        let _journal = self.open_codex_journal_inner(true).await?;
+        Ok(())
+    }
+    pub async fn open_codex_journal(&mut self) -> Result<ProductCodexJournal, Error> {
+        self.open_codex_journal_inner(false).await
+    }
+    async fn open_codex_journal_inner(&mut self, create: bool) -> Result<ProductCodexJournal, Error> {
+        use ai_provider_gateway::{codex::profile_journal::Journal,
+            credential_vault::linux_store::LinuxCodexAnchor};
+        if self.recovery_required() || self.summary().dispatch_held != Some(false) {
+            return Err(Error::Denied);
+        }
+        self.maintain_once().await?;
+        let result = async {
+            let uid = linux::local_uid().map_err(|_| Error::Denied)?;
+            let owner = self.instance.local_owner_id(uid).await.map_err(Error::Store)?
+                .ok_or(Error::Denied)?;
+            let dir = linux::checked_directory(self.instance.instance_directory())
+                .map_err(|_| Error::Directory)?;
+            let path = dir.join("codex-profile-journal-v1.jsonl");
+            let id = codex_journal_id(self.installation, &owner);
+            let mut anchor = LinuxCodexAnchor::open(&owner, self.installation, id,
+                &self.witness_collection, true).map_err(Error::CodexJournal)?;
+            let journal = if create {
+                if self.summary().available || !anchor.absent().map_err(Error::CodexJournal)? {
+                    return Err(Error::Denied);
+                }
+                // Refuse existing paths, including dangling aliases.
+                match std::fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(Error::Denied),
+                }
+                let journal = Journal::create(&path, id).map_err(Error::CodexJournal)?;
+                journal.check_private_path(&path, uid).map_err(Error::CodexJournal)?;
+                std::fs::File::open(&dir).and_then(|f| f.sync_all()).map_err(|_| Error::Directory)?;
+                anchor.provision(journal.anchor().map_err(Error::CodexJournal)?)
+                    .map_err(Error::CodexJournal)?;
+                journal
+            } else {
+                Journal::open(&path, id).map_err(Error::CodexJournal)?
+            };
+            let mut opened = ProductCodexJournal { journal, anchor, instance: Arc::clone(&self.instance), path, uid };
+            opened.check(&self.instance)?;
+            Ok(opened)
+        }.await;
+        if result.is_err() { let _ = self.suspend().await; }
+        let maintained = self.maintain_once().await;
+        match (result, maintained) {
+            (Ok(journal), Ok(())) => Ok(journal),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    /// The concrete product path uses the protected journal and its OS
+    /// witness instead of accepting a caller-provided anchor store.
+    pub async fn launch_codex_anchored<'a, H>(
+        &'a mut self,
+        journal: &'a mut ProductCodexJournal,
+        prepared: ai_provider_gateway::lifecycle::process::onboarding::Prepared,
+        scope: ai_provider_gateway::Scope,
+        decoder: &ai_provider_gateway::codex::wire_v2::Decoder,
+        authority: &'a mut H,
+        group: ai_provider_gateway::lifecycle::process::cgroup::Group,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+        clock: impl FnMut() -> u64,
+    ) -> Result<ProductCodexLogin<'a, H, ai_provider_gateway::credential_vault::linux_store::LinuxCodexAnchor>, crate::provider_auth_launcher::Error>
+    where H: ai_provider_gateway::lifecycle::process::onboarding::Host {
+        if journal.check(&self.instance).is_err() {
+            let _ = self.suspend().await;
+            return Err(crate::provider_auth_launcher::Error::Denied);
+        }
+        self.launch_codex(prepared, scope, &mut journal.journal, &mut journal.anchor,
+            decoder, authority, group, terminal, clock).await
     }
 }
 /// Foreground native login retains both the hosted endpoint and the exact
