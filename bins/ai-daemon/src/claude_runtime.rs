@@ -320,6 +320,11 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
             queue,
         })
     }
+    /// Immutable local identity of this registered owner, never a native
+    /// thread ID or a claim that the provider is currently logged in.
+    pub(crate) fn registered_identity(&self)->(&ai_domain::SessionId,&str,&ai_domain::ConversationId){
+        (self.owner.logical_session(),self.owner.account_id(),self.owner.logical_conversation())
+    }
     pub(crate) fn review_feed(&self)->Result<(claude_observations::ReviewPublisher,claude_observations::ReviewFeed),Error>{
         Ok(self.owner.review_feed()?)
     }
