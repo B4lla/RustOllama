@@ -188,6 +188,8 @@ pub struct Output { pub value: Value, pub tool_error: bool }
 
 pub(crate) fn decode(raw: &[u8], id: u64, modern: bool) -> Result<Output, Error> {
     if raw.is_empty() || raw.len() > RESULT_CAP { return Err(Error::Capacity); }
+    let text = std::str::from_utf8(raw).map_err(|_| Error::Invalid)?;
+    crate::schema::parse(text).map_err(|_| Error::Invalid)?;
     let envelope: Envelope = serde_json::from_slice(raw).map_err(|_| Error::Invalid)?;
     if envelope.jsonrpc != "2.0" || envelope.id != id || envelope.method.is_some()
         || envelope.result.is_some() == envelope.error.is_some() {

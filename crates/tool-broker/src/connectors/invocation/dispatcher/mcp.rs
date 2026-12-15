@@ -6,6 +6,8 @@ pub use output::{FieldKind, FieldRule};
 mod output;
 pub mod router;
 pub mod service;
+#[cfg(feature = "mcp-authorized-http-lab")]
+pub mod remote;
 #[cfg(feature = "mcp-stdio-lab")]
 pub mod stdio;
 use crate::{connectors::Binding, toolset::ToolKey};
