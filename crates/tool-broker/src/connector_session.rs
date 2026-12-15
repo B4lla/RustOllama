@@ -362,10 +362,10 @@ where
     loop {
         let now = time.now(host)?;
         let page = session.next(target, now).map_err(Error::Legacy)?;
-        let step = ask(
+        let step = legacy_ask(
             host, policy, page.request(),
             &format!("Review MCP {:?} ({}) for {}", page.step(), version.as_str(), page.endpoint()),
-            deadline,
+            &mut time,
         )?;
         let now = time.now(host)?;
         let dns = http::legacy_dns(remote, &page, target, token, now).map_err(Error::Http)?;
@@ -378,10 +378,10 @@ where
         let now = time.now(host)?;
         let post = http::legacy_post(remote, &page, target, token, now, &answers, selected)
             .map_err(Error::Http)?;
-        let approval = ask(
+        let approval = legacy_ask(
             host, policy, &post,
             &format!("POST reviewed MCP {:?} to {} via {selected}:443", page.step(), page.endpoint()),
-            deadline,
+            &mut time,
         )?;
         let remaining = time.remaining(host)?;
         let done = tokio::time::timeout(
@@ -405,6 +405,24 @@ fn legacy_clock(now: u64, deadline: u64, maximum: u64) -> Result<DiscoveryClock>
     Ok(DiscoveryClock { last: now, deadline, blocked: false })
 }
 
+// Use the same monotonic clock for approval, DNS and transport. A host
+// clock rollback during consent cannot become valid again later.
+fn legacy_ask(
+    host: &mut impl Host,
+    policy: &Policy,
+    request: &Request,
+    description: &str,
+    time: &mut DiscoveryClock,
+) -> Result<Approval> {
+    time.now(host)?;
+    if policy.decide(request) != Decision::Ask {
+        return Err(Error::Denied);
+    }
+    let approval = host.approve(request, description, time.deadline)?;
+    time.now(host)?;
+    Ok(approval)
+}
+
 async fn legacy_resolve<H, C, F>(
     host: &mut H,
     policy: &Policy,
@@ -419,7 +437,7 @@ where
     F: FnMut() -> C,
 {
     time.now(host)?;
-    let approval = ask(host, policy, dns.request(), description, time.deadline)?;
+    let approval = legacy_ask(host, policy, dns.request(), description, time)?;
     let now = time.now(host)?;
     let authorized = policy.authorize(dns.request(), Some(approval), now)
         .map_err(|_| Error::Denied)?;
@@ -464,10 +482,10 @@ where
     let Some(plan) = completed.prepare_close(target, now, true).map_err(Error::Legacy)? else {
         return Ok(None);
     };
-    let approval = ask(
+    let approval = legacy_ask(
         host, policy, plan.request(),
         &format!("Close the exact reviewed MCP session for {}", target.endpoint),
-        deadline,
+        &mut time,
     )?;
     let now = time.now(host)?;
     let attempt = plan.authorize(target, policy, approval, now).map_err(Error::Legacy)?;
@@ -485,10 +503,10 @@ where
     let now = time.now(host)?;
     let delete = http::session_close::plan_delete(remote, &attempt, binding, token, now, &answers, selected)
         .map_err(Error::Http)?;
-    let approval = ask(
+    let approval = legacy_ask(
         host, policy, delete.request(),
         &format!("DELETE exact MCP session at {} via {selected}:443", target.endpoint),
-        deadline,
+        &mut time,
     )?;
     drop(delete);
     let remaining = time.remaining(host)?;
