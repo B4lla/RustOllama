@@ -479,6 +479,10 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
     pub(crate) fn logical_conversation(&self)->&ai_domain::ConversationId{
         self.binding.conversation()
     }
+    pub(crate) fn review_feed(&self)->Result<(claude_observations::ReviewPublisher,claude_observations::ReviewFeed),Error>{
+        if self.stopping(){return Err(Error::Unresolved);}
+        claude_observations::review_feed(self.binding.session(),self.binding.pin()).map_err(Error::Observation)
+    }
     pub(crate) fn account_id(&self) -> &str {
         self.binding.pin().verified().account.key.account.as_str()
     }
@@ -608,20 +612,29 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
         }
         let before = self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
         let attempt = self.inner.endpoint.owner_attempt().cloned();
-        let pin = self.binding.pin();
-        let request = claude_observations::Request {
-            session: self.binding.session(),
-            pin,
-            attempt: attempt.as_ref(),
+        // Observation sources never run under the shared credential
+        // mutex. A fresh review on the same budget follows the handoff.
+        drop(broker);
+        let batch=source.current(&claude_observations::Request{
+            session:self.binding.session(),pin:self.binding.pin(),attempt:attempt.as_ref(),
+        });
+        let remaining=AUTHORITY_BUDGET.checked_sub(start.elapsed()).ok_or(Error::AuthorityTimeout)?;
+        let mut broker=match tokio::time::timeout(remaining,shared.lock()).await{
+            Ok(b)=>b,Err(_)=>return Err(self.denied(Error::AuthorityTimeout)),
         };
-        let batch = source.current(&request).map_err(Error::Observation)?;
+        if let Err(e)=self.review(&mut *broker,start).await{
+            drop(broker);return Err(self.denied(e));
+        }
         let after = self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
         if !within_review_budget(before, after, start.elapsed())
             || self.inner.endpoint.owner_attempt() != attempt.as_ref()
         {
             return Err(Error::AuthorityTimeout);
         }
-        claude_observations::project(&request, batch, after).map_err(Error::Observation)
+        let request=claude_observations::Request{
+            session:self.binding.session(),pin:self.binding.pin(),attempt:attempt.as_ref(),
+        };
+        claude_observations::project(&request,batch.map_err(Error::Observation)?,after).map_err(Error::Observation)
     }
     pub async fn tick(&mut self) -> Result<worker::Progress, Error> {
         // Cleanup is intentionally independent of live credentials.
