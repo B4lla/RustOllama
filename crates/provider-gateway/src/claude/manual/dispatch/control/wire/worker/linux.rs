@@ -196,6 +196,15 @@ impl<H: Host, A: Authority, B: Admission> Endpoint<H, A, B> {
     pub fn quiescent(&self) -> bool {
         self.worker.quiescent()
     }
+    pub fn owner_status(&self) -> crate::claude::manual::dispatch::control::OwnerStatus {
+        self.worker.owner_status()
+    }
+    pub fn owner_attempt(&self) -> Option<&crate::claude::manual::AttemptId> {
+        self.worker.owner_attempt()
+    }
+    pub fn owner_now(&mut self) -> Result<u64, Error> {
+        self.worker.owner_now().map_err(Error::Worker)
+    }
     /// Only the trusted daemon owner may reconcile before accepting peers.
     pub fn recover(&mut self) -> Result<(), Error> {
         self.worker.recover().map_err(Error::Worker)
