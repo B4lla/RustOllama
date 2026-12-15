@@ -1,0 +1,293 @@
+//! Windows local profile management. A native host MUST supply real
+//! token/SID, ACL and durable-store verification. No Linux UID surrogate,
+//! implicit owner, environment-based identity, shell, or approval fallback.
+use super::{AccountKey,AccountId,Catalog,Error,ExternalReview,Journal,OwnerId,Profile,
+    ProfileStatus,ProviderId,canonical,external_review,checked_file,EXTERNAL,overlap,within};
+use super::super::{binary_sha256,status};
+use sha2::{Digest,Sha256};
+use std::{ffi::OsString,io::{self,IsTerminal},path::{Path,PathBuf},process::{Command,ExitStatus}};
+
+/// Trusted in-process OS implementation, not exposed to IPC. The caller must
+/// bind OwnerId to the actual Windows access token/SID and enforce protected
+/// ACLs on the store, its files and private profile directories. Verifying a
+/// path, user name, environment value or caller flag is insufficient.
+/// No concrete verifier is provided here; no default activation.
+pub trait Access{
+    fn owner(&mut self)->Result<OwnerId,Error>;
+    fn store(&mut self,root:&Path,owner:&OwnerId)->Result<(),Error>;
+    fn private_directory(&mut self,path:&Path,owner:&OwnerId)->Result<(),Error>;
+    /// Verify the actual trusted installation, including executable publisher
+    /// and protection from substitution, not merely the reviewed hash.
+    fn installation(&mut self,exe:&Path,system_root:&Path,git_bash:Option<&Path>)
+        ->Result<(),Error>;
+    /// Flush the external marker's directory entry durably. A no-op is
+    /// invalid: the shared Windows Journal cannot establish this itself.
+    fn flush_store(&mut self,root:&Path)->Result<(),Error>;
+    /// Genuine local explicit approval of exact review; no wire/automation.
+    fn confirm_run(&mut self,review:&Review)->Result<(),Error>;
+    /// Independently establish that all external sessions have ended and
+    /// obtain an explicit local release confirmation of this exact token.
+    fn confirm_release(&mut self,review:&ExternalReview)->Result<(),Error>;
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Mode{Open,ResumePicker}
+#[derive(Clone,PartialEq,Eq)]
+pub struct Runtime{
+    pub system_root:PathBuf,
+    pub git_bash:Option<PathBuf>,
+}
+/// Exact selected profile, native executable, cwd and bounded environment.
+/// Contains private local metadata only; not a credential or grant.
+#[derive(Clone,PartialEq,Eq)]
+pub struct Review{
+    account:AccountKey,exe:PathBuf,workspace:PathBuf,mode:Mode,runtime:Runtime,
+    env:Vec<(&'static str,OsString)>,sha256:[u8;32],token:String,
+}
+impl Review{
+    pub fn account(&self)->&AccountKey{&self.account}
+    pub fn executable(&self)->&Path{&self.exe}
+    pub fn workspace(&self)->&Path{&self.workspace}
+    pub fn mode(&self)->Mode{self.mode}
+    pub fn runtime(&self)->&Runtime{&self.runtime}
+    pub fn token(&self)->&str{&self.token}
+    pub fn executable_sha256(&self)->[u8;32]{self.sha256}
+    pub fn environment(&self)->&[(&'static str,OsString)]{&self.env}
+    fn command(&self)->Command{
+        let mut command=Command::new(&self.exe);
+        command.current_dir(&self.workspace).env_clear();
+        for (key,value) in &self.env{command.env(key,value);}
+        if self.mode==Mode::ResumePicker{command.arg("--resume");}
+        command
+    }
+}
+fn account(owner:&OwnerId,id:AccountId)->Result<AccountKey,Error>{
+    Ok(AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Identity)?,account:id})
+}
+fn store<A:Access>(access:&mut A,root:&Path,owner:&OwnerId)->Result<(),Error>{
+    if access.owner()?!=*owner{return Err(Error::Identity);}
+    access.store(root,owner)?;
+    if access.owner()?!=*owner{return Err(Error::Identity);}
+    Ok(())
+}
+fn private<A:Access>(access:&mut A,p:&Profile,owner:&OwnerId)->Result<(),Error>{
+    p.check()?;
+    for path in [&p.home,&p.config,&p.temp]{
+        access.private_directory(path,owner)?;
+    }
+    p.check()?;
+    Ok(())
+}
+fn token(review:&Review)->Result<String,Error>{
+    // Length-prefixed values avoid delimiter ambiguity. Exact environment
+    // and scope are bound in addition to the executable bytes.
+    fn field(h:&mut Sha256,value:&str){
+        h.update((value.len() as u64).to_le_bytes());h.update(value.as_bytes());
+    }
+    let mut h=Sha256::new();h.update(b"rustollama-claude-windows-external-v1");
+    field(&mut h,review.account.owner.as_str());field(&mut h,review.account.account.as_str());
+    for path in [&review.exe,&review.workspace]{
+        field(&mut h,path.to_str().ok_or(Error::Path)?);
+    }
+    h.update([match review.mode{Mode::Open=>0,Mode::ResumePicker=>1}]);
+    h.update(review.sha256);
+    for (key,value) in &review.env{
+        field(&mut h,key);field(&mut h,value.to_str().ok_or(Error::Path)?);
+    }
+    Ok(h.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""))
+}
+fn runtime_paths(runtime:&Runtime)->Result<(PathBuf,PathBuf,PathBuf,Option<PathBuf>),Error>{
+    let root=canonical(&runtime.system_root,false)?;
+    let system=canonical(&root.join("System32"),false)?;
+    let cmd=canonical(&system.join("cmd.exe"),true)?;
+    let bash=runtime.git_bash.as_ref().map(|p|canonical(p,true)).transpose()?;
+    if bash.as_ref().is_some_and(|p|!p.extension().and_then(|x|x.to_str()).is_some_and(|x|x.eq_ignore_ascii_case("exe"))){
+        return Err(Error::Path);
+    }
+    Ok((root,system,cmd,bash))
+}
+pub struct WindowsCatalog<A:Access>{catalog:Catalog,access:A}
+impl<A:Access> WindowsCatalog<A>{
+    /// Caller retains the application's exclusive instance lease, in
+    /// addition to the Journal held here. Access authenticates the real SID.
+    pub fn open(root:&Path,mut access:A)->Result<Self,Error>{
+        let root=canonical(root,false)?;
+        let owner=access.owner()?;
+        store(&mut access,&root,&owner)?;
+        let catalog=Catalog::open(Journal::open(&root).map_err(|_|Error::Busy)?,owner)?;
+        store(&mut access,&root,&catalog.owner)?;
+        Ok(Self{catalog,access})
+    }
+    fn check(&mut self)->Result<(),Error>{
+        store(&mut self.access,self.catalog.journal.root(),&self.catalog.owner)?;
+        self.catalog.ready()
+    }
+    fn profile(&mut self,id:AccountId)->Result<Profile,Error>{
+        self.check()?;
+        let key=account(&self.catalog.owner,id)?;
+        let p=self.catalog.profiles.select(&key)?.clone();
+        private(&mut self.access,&p,&self.catalog.owner)?;
+        self.check()?;
+        Ok(p)
+    }
+    pub fn status(&mut self)->Result<Vec<ProfileStatus>,Error>{
+        self.check()?;
+        let mut statuses=self.catalog.status()?;
+        for entry in &mut statuses{
+            if entry.paths_available{
+                entry.paths_available=self.profile(entry.account.account.clone()).is_ok();
+            }
+        }
+        self.check()?;
+        Ok(statuses)
+    }
+    /// Import existing private directories; provisioning and ACL assignment
+    /// belong to the authenticated native host, not generic mkdir.
+    pub fn register(&mut self,id:AccountId,home:&Path,config:&Path,temp:&Path)->Result<(),Error>{
+        self.check()?;
+        let p=Profile::new(account(&self.catalog.owner,id)?,home,config,temp)?;
+        private(&mut self.access,&p,&self.catalog.owner)?;
+        self.check()?;
+        self.catalog.register(p)?;
+        self.check()
+    }
+    /// Forget registration only. Missing native paths do not prevent removal.
+    pub fn remove(&mut self,id:AccountId)->Result<(),Error>{
+        self.check()?;
+        self.catalog.remove(&account(&self.catalog.owner,id)?)?;
+        self.check()
+    }
+    pub fn auth_report(&mut self,id:AccountId,raw:&[u8],exit:i32)->Result<status::Report,Error>{
+        let p=self.profile(id)?;
+        let report=self.catalog.inspect_auth_report(p.account(),raw,exit)?;
+        private(&mut self.access,&p,&self.catalog.owner)?;
+        self.check()?;
+        Ok(report)
+    }
+    pub fn preview(&mut self,id:AccountId,executable:&Path,workspace:&Path,mode:Mode,runtime:Runtime)
+        ->Result<Review,Error>{
+        let p=self.profile(id)?;
+        let (exe,workspace)=self.catalog.check_external_target(executable,workspace)?;
+        let (system_root,system32,cmd,git_bash)=runtime_paths(&runtime)?;
+        // Runtime paths must not resolve inside a workspace, catalog or
+        // another profile, including retired homes. Never inherit PATH.
+        for path in [&system_root,&system32,&cmd].into_iter().chain(git_bash.iter()){
+            if overlap(path,&workspace)||overlap(path,self.catalog.journal.root())||
+                self.catalog.profiles.values.iter().any(|p|overlap(path,&p.home))||
+                self.catalog.retired_homes.iter().any(|home|overlap(path,home)){
+                return Err(Error::Path);
+            }
+        }
+        self.access.installation(&exe,&system_root,git_bash.as_deref())?;
+        let roaming=canonical(&p.home.join("AppData").join("Roaming"),false)?;
+        let local=canonical(&p.home.join("AppData").join("Local"),false)?;
+        if !within(&roaming,&p.home)||!within(&local,&p.home)||overlap(&roaming,&local)||
+            [&roaming,&local].iter().any(|a|overlap(a,&p.config)||overlap(a,&p.temp)){
+            return Err(Error::Path);
+        }
+        for path in [&roaming,&local]{self.access.private_directory(path,&self.catalog.owner)?;}
+        let path=std::env::join_paths([&system32,&system_root]).map_err(|_|Error::Path)?;
+        let mut env=vec![
+            ("SystemRoot",system_root.as_os_str().to_owned()),("WINDIR",system_root.as_os_str().to_owned()),
+            ("ComSpec",cmd.into_os_string()),("PATH",path),
+            ("HOME",p.home.as_os_str().to_owned()),("USERPROFILE",p.home.as_os_str().to_owned()),
+            ("APPDATA",roaming.into_os_string()),("LOCALAPPDATA",local.into_os_string()),
+            ("CLAUDE_CONFIG_DIR",p.config.as_os_str().to_owned()),
+            ("TEMP",p.temp.as_os_str().to_owned()),("TMP",p.temp.as_os_str().to_owned()),
+        ];
+        if let Some(bash)=&git_bash{env.push(("CLAUDE_CODE_GIT_BASH_PATH",bash.as_os_str().to_owned()));}
+        let mut review=Review{account:p.account.clone(),sha256:binary_sha256(&exe)?,exe,workspace,mode,
+            runtime:Runtime{system_root,git_bash},env,token:String::new()};
+        review.token=token(&review)?;
+        private(&mut self.access,&p,&self.catalog.owner)?;
+        self.check()?;
+        Ok(review)
+    }
+    /// Explicit operator-only unmanaged foreground route. Must not be used
+    /// by model/scheduler/remote routes. No shell, capture, or auto-login.
+    /// The catalog lease stays held during the direct child's wait. The
+    /// persistent marker stays after exit, spawn error or wrapper death.
+    pub fn run_external(&mut self,review:&Review,confirmed:&str)->Result<ExitStatus,Error>{
+        if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
+            return Err(Error::Identity);
+        }
+        if confirmed!=review.token()||review.account.owner!=self.catalog.owner{return Err(Error::Identity);}
+        let current=self.preview(review.account.account.clone(),&review.exe,&review.workspace,review.mode,review.runtime.clone())?;
+        if &current!=review{return Err(Error::Uncertain);}
+        self.access.confirm_run(review)?;
+        let current=self.preview(review.account.account.clone(),&review.exe,&review.workspace,review.mode,review.runtime.clone())?;
+        if &current!=review{return Err(Error::Uncertain);}
+        self.catalog.write_external_fence()?;
+        let root=self.catalog.journal.root();
+        self.access.flush_store(root)?;
+        store(&mut self.access,root,&self.catalog.owner)?;
+        external_review(&self.catalog.journal,&self.catalog.owner)?;
+        if binary_sha256(&review.exe)?!=review.sha256{return Err(Error::Uncertain);}
+        // A shared Windows credential store is not isolated by environment
+        // variables. The user must verify identity and billing in Claude.
+        review.command().status().map_err(|_|Error::Io)
+    }
+}
+
+/// Separate recovery owner, never clears a marker on normal child exit.
+pub struct WindowsRecovery<A:Access>{journal:Journal,owner:OwnerId,access:A,review:ExternalReview}
+impl<A:Access> WindowsRecovery<A>{
+    pub fn inspect(root:&Path,mut access:A)->Result<Self,Error>{
+        let root=canonical(root,false)?;
+        let owner=access.owner()?;
+        store(&mut access,&root,&owner)?;
+        let journal=Journal::open(&root).map_err(|_|Error::Busy)?;
+        let review=external_review(&journal,&owner)?;
+        store(&mut access,&root,&owner)?;
+        Ok(Self{journal,owner,access,review})
+    }
+    pub fn review(&self)->&ExternalReview{&self.review}
+    pub fn release(mut self,confirmed:&str)->Result<WindowsCatalog<A>,Error>{
+        if confirmed!=self.review.token{return Err(Error::Identity);}
+        let root=self.journal.root();
+        store(&mut self.access,root,&self.owner)?;
+        self.access.confirm_release(&self.review)?;
+        if external_review(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
+        store(&mut self.access,root,&self.owner)?;
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        std::fs::remove_file(root.join(EXTERNAL)).map_err(|_|Error::Uncertain)?;
+        self.access.flush_store(root)?;
+        store(&mut self.access,root,&self.owner)?;
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        if checked_file(root,&root.join(EXTERNAL))?{return Err(Error::Uncertain);}
+        let catalog=Catalog::open(self.journal,self.owner)?;
+        Ok(WindowsCatalog{catalog,access:self.access})
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests{
+    use super::*;
+    fn review()->Review{
+        let owner=OwnerId::parse("owner").unwrap();
+        let account=account(&owner,AccountId::parse("first").unwrap()).unwrap();
+        let mut r=Review{account,exe:PathBuf::from(r"C:\install\claude.exe"),
+            workspace:PathBuf::from(r"C:\projects\first"),mode:Mode::Open,
+            runtime:Runtime{system_root:PathBuf::from(r"C:\Windows"),git_bash:None},
+            env:vec![("CLAUDE_CONFIG_DIR",r"C:\profiles\first\config".into())],
+            sha256:[1;32],token:String::new()};
+        r.token=token(&r).unwrap();r
+    }
+    #[test]
+    fn exact_review_binds_account_workspace_mode_environment_and_binary(){
+        let r=review();
+        let mut changed=r.clone();changed.account.account=AccountId::parse("second").unwrap();
+        assert_ne!(token(&changed).unwrap(),r.token);
+        changed=r.clone();changed.workspace=PathBuf::from(r"C:\projects\second");
+        assert_ne!(token(&changed).unwrap(),r.token);
+        changed=r.clone();changed.mode=Mode::ResumePicker;
+        assert_ne!(token(&changed).unwrap(),r.token);
+        assert_eq!(changed.command().get_args().collect::<Vec<_>>(),vec![std::ffi::OsStr::new("--resume")]);
+        changed=r.clone();changed.env[0].1=r"C:\profiles\second\config".into();
+        assert_ne!(token(&changed).unwrap(),r.token);
+        changed=r.clone();changed.sha256=[2;32];
+        assert_ne!(token(&changed).unwrap(),r.token);
+        assert_eq!(r.command().get_args().count(),0);
+    }
+}

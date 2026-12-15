@@ -208,10 +208,10 @@ impl StagingRecovery{
 /// marker blocks cooperative selection/mutation even if its wrapper dies.
 /// Removal requires an explicit local review of external process absence;
 /// no native release proof or authorization is created by this operation.
-#[cfg(target_os="linux")]
+#[cfg(any(target_os="linux",windows))]
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ExternalReview{pub token:String}
-#[cfg(target_os="linux")]
+#[cfg(any(target_os="linux",windows))]
 fn external_review(journal:&Journal,owner:&OwnerId)->Result<ExternalReview,Error>{
     available(journal)?;
     let root=journal.root();
@@ -386,10 +386,8 @@ impl Catalog{
     }
     /// Construct a human-only external CLI preview for one registered
     /// profile. No spawn, authorization, managed session or login effect.
-    #[cfg(target_os="linux")]
-    pub fn external_launch_preview(&self,key:&AccountKey,executable:&Path,workspace:&Path,
-        mode:super::external::Mode)->Result<super::external::Preview,Error>{
-        let paths=self.external_paths(key)?;
+    #[cfg(any(target_os="linux",windows))]
+    fn check_external_target(&self,executable:&Path,workspace:&Path)->Result<(PathBuf,PathBuf),Error>{
         let executable=canonical(executable,true)?;
         let workspace=canonical(workspace,false)?;
         if overlap(self.journal.root(),&workspace)||within(&executable,self.journal.root())||
@@ -398,6 +396,13 @@ impl Catalog{
             self.retired_homes.iter().any(|home|overlap(home,&workspace)||within(&executable,home)){
             return Err(Error::Path);
         }
+        Ok((executable,workspace))
+    }
+    #[cfg(target_os="linux")]
+    pub fn external_launch_preview(&self,key:&AccountKey,executable:&Path,workspace:&Path,
+        mode:super::external::Mode)->Result<super::external::Preview,Error>{
+        let paths=self.external_paths(key)?;
+        let (executable,workspace)=self.check_external_target(executable,workspace)?;
         let preview=super::external::Preview::new(paths,&executable,&workspace,mode)?;
         self.check_private_profile(key)?;
         Ok(preview)
@@ -408,6 +413,11 @@ impl Catalog{
     #[cfg(target_os="linux")]
     pub fn begin_external_run(&mut self,key:&AccountKey)->Result<(),Error>{
         self.check_private_profile(key)?;
+        self.write_external_fence()
+    }
+    #[cfg(any(target_os="linux",windows))]
+    fn write_external_fence(&mut self)->Result<(),Error>{
+        self.ready()?;
         let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|Error::Io)?;
         let result=(||{
             let root=self.journal.root();let path=root.join(EXTERNAL);
@@ -835,3 +845,7 @@ mod tests{
         assert!(root.join("first/temp").is_dir());
     }
 }
+
+/// Windows-specific local profile management and foreground CLI preparation.
+#[cfg(windows)]
+pub mod windows;
