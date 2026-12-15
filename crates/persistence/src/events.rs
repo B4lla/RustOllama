@@ -1,5 +1,6 @@
 use crate::{Instance, Result, StoreError};
-use ai_domain::{ConversationId, CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, SessionId, Version};
+use ai_domain::{ConversationId, CorrelationId, MessageId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, SessionId, Version};
+use sha2::{Digest, Sha256};
 use crate::history::{ImportMessage, MessageRole, MAX_MESSAGE_BYTES};
 
 fn integer(value: u64) -> Result<i64> { i64::try_from(value).map_err(|_| StoreError::IntegerRange) }
@@ -34,6 +35,16 @@ pub struct EventRecord { pub event: RunEvent }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryReport { pub interrupted: u64, pub unknown_maintenance_jobs: u64 }
 
+fn prompt_id(run: &RunId) -> Result<MessageId> {
+    let mut hash = Sha256::new();
+    hash.update(b"rust-ai/provider-user-message/v1");
+    hash.update(run.as_str().as_bytes());
+    MessageId::parse(&format!("prompt-{:x}", hash.finalize())).map_err(|_| StoreError::InvalidHistory)
+}
+struct ProviderPrompt<'a> {
+    conversation: &'a ConversationId,
+    text: &'a str,
+}
 struct ProviderCompletion<'a> {
     uid: u32,
     session: &'a SessionId,
@@ -45,13 +56,50 @@ impl Instance {
     /// Commit metadata and projection together. This is not the F06 state machine:
     /// only storage invariants are enforced here. Interrupted is recovery-only.
     pub async fn append_event(&self, event: &RunEvent) -> Result<()> {
-        self.append_event_inner(event, None, None).await
+        self.append_event_inner(event, None, None, None).await
     }
     /// Offline trusted caller: atomically create the first queued event and bind its session.
     /// UID must be obtained by the caller, never accepted as an IPC claim.
     pub async fn append_session_start(&mut self, uid: u32, session: &SessionId, event: &RunEvent) -> Result<()> {
         if event.sequence() != 1 || event.state() != RunState::Queued { return Err(StoreError::InvalidEvent); }
-        self.append_event_inner(event, Some((uid, session)), None).await
+        self.append_event_inner(event, Some((uid, session)), None, None).await
+    }
+
+    /// Commit the exact user message, queued event and session binding as
+    /// one unit BEFORE any grant or provider side effect. Run IDs are never
+    /// reused; a duplicate start is not a request to execute again.
+    pub async fn append_provider_start(&mut self, uid: u32, session: &SessionId,
+        conversation: &ConversationId, event: &RunEvent, text: &str,
+    ) -> Result<()> {
+        if event.sequence() != 1 || event.state() != RunState::Queued
+            || event.origin() != Origin::ExternalProvider || text.is_empty()
+            || text.len() > MAX_MESSAGE_BYTES || text.contains('\0') {
+            return Err(StoreError::InvalidEvent);
+        }
+        self.append_event_inner(event, Some((uid, session)), None,
+            Some(ProviderPrompt { conversation, text })).await
+    }
+
+    /// Check exact persisted prompt under the owner/run/session binding,
+    /// rather than trusting a replacement string supplied at dispatch.
+    pub async fn provider_prompt_matches(&self, uid: u32, owner: &OwnerId, run: &RunId,
+        session: &SessionId, conversation: &ConversationId, text: &str,
+    ) -> Result<bool> {
+        if text.is_empty() || text.len() > MAX_MESSAGE_BYTES || text.contains('\0') { return Ok(false); }
+        let id = prompt_id(run)?;
+        let ok: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM run r
+             JOIN run_session b ON b.owner_id=r.owner_id AND b.run_id=r.run_id
+             JOIN local_owner l ON l.owner_id=r.owner_id
+             JOIN conversation_session s ON s.owner_id=b.owner_id AND s.session_id=b.session_id
+             JOIN conversation c ON c.owner_id=s.owner_id AND c.conversation_id=s.conversation_id
+             JOIN conversation_message m ON m.owner_id=c.owner_id AND m.conversation_id=c.conversation_id
+             WHERE l.singleton=1 AND l.linux_uid=?1 AND r.owner_id=?2 AND r.run_id=?3
+             AND s.session_id=?4 AND s.conversation_id=?5 AND c.deleted_ms IS NULL AND s.closed_ms IS NULL
+             AND r.state='queued' AND r.last_seq=1 AND m.message_id=?6 AND m.role='user' AND m.body=?7)")
+            .bind(i64::from(uid)).bind(owner.as_str()).bind(run.as_str()).bind(session.as_str())
+            .bind(conversation.as_str()).bind(id.as_str()).bind(text).fetch_one(&self.pool).await?;
+        Ok(ok == 1)
     }
 
     /// Final broker receipt has already been accepted by the trusted local
@@ -80,10 +128,10 @@ impl Instance {
         }
         self.append_event_inner(event, None, Some(ProviderCompletion {
             uid, session, conversation, messages,
-        })).await
+        }), None).await
     }
     async fn append_event_inner(&self, event: &RunEvent, binding: Option<(u32, &SessionId)>,
-        completion: Option<ProviderCompletion<'_>>) -> Result<()> {
+        completion: Option<ProviderCompletion<'_>>, prompt: Option<ProviderPrompt<'_>>) -> Result<()> {
         if event.version() != Version::V1 || event.state() == RunState::Interrupted { return Err(StoreError::InvalidEvent); }
         let seq = integer(event.sequence())?;
         let created = integer(event.created_ms())?;
@@ -139,6 +187,23 @@ impl Instance {
         sqlx::query("INSERT INTO run_event(owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state) VALUES(?,?,?,?,1,0,?,?)")
             .bind(owner).bind(run).bind(seq).bind(timestamp).bind(origin_name(event.origin())).bind(state)
             .execute(&mut *tx).await?;
+        if let Some(prompt) = prompt {
+            let (uid, session) = binding.ok_or(StoreError::RunBinding)?;
+            let matched: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM run_session b
+                 JOIN conversation_session s ON s.owner_id=b.owner_id AND s.session_id=b.session_id
+                 JOIN conversation c ON c.owner_id=s.owner_id AND c.conversation_id=s.conversation_id
+                 WHERE b.owner_id=?1 AND b.run_id=?2 AND s.session_id=?3 AND s.conversation_id=?4
+                 AND s.closed_ms IS NULL AND c.deleted_ms IS NULL)")
+                .bind(owner).bind(run).bind(session.as_str()).bind(prompt.conversation.as_str())
+                .fetch_one(&mut *tx).await?;
+            if matched != 1 { return Err(StoreError::RunBinding); }
+            let id = prompt_id(event.run())?;
+            let saved: Option<i64> = sqlx::query_scalar(include_str!("../queries/append_conversation_message.sql"))
+                .bind(i64::from(uid)).bind(prompt.conversation.as_str()).bind(id.as_str())
+                .bind("user").bind(prompt.text).bind(timestamp).fetch_optional(&mut *tx).await?;
+            if saved.is_none() { return Err(StoreError::HistoryUnavailable); }
+        }
         if let Some(c) = completion {
             for message in c.messages {
                 let seq: Option<i64> = sqlx::query_scalar(include_str!("../queries/append_conversation_message.sql"))

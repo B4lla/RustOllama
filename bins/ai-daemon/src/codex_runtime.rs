@@ -1,15 +1,19 @@
 //! F01-owned Codex startup. All state and the actual OS witness remain
 //! under one authenticated principal's Instance lease. No direct IPC
 //! construction, no automatic provisioning or enabling after restart.
-use ai_domain::{EvidenceId, OwnerId};
+use ai_domain::{CorrelationId, EvidenceId, OwnerId, Origin, RunEvent, RunEventInput, RunState, SessionId, Version};
 use ai_persistence::{Instance, StoreError};
 use ai_provider_gateway::{
-    codex::{account_registry::{self, PrivateOwnerProtection, Registry}, anchor_store::Protection,
-        profile_journal::{self, Journal}, protected_anchor::ProtectedAnchor},
-    credential_broker::{anchor::{Kind, Store}, host::{self, Clock, Service},
+    codex::{account_registry::{self, PrivateOwnerProtection, Registry, Platform, CleanupAuthority},
+        checkpoint::{Anchor, RestoreReview}, profile_journal::{self, Journal, SelectionReview, ManualSwitchReview, RemovalReview},
+        protected_anchor::ProtectedAnchor, wire_v2::{self, journal_host, startup as wire_startup}},
+    AccountKey, Negotiated,
+    credential_broker::{anchor::{Kind, Store}, host::{self, Clock, Service, codex_runner,
+        codex_accounts::{AccountEntry, enrollment}},
         startup::{self, Configuration, Lease, LeasedStore, Started}},
     credential_vault::{BackendError, OsStore},
-    lifecycle::{self, Pool, Limits, sessions::Book},
+    lifecycle::{self, Pool, Limits, sessions::{Book, Segment},
+        process::{admission, retirement, turn_driver, logout, cgroup}},
 };
 use sha2::{Digest, Sha256};
 use std::{fs, path::{Path, PathBuf}, sync::Arc};
@@ -21,7 +25,8 @@ pub enum Error {
     Storage(StoreError), SchemaPending, Principal, Path, Entropy,
     Profile(profile_journal::Error), Registry(lifecycle::process::Error),
     Startup(startup::Error), Broker(host::Error), Lifecycle(lifecycle::Error),
-    Sessions(lifecycle::sessions::Error), RecoveryRequired,
+    Sessions(lifecycle::Error), RecoveryRequired,
+    Accounts(crate::codex_accounts::Error), Driver(crate::codex_driver::Error),
 }
 impl From<StoreError> for Error { fn from(e: StoreError) -> Self { Self::Storage(e) } }
 impl From<profile_journal::Error> for Error { fn from(e: profile_journal::Error) -> Self { Self::Profile(e) } }
@@ -182,6 +187,9 @@ impl<B: OsStore> Runtime<B> {
             || self.journal.require_published(&mut self.profile_anchor)? != anchor {
             return Err(Error::RecoveryRequired);
         }
+        // F01 recovery updates interrupted runs only after physical absence
+        // has been independently reviewed; queued prompts are never replayed.
+        self.db.recover_interrupted(after).await?;
         self.service.lock().await.set_available(after, true, true).await?;
         Ok(())
     }
@@ -197,6 +205,130 @@ impl<B: OsStore> Runtime<B> {
             &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await?;
         accounts.page(&mut self.registry, after, limit).await
     }
+    async fn principal(&self) -> Result<(), Error> {
+        if local_uid()? != self.uid || !self.db.local_owner_matches(self.uid, &self.owner).await? {
+            return Err(Error::Principal);
+        }
+        self.journal.review_file(&self.profile_path, &mut PrivateOwnerProtection::new(self.uid))?;
+        Ok(())
+    }
+
+    pub async fn enroll<H: Platform>(&mut self, clock: &impl Clock, request: enrollment::Request,
+        decoder: &wire_v2::Decoder, platform: &mut H, cancel: &tokio::sync::watch::Receiver<bool>,
+        progress: &tokio::sync::watch::Sender<enrollment::Progress>,
+    ) -> Result<AccountEntry, Error> {
+        self.principal().await?;
+        let mut broker = self.service.lock().await;
+        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
+            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
+        accounts.enroll(clock, &mut self.registry, request, decoder, platform, cancel, progress)
+            .await.map_err(Error::Accounts)
+    }
+    pub async fn switch(&mut self, clock: &impl Clock, review: &ManualSwitchReview,
+        negotiated: &Negotiated) -> Result<Anchor, Error> {
+        self.principal().await?;
+        let mut broker = self.service.lock().await;
+        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
+            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
+        accounts.switch(&mut self.book, clock, &mut self.registry, review, negotiated).await.map_err(Error::Accounts)
+    }
+    pub async fn revoke_idle(&mut self, clock: &impl Clock, account: &AccountKey, generation: u64,
+        confirmed: bool, evidence: &EvidenceId) -> Result<Anchor, Error> {
+        self.principal().await?;
+        let mut broker = self.service.lock().await;
+        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
+            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
+        accounts.revoke_idle(clock, account, generation, confirmed, evidence).await.map_err(Error::Accounts)
+    }
+    pub async fn logout(&mut self, clock: &impl Clock, prepared: logout::Prepared,
+        decoder: &wire_v2::Decoder, platform: &mut impl logout::Host, timeout: u64,
+        group: cgroup::Group) -> Result<EvidenceId, Error> {
+        self.principal().await?;
+        let mut broker = self.service.lock().await;
+        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
+            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
+        accounts.logout(clock, &mut self.registry, prepared, decoder, platform, timeout, group)
+            .await.map_err(Error::Accounts)
+    }
+    pub async fn recover_enrollment(&mut self, clock: &impl Clock, account: &AccountKey,
+        confirmed: bool, evidence: &EvidenceId, authority: &mut impl CleanupAuthority) -> Result<(), Error> {
+        self.principal().await?;
+        let mut broker = self.service.lock().await;
+        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
+            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
+        accounts.recover_enrollment(clock, &mut self.registry, account, confirmed, evidence, authority)
+            .await.map_err(Error::Accounts)
+    }
+    pub async fn remove(&mut self, clock: &impl Clock, review: &RemovalReview) -> Result<Anchor, Error> {
+        self.principal().await?;
+        let mut broker = self.service.lock().await;
+        let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
+            &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
+        accounts.remove(clock, review).await.map_err(Error::Accounts)
+    }
+
+    /// Restore metadata for an already reviewed saved conversation.
+    /// No worker, request or permission is restored from disk.
+    pub async fn restore(&mut self, clock: &impl Clock, review: &RestoreReview,
+        selection: &SelectionReview, segment: Segment, negotiated: &Negotiated) -> Result<(), Error> {
+        self.principal().await?;
+        if selection.scope.owner != self.owner || segment.thread.binding().selection().scope != selection.scope
+            || segment.thread.binding().selection().account != selection.snapshot.key {
+            return Err(Error::Principal);
+        }
+        let now = clock.now_ms()?;
+        self.registry.review_selection(&self.journal, &mut self.profile_anchor, selection, now)
+            .map_err(Error::Registry)?;
+        self.journal.restore_checkpoint(now, review, segment, &selection.snapshot, negotiated,
+            &mut self.pool, &mut self.book)?;
+        Ok(())
+    }
+
+    /// A real foreground local chat turn on this exact Runtime. Only a
+    /// trusted host may construct Intent; caller supplies independent OS
+    /// supervision. Persist user input + queued event before dispatch.
+    pub async fn send<A, H, O>(&mut self, session: &SessionId, correlation: CorrelationId,
+        intent: codex_runner::Intent, authority: &mut A, driver: &mut H,
+        startup_decoder: &mut wire_startup::Decoder, decoder: &mut wire_v2::Decoder,
+        observer: &mut O, clock: &impl Clock, registration_evidence: EvidenceId,
+    ) -> Result<codex_runner::Completed, Error>
+    where A: admission::Authority + journal_host::Authority + retirement::RetainedExitAuthority,
+        H: turn_driver::Host, O: codex_runner::Observer,
+    {
+        self.principal().await?;
+        let selection = &intent.request.selection;
+        if !intent.confirmed || !intent.request.capture_response || selection.scope.owner != self.owner
+            || selection.snapshot.key.owner != self.owner
+            || intent.request.segment.thread.binding().selection().scope != selection.scope {
+            return Err(Error::Principal);
+        }
+        let now = clock.now_ms()?;
+        self.registry.review_selection(&self.journal, &mut self.profile_anchor, selection, now)
+            .map_err(Error::Registry)?;
+        if !self.service.lock().await.available() { return Err(Error::RecoveryRequired); }
+        match self.book.view(&selection.scope) {
+            Some(view) if view.current == intent.request.segment && !view.awaiting_context && !view.awaiting_checkpoint => {}
+            Some(_) => return Err(Error::RecoveryRequired),
+            None => {
+                if intent.request.resume.is_some() || intent.request.existing_link.is_some()
+                    || self.journal.checkpoint_view(self.journal.require_published(&mut self.profile_anchor)?,
+                        &selection.snapshot.key, intent.request.segment.thread.id())?.is_some() {
+                    return Err(Error::RecoveryRequired);
+                }
+                self.book.register(&mut self.pool, now, intent.request.segment.clone(), registration_evidence, true)
+                    .map_err(Error::Lifecycle)?;
+            }
+        }
+        let queued = RunEvent::new(RunEventInput { run: selection.run.clone(), owner: self.owner.clone(),
+            correlation, version: Version::V1, sequence: 1, created_ms: now, timestamp_ms: now,
+            origin: Origin::ExternalProvider, state: RunState::Queued }).map_err(|_| Error::Principal)?;
+        self.db.append_provider_start(self.uid, session, &selection.scope.conversation, &queued, &intent.text).await?;
+        crate::codex_driver::execute(&mut self.db, self.uid, session, &mut self.registry,
+            self.service.clone(), intent, &mut self.pool, &mut self.book, &mut self.journal,
+            &mut self.profile_anchor, authority, driver, startup_decoder, decoder, observer, clock)
+            .await.map_err(Error::Driver)
+    }
+
     /// Close never implicitly activates or removes credentials.
     pub async fn shutdown(self, clock: &impl Clock) -> Result<(), Error> {
         let Self { service, registry, journal, profile_anchor, pool, book, db, .. } = self;

@@ -80,7 +80,8 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
     // This route is specifically the authorized local chat, not a remote
     // metadata-only native dispatch. No implicit transcript import.
     if !intent.request.capture_response { return Err(Error::Review); }
-    if !db.provider_run_ready(uid, &owner, &run, session, &selection.scope.conversation).await? {
+    if !db.provider_run_ready(uid, &owner, &run, session, &selection.scope.conversation).await?
+        || !db.provider_prompt_matches(uid, &owner, &run, session, &conversation, &intent.text).await? {
         return Err(Error::Review);
     }
     let linked = db.run_session(uid, &run).await?.ok_or(Error::Review)?;
