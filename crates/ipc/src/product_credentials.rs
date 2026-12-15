@@ -15,6 +15,8 @@ pub enum Operation {
     /// Read an explicitly published, redacted native Claude diagnostic.
     /// This operation never launches a process or authorizes a profile.
     ClaudeDiagnostic = 5,
+    /// Local native profile catalogue, separate from registered accounts.
+    ClaudeProfiles = 6,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
@@ -71,6 +73,17 @@ pub struct ClaudeDiagnostic {
     #[prost(uint32, tag="6")]
     pub remaining_ms:u32,
 }
+/// Native profile metadata only. Neither filesystem readiness nor the
+/// local identifier proves login, isolation or a registered account.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ClaudeProfile {
+    #[prost(string, tag="1")]
+    pub profile_id:String,
+    #[prost(bool, tag="2")]
+    pub paths_available:bool,
+    #[prost(bool, tag="3")]
+    pub private_paths_ready:bool,
+}
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Reply {
     #[prost(uint32, tag = "1")]
@@ -85,6 +98,8 @@ pub struct Reply {
     pub more: bool,
     #[prost(message, optional, tag="6")]
     pub claude_diagnostic:Option<ClaudeDiagnostic>,
+    #[prost(message, repeated, tag="7")]
+    pub claude_profiles:Vec<ClaudeProfile>,
 }
 /// Client-side lifetime starts before the exchange, never after receipt.
 pub struct ClaudeDiagnosticSnapshot{
@@ -120,6 +135,7 @@ pub fn validate_request(r: &Request) -> Result<Operation, ControlError> {
         Operation::Accounts if empty || (valid_id(&r.after_id) && r.after_epoch > 0) => Ok(op),
         Operation::CurrentAccounts if empty || (valid_id(&r.after_id) && r.after_epoch == 0) => Ok(op),
         Operation::ClaudeDiagnostic if valid_id(&r.after_id) && r.after_epoch==0 => Ok(op),
+        Operation::ClaudeProfiles if empty||(valid_id(&r.after_id)&&r.after_epoch==0)=>Ok(op),
         _ => Err(ControlError::Invalid),
     }
 }
@@ -129,6 +145,27 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
         return Err(ControlError::Invalid);
     }
     let state = State::try_from(r.state).map_err(|_| ControlError::Invalid)?;
+    if op==Operation::ClaudeProfiles{
+        if !r.accounts.is_empty()||r.claude_diagnostic.is_some()||
+            r.claude_profiles.len()>PAGE_LIMIT as usize||
+            (r.more&&r.claude_profiles.len()!=PAGE_LIMIT as usize){
+            return Err(ControlError::Invalid);
+        }
+        if state==State::Unavailable{
+            return if r.claude_profiles.is_empty()&&!r.more{Ok(())}else{Err(ControlError::Invalid)};
+        }
+        if state!=State::Suspended{return Err(ControlError::Invalid);}
+        let mut previous=request.after_id.as_str();
+        for row in &r.claude_profiles{
+            if !valid_id(&row.profile_id)||row.profile_id.as_str()<=previous||
+                (row.private_paths_ready&&!row.paths_available){
+                return Err(ControlError::Invalid);
+            }
+            previous=&row.profile_id;
+        }
+        return Ok(());
+    }
+    if !r.claude_profiles.is_empty(){return Err(ControlError::Invalid);}
     if state == State::Unknown
         || r.accounts.len() > PAGE_LIMIT as usize
         || (r.more && r.accounts.len() != PAGE_LIMIT as usize)
@@ -168,6 +205,31 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_profiles_are_paged_separately_and_fail_closed(){
+        let q=Request{version:VERSION,sequence:1,operation:Operation::ClaudeProfiles as i32,
+            after_id:"a".into(),..Default::default()};
+        let mut r=Reply{version:VERSION,sequence:1,state:State::Suspended as i32,
+            claude_profiles:vec![ClaudeProfile{profile_id:"b".into(),paths_available:true,private_paths_ready:true}],
+            ..Default::default()};
+        assert!(validate_reply(&q,&r).is_ok());
+        r.claude_profiles[0].paths_available=false;
+        assert!(validate_reply(&q,&r).is_err());
+        r.claude_profiles[0].private_paths_ready=false;
+        assert!(validate_reply(&q,&r).is_ok());
+        r.claude_profiles[0].profile_id="a".into();
+        assert!(validate_reply(&q,&r).is_err());
+        r.claude_profiles[0].profile_id="b".into();
+        r.more=true;assert!(validate_reply(&q,&r).is_err());r.more=false;
+        r.state=State::Ready as i32;assert!(validate_reply(&q,&r).is_err());
+        r.state=State::Unavailable as i32;assert!(validate_reply(&q,&r).is_err());
+        r.claude_profiles.clear();assert!(validate_reply(&q,&r).is_ok());
+        r.state=State::Suspended as i32;
+        assert!(validate_reply(&q,&r).is_ok()); // valid empty page differs from unavailable
+        let ordinary=Request{operation:Operation::CurrentAccounts as i32,..q};
+        r.claude_profiles.push(ClaudeProfile{profile_id:"b".into(),paths_available:true,private_paths_ready:true});
+        assert!(validate_reply(&ordinary,&r).is_err());
+    }
     #[test]
     fn native_diagnostic_is_exact_read_only_and_bounded(){
         let q=Request{version:VERSION,sequence:1,operation:Operation::ClaudeDiagnostic as i32,
