@@ -19,6 +19,12 @@ pub mod linux_enrollment;
 mod auth_tree;
 #[cfg(windows)]
 pub mod job;
+#[cfg(windows)]
+pub mod windows_identity;
+#[cfg(windows)]
+pub mod windows_enrollment;
+#[cfg(any(windows, target_os = "linux"))]
+mod oauth_policy;
 use super::{Digest, Error as LifeError, Lease, Observation, Pool, Start, State, Stop, Surface, Uncertain, WorkerId};
 use super::dispatch::transport::{Decoded, Error as WireError, Transport};
 use crate::{codex, AccountSnapshot, Negotiated, ThreadBinding};
@@ -944,6 +950,19 @@ impl Process {
     }
 
     pub async fn stop(&mut self, pool: &mut Pool, now: u64, stop: Stop) -> Result<DirectExit, Error> {
+        // Normal completion can drain the Windows job after EOF. The
+        // emergency request_stop path still terminates immediately.
+        #[cfg(windows)]
+        {
+            pool.advance(now)?;
+            if stop.worker != self.start.worker
+                || !matches!(&pool.worker(stop.worker)?.state, State::Stopping(current) if current == &stop) {
+                return Err(Error::State);
+            }
+            self.closed = true;
+            self.parked.take(); self.input.take(); self.output.take();
+        }
+        #[cfg(not(windows))]
         self.request_stop(pool, now, stop)?;
         let duration = Self::budget(stop.deadline_ms, now, MAX_IO_MS)?;
         let wall = tokio::time::Instant::now() + duration;
