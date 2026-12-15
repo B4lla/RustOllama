@@ -6,6 +6,7 @@ pub mod wire_v2;
 pub mod profile_journal;
 pub mod checkpoint;
 pub mod anchor_store;
+pub mod account_registry;
 pub use envelope::{classify_line, Incoming, Method};
 
 use crate::{AccountSnapshot, Binding, Failure, Mode, Negotiated, ThreadBinding};
