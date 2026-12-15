@@ -2,7 +2,7 @@
 //! never retain or forward raw reasoning content. Unknown items fail closed.
 use super::{Error, Host, Method, NativeTurnRef, body, checked_id};
 use crate::lifecycle::{Digest, dispatch::transport::Decoded};
-use ai_domain::EvidenceId;
+use ai_domain::{EvidenceId, MessageId};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -118,6 +118,76 @@ pub struct ItemView<'a> {
     pub effect_status: Option<EffectStatus>,
 }
 
+/// Principal-reviewed replacement of a visible assistant item's text.
+/// Never includes private reasoning, command output or user messages.
+/// A host may omit a preview; it must not expose secrets split across deltas.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PublicText {
+    pub(crate) id: MessageId,
+    pub(crate) key: Key,
+    pub(crate) complete: bool,
+    pub(crate) body: String,
+}
+impl std::fmt::Debug for PublicText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublicText(redacted)")
+    }
+}
+impl PublicText {
+    pub fn id(&self) -> &MessageId {
+        &self.id
+    }
+    pub fn complete(&self) -> bool {
+        self.complete
+    }
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+}
+pub struct TextReview<'a> {
+    pub id: &'a MessageId,
+    pub key: Key,
+    pub complete: bool,
+    /// Untrusted borrowed input. For delta, return a reviewed full
+    /// replacement, not the fragment itself. No publication here.
+    pub input: &'a str,
+}
+pub(crate) fn review_text(
+    binding: &crate::ThreadBinding,
+    raw_turn: &str,
+    key: Key,
+    complete: bool,
+    input: &str,
+    host: &mut impl Host,
+    thread: &super::NativeThreadRef,
+    turn: &NativeTurnRef,
+) -> Result<Option<PublicText>, Error> {
+    let digest: Digest = Sha256::digest(checked_id(raw_turn)?.as_bytes()).into();
+    let id = super::history_text::message_id(binding, digest, key.0)?;
+    let Some(body) = host.review_public_text(
+        thread,
+        turn,
+        TextReview {
+            id: &id,
+            key,
+            complete,
+            input,
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    if body.len() > MAX_PUBLIC_BYTES || body.contains('\0') || (complete && body.is_empty()) {
+        return Err(Error::Limit);
+    }
+    Ok(Some(PublicText {
+        id,
+        key,
+        complete,
+        body,
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Lifecycle {
@@ -153,7 +223,12 @@ fn effect_shape(item: &Item, stage: Stage) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(super) fn decode(method: Method, line: &str, host: &mut impl Host) -> Result<Decoded, Error> {
+pub(super) fn decode(
+    method: Method,
+    line: &str,
+    binding: &crate::ThreadBinding,
+    host: &mut impl Host,
+) -> Result<Decoded, Error> {
     match method {
         Method::ThreadStarted => {
             let v: Notice = body(line, true)?;
@@ -217,16 +292,29 @@ pub(super) fn decode(method: Method, line: &str, host: &mut impl Host) -> Result
                     },
                 )?)
             };
-            Ok(Decoded::StreamItem {
-                thread,
-                turn,
-                event: Event::Lifecycle {
-                    key,
-                    kind: v.item.kind,
-                    stage,
-                    evidence,
-                },
-            })
+            let event = Event::Lifecycle {
+                key,
+                kind: v.item.kind,
+                stage,
+                evidence,
+            };
+            if v.item.kind == Kind::AgentMessage && stage == Stage::Completed {
+                let input = v.item.text.as_deref().ok_or(Error::Decode)?;
+                let text =
+                    review_text(binding, &v.turn_id, key, true, input, host, &thread, &turn)?;
+                Ok(Decoded::PublicStream {
+                    thread,
+                    turn,
+                    event,
+                    text,
+                })
+            } else {
+                Ok(Decoded::StreamItem {
+                    thread,
+                    turn,
+                    event,
+                })
+            }
         }
         Method::ReasoningDelta | Method::ReasoningSummaryDelta | Method::ReasoningPart => {
             let v: PrivateDelta = body(line, true)?;
