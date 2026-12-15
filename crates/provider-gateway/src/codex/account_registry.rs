@@ -366,11 +366,27 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
             after = page.last().map(|row| row.account.clone());
             if seen.len() > MAX_ACCOUNTS { return Ok(false); }
         }
-        Ok(self.state.rows.values().all(|row| match row.phase {
-            Phase::Confirmed => seen.contains(&row.account),
-            Phase::Retired => true,
-            _ => false,
-        }))
+        // Removed slots are deliberately hidden by the public picker.
+        // Confirmed rows must be visible; retired rows may be absent only
+        // after checked cleanup, never because an enrollment was forgotten.
+        for row in self.state.rows.values() {
+            match row.phase {
+                Phase::Confirmed if seen.contains(&row.account) => {}
+                Phase::Retired => {
+                    let key=AccountKey{owner:self.owner.clone(),
+                        provider:crate::ProviderId::parse("codex").map_err(|_|Error::Review)?,
+                        account:crate::AccountId::parse(&row.account).map_err(|_|Error::Review)?};
+                    if let Some(view)=journal.view(&key).map_err(|_|Error::Review)? {
+                        if view.held || !matches!(view.status,Status::LoggedOut|Status::Removed)
+                            || view.profile!=row.profile || view.generation<row.generation {
+                            return Ok(false);
+                        }
+                    }
+                }
+                _=>return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// Metadata-only account picker check. Pending/uncertain central

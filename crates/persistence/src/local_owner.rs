@@ -123,3 +123,68 @@ impl Instance {
         principal.matches(&mut *conn,owner).await
     }
 }
+
+#[cfg(test)]
+mod provider_tests{
+    use super::*;
+    use ai_domain::{ConversationId,SessionId,RunId,CorrelationId,RunEvent,RunEventInput,RunState,Origin,Version};
+    use crate::{ImportMessage,MessageRole};
+    /// The F01 migration candidate is exercised on an isolated v12 fixture
+    /// with stand-in broker tables, NOT an assertion that product schema
+    /// 0045 is already wired. No OS identity is manufactured in production.
+    #[tokio::test]
+    async fn windows_binding_and_chat_are_exclusive_and_recover_without_replay()
+        ->std::result::Result<(),Box<dyn std::error::Error>>{
+        let dir=tempfile::tempdir()?;
+        #[cfg(unix)]{
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut db=Instance::initialize(dir.path()).await?;
+        // Isolated fixture only; production checks the actual migrated schema.
+        sqlx::raw_sql("CREATE TABLE credential_registry(owner_id TEXT PRIMARY KEY);
+            CREATE TABLE credential_authority(owner_id TEXT PRIMARY KEY);")
+            .execute(&db.pool).await?;
+        sqlx::raw_sql(include_str!("../migrations/0045_windows_provider_owner.sql")).execute(&db.pool).await?;
+        let owner=OwnerId::parse(&format!("win-{}","ab".repeat(32)))?;
+        let other=OwnerId::parse(&format!("win-{}","cd".repeat(32)))?;
+        let principal=ProviderPrincipal::Windows(&owner);
+        let chat=ConversationId::parse("chat")?;
+        let session=SessionId::parse("session")?;
+        let run=RunId::parse("run")?;
+        assert!(db.bind_windows_provider_owner(&owner,false).await.is_err());
+        db.bind_windows_provider_owner(&owner,true).await?;
+        db.bind_windows_provider_owner(&owner,true).await?;
+        assert!(db.bind_windows_provider_owner(&other,true).await.is_err());
+        assert!(db.bind_local_owner(42,&owner).await.is_err());
+        assert!(!db.provider_owner_matches(ProviderPrincipal::Linux(42),&owner).await?);
+        assert!(db.create_provider_chat(ProviderPrincipal::Windows(&other),&owner,&chat,&session,None,100).await.is_err());
+        db.create_provider_chat(principal,&owner,&chat,&session,None,100).await?;
+        assert!(db.create_provider_chat(principal,&owner,&ConversationId::parse("orphan")?,&session,None,100).await.is_err());
+        assert_eq!(db.list_provider_chats(principal,&owner,None,16).await?.len(),1);
+        let correlation=CorrelationId::parse("corr")?;
+        let event=|run:RunId,state,sequence,timestamp_ms|RunEvent::new(RunEventInput{
+            run,owner:owner.clone(),correlation:correlation.clone(),
+            version:Version::V1,sequence,created_ms:101,timestamp_ms,origin:Origin::ExternalProvider,state,
+        });
+        let queued=event(run.clone(),RunState::Queued,1,101)?;
+        db.append_provider_start_for(principal,&session,&chat,&queued,"hello").await?;
+        assert!(db.provider_prompt_matches_for(principal,&owner,&run,&session,&chat,"hello").await?);
+        assert!(!db.provider_prompt_matches_for(principal,&owner,&run,&session,&chat,"changed").await?);
+        db.append_event(&event(run.clone(),RunState::Preparing,2,102)?).await?;
+        let done=event(run.clone(),RunState::Completed,3,103)?;
+        let answer=ImportMessage{id:ai_domain::MessageId::parse("answer")?,role:MessageRole::Assistant,body:"world".into(),created_ms:103};
+        db.complete_provider_run_for(principal,&session,&chat,&done,&[answer]).await?;
+        let abandoned=RunId::parse("abandoned")?;
+        db.append_provider_start_for(principal,&session,&chat,&event(abandoned.clone(),RunState::Queued,1,104)?,"not sent").await?;
+        assert_eq!(db.recover_provider_runs(principal,&owner,105).await?,1);
+        assert_eq!(db.recover_provider_runs(principal,&owner,106).await?,0);
+        assert!(!db.provider_run_ready_for(principal,&owner,&abandoned,&session,&chat).await?);
+        assert_eq!(db.events_after(&owner,&abandoned,0,10).await?.last().map(|r|r.event.state()),Some(RunState::Interrupted));
+        let messages=db.read_provider_messages(principal,&owner,&chat,0,16).await?;
+        assert_eq!(messages.len(),3);
+        assert_eq!(messages[1].body,"world");
+        db.close().await;
+        Ok(())
+    }
+}

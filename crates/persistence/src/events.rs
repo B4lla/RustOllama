@@ -289,3 +289,43 @@ impl Instance {
         Ok(RecoveryReport { interrupted: update.rows_affected(), unknown_maintenance_jobs: jobs.rows_affected() })
     }
 }
+
+/// Local provider recovery after independently verified physical absence.
+/// Unlike general startup recovery, this also retires persisted provider
+/// prompts which never left Queued. It does not re-dispatch them.
+impl Instance {
+    pub async fn recover_provider_runs(&mut self, principal:ProviderPrincipal<'_>,
+        owner:&OwnerId,now_ms:u64)->Result<u64>{
+        let now=integer(now_ms)?;
+        let mut tx=self.pool.begin().await?;
+        if !principal.matches(&mut *tx,owner).await?{return Err(StoreError::OwnerBinding);}
+        let bad:i64=sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM run r JOIN run_event first
+             ON first.owner_id=r.owner_id AND first.run_id=r.run_id AND first.seq=1
+             WHERE r.owner_id=?1 AND first.origin='external_provider'
+             AND r.state IN ('queued','preparing','model','tool_request','approval','running_tool')
+             AND (r.last_seq=9223372036854775807 OR r.last_seq<1
+              OR (r.state='queued' AND r.last_seq<>1)
+              OR NOT EXISTS(SELECT 1 FROM run_event e WHERE e.owner_id=r.owner_id AND e.run_id=r.run_id
+                AND e.seq=r.last_seq AND e.state=r.state AND e.timestamp_ms=r.last_ms)
+              OR EXISTS(SELECT 1 FROM run_event e WHERE e.owner_id=r.owner_id AND e.run_id=r.run_id AND e.seq>r.last_seq)))")
+            .bind(owner.as_str()).fetch_one(&mut *tx).await?;
+        let integrity:i64=sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql"))
+            .fetch_one(&mut *tx).await?;
+        if bad!=0||integrity!=0{return Err(StoreError::Integrity);}
+        let inserted=sqlx::query("INSERT INTO run_event(owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state)
+            SELECT r.owner_id,r.run_id,r.last_seq+1,max(r.last_ms,?2),1,0,'local','interrupted'
+            FROM run r JOIN run_event first ON first.owner_id=r.owner_id AND first.run_id=r.run_id AND first.seq=1
+            WHERE r.owner_id=?1 AND first.origin='external_provider'
+            AND r.state IN ('queued','preparing','model','tool_request','approval','running_tool')")
+            .bind(owner.as_str()).bind(now).execute(&mut *tx).await?.rows_affected();
+        let updated=sqlx::query("UPDATE run SET last_seq=last_seq+1,last_ms=max(last_ms,?2),state='interrupted'
+            WHERE owner_id=?1 AND state IN ('queued','preparing','model','tool_request','approval','running_tool')
+            AND EXISTS(SELECT 1 FROM run_event first WHERE first.owner_id=run.owner_id AND first.run_id=run.run_id
+                AND first.seq=1 AND first.origin='external_provider')")
+            .bind(owner.as_str()).bind(now).execute(&mut *tx).await?.rows_affected();
+        if inserted!=updated{return Err(StoreError::Integrity);}
+        tx.commit().await?;
+        Ok(updated)
+    }
+}

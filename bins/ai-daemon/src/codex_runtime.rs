@@ -282,7 +282,7 @@ impl<B: OsStore> Runtime<B> {
         }
         // F01 recovery updates interrupted runs only after physical absence
         // has been independently reviewed; queued prompts are never replayed.
-        self.db.recover_interrupted(after).await?;
+        self.db.recover_provider_runs(self.local.storage(),&self.owner,after).await?;
         self.service.lock().await.set_available(after, true, true).await?;
         Ok(())
     }
