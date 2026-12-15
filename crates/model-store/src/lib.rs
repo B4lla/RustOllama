@@ -238,7 +238,7 @@ impl Store {
     /// Copies source into staging; checks the staged bytes, not a second read of source.
     /// Callback returns false to cancel. No blob becomes active in a runtime.
     pub fn import(&self, source_path: &Path, source: Option<&str>, expected: Option<&str>,
-        limits: Limits, progress: impl FnMut(u64) -> bool) -> Result<Imported> {
+        limits: Limits, mut progress: impl FnMut(u64) -> bool) -> Result<Imported> {
         if limits.max_import_bytes == 0 || limits.max_committed_blob_bytes == 0 || limits.metadata_bytes < 25 {
             return Err(Error::Limit);
         }
@@ -250,7 +250,7 @@ impl Store {
         ai_gguf_format::read_header(&mut input)?;
         input.seek(SeekFrom::Start(0))?;
         let mut staged = NamedTempFile::new_in(self.root.join("staging"))?;
-        let (bytes, hash) = copy_hash(input, staged.as_file_mut(), limits.max_import_bytes, progress)?;
+        let (bytes, hash) = copy_hash(input, staged.as_file_mut(), limits.max_import_bytes, &mut progress)?;
         if bytes != source_size || expected.is_some_and(|v| v != hash.as_str()) { return Err(Error::Integrity); }
         staged.as_file_mut().seek(SeekFrom::Start(0))?;
         let metadata = ai_gguf_format::read_metadata(BufReader::new(staged.as_file_mut()), limits.metadata_bytes)?;
@@ -266,12 +266,18 @@ impl Store {
         let required = if reused_blob { committed } else { committed.checked_add(bytes).ok_or(Error::Limit)? };
         if required > limits.max_committed_blob_bytes { return Err(Error::Quota); }
         // Never trust a preexisting blob merely because its filename matches.
-        if reused_blob { verify_file(&blob, bytes, &hash)?; }
+        if reused_blob {
+            if existing(&blob)?.len()!=bytes{return Err(Error::Integrity);}
+            let(n,d)=copy_hash(File::open(&blob)?,io::sink(),bytes,|_|progress(bytes))?;
+            if n!=bytes||d!=hash{return Err(Error::Integrity);}
+        }
         if regular(&manifest_path)?.is_some() && read_record(&manifest_path)? != record { return Err(Error::Integrity); }
+        if !progress(bytes){return Err(Error::Cancelled);}
         if !reused_blob { publish(staged, &blob)?; }
         if regular(&manifest_path)?.is_none() {
             let mut temp = NamedTempFile::new_in(self.root.join("staging"))?;
             temp.write_all(&record)?;
+            if !progress(bytes){return Err(Error::Cancelled);}
             publish(temp, &manifest_path)?;
         }
         Ok(Imported { manifest_sha256, manifest, reused_blob })

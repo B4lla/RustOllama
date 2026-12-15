@@ -1,7 +1,7 @@
 //! F17/D30: pull-based host coordination for existing download jobs.
 //! No resident task, timers, credentials, network approval or second queue.
 use crate::{Store,download::{Budget,Error,JobInventory,JobSummary,PartialState,Session,Spec},
-    download_retry::State,volume_quota::Policy};
+    download_retry::State,volume_quota::{Policy,Demand}};
 use sha2::{Digest,Sha256};
 type Hash=[u8;32];
 type Result<T>=std::result::Result<T,Error>;
@@ -100,6 +100,82 @@ impl Review{
     }
 }
 
+/// Reviewed opening of an absent or fully downloaded job. This is separate
+/// from claim/resume: an existing incomplete job must never be recreated,
+/// and opening for publication may not repair a partial implicitly.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum OpenMode{Create,Complete}
+pub struct OpenReview{
+    spec:Spec,budget:Budget,quota:Policy,inventory:Hash,prior:Option<JobSummary>,
+    mode:OpenMode,issued:u64,expires:u64,fingerprint:Hash,
+}
+fn open_eligible(mode:OpenMode,prior:Option<&JobSummary>)->bool{
+    match(mode,prior){
+        (OpenMode::Create,None)=>true,
+        (OpenMode::Complete,Some(j))=>j.state==PartialState::CompleteUnverified
+            &&j.progress.received==j.progress.total&&j.on_disk_bytes==j.progress.total
+            &&!j.paused&&j.retry_state==State::Complete,
+        _=>false,
+    }
+}
+impl Store{
+    pub fn preview_open(&self,spec:Spec,budget:Budget,quota:Policy,mode:OpenMode,now:u64,
+        nonce:Hash,authorized:bool,mut cancelled:impl FnMut()->bool)->Result<OpenReview>{
+        let(i,e)=spec.upstream_window().ok_or(Error::Denied)?;
+        if !authorized||now==0||now<i||now>=e||nonce==[0;32]||spec.owner()==[0;32]
+            ||spec.bytes()==0||spec.bytes()>budget.reserved_bytes||budget.chunk_bytes==0
+            ||budget.chunk_bytes>crate::download::MAX_RANGE{return Err(Error::Denied);}
+        let inventory=self.pending_downloads(spec.owner(),budget.jobs,true,&mut cancelled)?;
+        let prior=inventory.jobs.iter().find(|j|j.id==spec.id()).cloned();
+        if !open_eligible(mode,prior.as_ref()){return Err(Error::Stale);}
+        let additional=if mode==OpenMode::Create{spec.bytes()}else{0};
+        if mode==OpenMode::Create&&inventory.jobs.len()>=budget.jobs{return Err(Error::Capacity);}
+        if inventory.reserved_bytes.checked_add(additional).is_none_or(|n|n>budget.reserved_bytes){
+            return Err(Error::Capacity);
+        }
+        let demand=Demand{additional_reservation:additional,staging_copy:spec.bytes()};
+        if !self.assess_volume(quota,demand,&mut cancelled)?.admitted(){return Err(Error::Capacity);}
+        if cancelled(){return Err(Error::Cancelled);}
+        let expires=e.min(now.checked_add(REVIEW_MS).ok_or(Error::Capacity)?);
+        let mut h=Sha256::new();h.update(b"f17-download-open-v1");h.update(spec.owner());
+        h.update(spec.id().as_bytes());h.update(spec.entry_digest());h.update(spec.bytes().to_le_bytes());
+        h.update(i.to_le_bytes());h.update(e.to_le_bytes());h.update(inventory.fingerprint);
+        h.update([if mode==OpenMode::Create{0}else{1}]);h.update(budget.reserved_bytes.to_le_bytes());
+        h.update((budget.jobs as u64).to_le_bytes());h.update(budget.chunk_bytes.to_le_bytes());
+        h.update(quota.max_store_bytes.to_le_bytes());h.update(quota.min_free_bytes.to_le_bytes());
+        h.update((quota.inventory_limit as u64).to_le_bytes());h.update(now.to_le_bytes());h.update(expires.to_le_bytes());h.update(nonce);
+        Ok(OpenReview{spec,budget,quota,inventory:inventory.fingerprint,prior,mode,issued:now,expires,fingerprint:h.finalize().into()})
+    }
+}
+impl OpenReview{
+    pub fn job(&self)->&str{self.spec.id()}
+    pub fn bytes(&self)->u64{self.spec.bytes()}
+    pub fn fingerprint(&self)->Hash{self.fingerprint}
+    pub fn expires_ms(&self)->u64{self.expires}
+    pub fn open<'a>(self,store:&'a mut Store,confirmed:Hash,now:u64,authorized:bool,
+        mut cancelled:impl FnMut()->bool)->Result<Session<'a>>{
+        if !authorized||confirmed!=self.fingerprint||now<self.issued||now>=self.expires{
+            return Err(Error::Denied);
+        }
+        let inventory=store.pending_downloads(self.spec.owner(),self.budget.jobs,true,&mut cancelled)?;
+        let prior=inventory.jobs.iter().find(|j|j.id==self.spec.id());
+        if inventory.fingerprint!=self.inventory||prior!=self.prior.as_ref()||!open_eligible(self.mode,prior){
+            return Err(Error::Stale);
+        }
+        if cancelled(){return Err(Error::Cancelled);}
+        let session=Session::open_upstream(store,self.spec,self.budget,self.quota,now,true,|_|!cancelled())?;
+        if cancelled(){return Err(Error::Cancelled);}
+        match self.prior{
+            None if session.progress().received==0&&session.checkpoint_generation()==0
+                &&!session.is_paused()&&session.retry_state()==State::Ready=>{},
+            Some(j) if session.progress()==j.progress&&session.checkpoint_generation()==j.generation
+                &&!session.is_paused()&&session.retry_state()==State::Complete=>{},
+            _=>return Err(Error::Stale),
+        }
+        Ok(session)
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -120,6 +196,19 @@ mod tests{
         j.retry_state=State::Cancelled{attempt:1};assert_eq!(readiness(&j,1),Readiness::ReviewRequired);
         j.state=PartialState::CrashTail;assert_eq!(readiness(&j,1),Readiness::RecoverPartial);
         j.state=PartialState::CompleteUnverified;assert_eq!(readiness(&j,1),Readiness::VerifyComplete);
+    }
+    #[test]
+    fn opening_never_replaces_existing_or_repairs_partial(){
+        let mut j=job();
+        assert!(open_eligible(OpenMode::Create,None));
+        assert!(!open_eligible(OpenMode::Create,Some(&j)));
+        assert!(!open_eligible(OpenMode::Complete,None));
+        assert!(!open_eligible(OpenMode::Complete,Some(&j)));
+        j.progress.received=j.progress.total;j.on_disk_bytes=j.progress.total;
+        j.state=PartialState::CompleteUnverified;j.retry_state=State::Complete;
+        assert!(open_eligible(OpenMode::Complete,Some(&j)));
+        j.state=PartialState::CrashTail;
+        assert!(!open_eligible(OpenMode::Complete,Some(&j)));
     }
     #[test]
     fn deadline_is_advisory_and_unknown_clock_blocks(){

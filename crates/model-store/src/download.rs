@@ -49,6 +49,7 @@ impl Spec{
     pub fn bytes(&self)->u64{self.entry.bytes}
     pub fn owner(&self)->Hash{self.owner}
     pub fn entry_digest(&self)->Hash{self.entry_digest}
+    pub(crate) fn upstream_window(&self)->Option<(u64,u64)>{self.upstream_window}
 }
 #[derive(Debug,Clone,Copy)]
 pub struct Budget{pub reserved_bytes:u64,pub jobs:usize,pub chunk_bytes:u64}
@@ -126,11 +127,13 @@ impl<'a> Session<'a>{
     fn open_inner(store:&'a mut Store,spec:Spec,budget:Budget,confirmed:bool,mut progress:impl FnMut(u64)->bool)->Result<Self>{
         if !confirmed{return Err(Error::Denied);}
         if !budget.valid()||spec.bytes()>budget.reserved_bytes{return Err(Error::Capacity);}
+        if !progress(0){return Err(Error::Cancelled);}
         let root=store.root.join("downloads");super::ensure_dir(&root)?;
         reserve(&root,spec.owner,&spec,budget)?;
         let dir=root.join(&spec.id);
         let present=match fs::symlink_metadata(&dir){Ok(_)=>{super::private_dir(&dir)?;true},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,Err(e)=>return Err(e.into())};
         let mut c=if present{read_checkpoint(&dir)?}else{
+            if !progress(0){return Err(Error::Cancelled);}
             super::ensure_dir(&dir)?;
             let c=Checkpoint{version:1,id:spec.id.clone(),owner:spec.owner,total:spec.bytes(),received:0,prefix:hash(b""),etag:None,generation:0,paused:false,retry:None};
             save(&dir,&c,true)?;c
@@ -478,6 +481,7 @@ impl InstallReview{
     pub fn fingerprint(&self)->Hash{self.fingerprint}
     pub fn manifest_id(&self)->&str{&self.manifest_id}
     pub fn manifest(&self)->&super::Manifest{&self.manifest}
+    pub fn expires_ms(&self)->u64{self.expires}
 }
 pub struct RestartReview{owner:Hash,job:String,checkpoint:Checkpoint,issued:u64,expires:u64,generation:u64,fingerprint:Hash}
 impl RestartReview{pub fn fingerprint(&self)->Hash{self.fingerprint}pub fn discarded_bytes(&self)->u64{self.checkpoint.received}}

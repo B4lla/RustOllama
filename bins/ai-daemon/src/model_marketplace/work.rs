@@ -163,3 +163,130 @@ where H:Host+catalog_sync::Host,C:Future<Output=()>,F:FnMut()->C{
     if clock.observe(host,scope,effective.revision).is_none(){return Err(Error::ReconciliationRequired);}
     result
 }
+
+
+/// The same registered library, authoritative settings and reservation
+/// used by the range worker. No separate queue or user-provided quota.
+async fn admission<H:Host+catalog_sync::Host>(
+    library:&Library,instance:&Instance,host:&mut H,scope:&Scope,effective:&Effective,
+    spec:Spec,mode:download_dispatch::OpenMode,nonce:Hash,deadline:u64,
+    mut cancelled:impl FnMut()->bool,
+)->Result<(download_dispatch::OpenReview,Clock,u64)>{
+    if scope.conversation.is_none()||scope.owner.as_str()!=library.owner.as_str()
+        ||spec.owner()!=library.identity.owner||!effective.restrictions.filesystem_writes
+        ||!effective.restrictions.installation
+        ||!host.quiescent(library.uid,&library.owner,library.snapshot.binding){
+        return Err(Error::Denied);
+    }
+    library.recheck(instance,host).await?;
+    let start=host.current(scope,effective.revision).filter(|n|*n>0).ok_or(Error::Expired)?;
+    let remaining=deadline.checked_sub(start).filter(|n|*n>0&&*n<=300_000).ok_or(Error::Expired)?;
+    let mut clock=Clock{last:start,deadline,wall:tokio::time::Instant::now()+Duration::from_millis(remaining),blocked:false};
+    let budget=Budget{reserved_bytes:library.snapshot.policy.max_store_bytes,jobs:64,chunk_bytes:MAX_RANGE};
+    let quota=quota(library.snapshot.policy);
+    let nonce=download_dispatch::library_work_nonce(nonce,library.snapshot.binding.library,
+        library.snapshot.revision,effective.revision,budget)?;
+    library.store.installed_models(library.identity,quota.inventory_limit,true,&mut cancelled)
+        .map_err(LibraryError::Cas)?;
+    let now=clock.observe(host,scope,effective.revision).ok_or(Error::Expired)?;
+    let review=library.store.preview_open(spec,budget,quota,mode,now,nonce,true,&mut cancelled)?;
+    let expires=deadline.min(review.expires_ms());
+    let req=Request{scope:scope.clone(),action:Action::Write,fingerprint:review.fingerprint()};
+    let description=format!("{mode:?} download {} ({} bytes); library revision {}; reserve full verified staging copy",
+        review.job(),review.bytes(),library.snapshot.revision);
+    let(approval,_)=ask(host,&mut clock,scope,effective,&req,&description,expires)?;
+    let approval_end=expires.min(approval.expires_ms());
+    library.recheck(instance,host).await?;
+    if !host.quiescent(library.uid,&library.owner,library.snapshot.binding)||cancelled(){return Err(Error::Denied);}
+    let now=clock.observe(host,scope,effective.revision).filter(|t|*t<approval_end).ok_or(Error::Expired)?;
+    let auth=effective.policy.authorize(&req,Some(approval),now).map_err(|_|Error::Denied)?;
+    if !auth.matches(&req,now){return Err(Error::Denied);}
+    Ok((review,clock,approval_end))
+}
+
+#[derive(Debug)]
+pub struct Queued{pub job:String,pub state:Step}
+/// Create exactly one absent checkpoint/reservation from a fresh upstream
+/// Spec. The ordinary range worker consumes this same durable job later.
+/// No DNS or transfer at admission; no implicit dispatch.
+pub async fn enqueue<H:Host+catalog_sync::Host>(
+    library:&mut Library,instance:&Instance,host:&mut H,scope:&Scope,effective:&Effective,
+    spec:Spec,nonce:Hash,deadline:u64,mut cancelled:impl FnMut()->bool,
+)->Result<Queued>{
+    let(review,mut clock,approval_end)=admission(library,instance,host,scope,effective,spec,
+        download_dispatch::OpenMode::Create,nonce,deadline,&mut cancelled).await?;
+    let job=review.job().to_owned();let fingerprint=review.fingerprint();
+    let now=clock.observe(host,scope,effective.revision).filter(|t|*t<approval_end).ok_or(Error::Expired)?;
+    let result=review.open(&mut library.store,fingerprint,now,true,
+        ||cancelled()||clock.observe(host,scope,effective.revision).is_none_or(|t|t>=approval_end))
+        .map(|session|step(&session,false));
+    let state=result.map_err(|_|Error::ReconciliationRequired)?;
+    library.recheck(instance,host).await.map_err(|_|Error::ReconciliationRequired)?;
+    let inventory=library.store.pending_downloads(library.identity.owner,64,true,||false)
+        .map_err(|_|Error::ReconciliationRequired)?;
+    if !inventory.jobs.iter().any(|j|j.id==job&&j.progress==state.progress&&j.generation==state.generation
+        &&j.state==download::PartialState::Empty&&!j.paused&&j.retry_state==State::Ready)
+        ||clock.observe(host,scope,effective.revision).is_none(){return Err(Error::ReconciliationRequired);}
+    Ok(Queued{job,state})
+}
+
+#[derive(Debug)]
+pub struct Published{
+    pub job:String,pub manifest:String,pub blob:String,pub bytes:u64,pub reused_blob:bool,
+}
+/// Publish a fully downloaded existing job. Opening verifies the complete
+/// prefix; a separate exact Install approval authorizes CAS publication.
+/// Retain the partial, never tag, delete, activate or load the runtime.
+pub async fn publish_completed<H:Host+catalog_sync::Host>(
+    library:&mut Library,instance:&Instance,host:&mut H,scope:&Scope,effective:&Effective,
+    spec:Spec,nonce:Hash,install_nonce:Hash,deadline:u64,mut cancelled:impl FnMut()->bool,
+)->Result<Published>{
+    if install_nonce==[0;32]||install_nonce==nonce{return Err(Error::Denied);}
+    let(review,mut clock,approval_end)=admission(library,instance,host,scope,effective,spec,
+        download_dispatch::OpenMode::Complete,nonce,deadline,&mut cancelled).await?;
+    let job=review.job().to_owned();let fingerprint=review.fingerprint();let bytes=review.bytes();
+    let limits=ai_model_store::Limits{max_import_bytes:bytes,
+        max_committed_blob_bytes:library.snapshot.policy.max_store_bytes,metadata_bytes:64*1024*1024};
+    let budget=Budget{reserved_bytes:library.snapshot.policy.max_store_bytes,jobs:64,chunk_bytes:MAX_RANGE};
+    let install_nonce=download_dispatch::library_work_nonce(install_nonce,library.snapshot.binding.library,
+        library.snapshot.revision,effective.revision,budget)?;
+    let uid=library.uid;let owner=library.owner.clone();let snapshot=library.snapshot;
+    let now=clock.observe(host,scope,effective.revision).filter(|t|*t<approval_end).ok_or(Error::Expired)?;
+    let result:Result<ai_model_store::Imported>=async{
+        let mut session=review.open(&mut library.store,fingerprint,now,true,
+            ||cancelled()||clock.observe(host,scope,effective.revision).is_none_or(|t|t>=approval_end))?;
+        let now=clock.observe(host,scope,effective.revision).ok_or(Error::Expired)?;
+        let review=session.preview_install(limits,now,install_nonce,true)?;
+        let fingerprint=review.fingerprint();
+        let expires=deadline.min(review.expires_ms());
+        let req=Request{scope:scope.clone(),action:Action::Install,fingerprint};
+        let description=format!("Publish verified download {} as inert manifest {} ({} bytes); keep partial",
+            job,review.manifest_id(),bytes);
+        let(approval,_)=ask(host,&mut clock,scope,effective,&req,&description,expires)?;
+        let approval_end=expires.min(approval.expires_ms());
+        // Session owns the Store borrow. Revalidate the authoritative DB
+        // policy and host reservation without opening a second Store.
+        let live=instance.model_library_for_owner(uid,&owner,snapshot.binding.library).await
+            .map_err(LibraryError::Storage)?;
+        if live!=Some(snapshot)||!host.quiescent(uid,&owner,snapshot.binding)||cancelled(){return Err(Error::Denied);}
+        let now=clock.observe(host,scope,effective.revision).filter(|t|*t<approval_end).ok_or(Error::Expired)?;
+        let auth=effective.policy.authorize(&req,Some(approval),now).map_err(|_|Error::Denied)?;
+        if !auth.matches(&req,now){return Err(Error::Denied);}
+        session.apply_install(review,fingerprint,now,true,
+            ||clock.observe(host,scope,effective.revision).filter(|t|*t<approval_end),
+            |_|!cancelled()).map_err(|_|Error::ReconciliationRequired)
+    }.await;
+    library.recheck(instance,host).await.map_err(|_|Error::ReconciliationRequired)?;
+    let imported=result?;
+    let inventory=library.store.installed_models(library.identity,snapshot.policy.inventory_limit as usize,true,&mut cancelled)
+        .map_err(|_|Error::ReconciliationRequired)?;
+    let verified=library.store.verify_installed(library.identity,&inventory,&imported.manifest_sha256,true,
+        |_|!cancelled()&&clock.observe(host,scope,effective.revision).is_some())
+        .map_err(|_|Error::ReconciliationRequired)?;
+    if verified.blob!=imported.manifest.blob_sha256||verified.bytes!=bytes{
+        return Err(Error::ReconciliationRequired);
+    }
+    library.recheck(instance,host).await.map_err(|_|Error::ReconciliationRequired)?;
+    if clock.observe(host,scope,effective.revision).is_none(){return Err(Error::ReconciliationRequired);}
+    Ok(Published{job,manifest:verified.manifest,blob:verified.blob,bytes:verified.bytes,reused_blob:imported.reused_blob})
+}
