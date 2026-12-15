@@ -478,6 +478,23 @@ impl crate::codex::profile_journal::AnchorStore for LinuxCodexAnchor {
 mod tests {
     use super::*;
     #[test]
+    fn codex_witness_is_bound_to_owner_installation_and_journal() {
+        let owner = OwnerId::parse("owner").expect("owner");
+        let other = OwnerId::parse("other").expect("other");
+        let digest = codex_anchor_digest(&owner, [1; 32], [2; 32]);
+        assert_ne!(digest, codex_anchor_digest(&other, [1; 32], [2; 32]));
+        assert_ne!(digest, codex_anchor_digest(&owner, [3; 32], [2; 32]));
+        assert_ne!(digest, codex_anchor_digest(&owner, [1; 32], [3; 32]));
+        let authority = anchor::Key::new([1; 32], owner.clone(), anchor::Kind::Authority).expect("key");
+        let vault = anchor::Key::new([1; 32], owner, anchor::Kind::Vault).expect("key");
+        assert_ne!(digest, digest_key(&authority));
+        assert_ne!(digest, digest_key(&vault));
+        let stamp = anchor::Stamp { revision: 1, digest: [4; 32] };
+        let raw = encode(digest, stamp);
+        assert_eq!(decode(digest, &raw), Ok(stamp));
+        assert!(decode(digest_key(&authority), &raw).is_err());
+    }
+    #[test]
     fn rejects_alias_session_and_unscoped_targets() {
         for path in [
             "default",
