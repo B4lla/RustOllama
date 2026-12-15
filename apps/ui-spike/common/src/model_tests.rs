@@ -1996,6 +1996,40 @@
 
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     #[test]
+    fn observed_catalog_preserves_drafts_and_rejects_removing_parked_draft()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        let (_,Some(config))=history_ipc::split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),root.as_os_str().to_owned(),"a,b".into()])?else{panic!("config")};
+        m.configure_history_with_drafts(config)?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("draft a")));
+        let switch=m.history_tabs()[1].select.ok_or_else(||invalid("tab b"))?;
+        assert!(m.dispatch(switch));
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("draft b")));
+        m.service_review.test_history_catalog("c,b")?;
+        assert!(!m.history_catalog_adoptable());
+        assert_eq!(m.history_tabs().len(),2);
+        m.service_review.test_history_catalog("c,b,a")?;
+        assert!(m.history_catalog_adoptable());
+        let adopt=m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcAdoptGrants).ok_or_else(||invalid("adopt"))?;
+        assert!(m.dispatch(adopt));assert!(!m.dispatch(adopt));
+        let tabs=m.history_tabs();assert_eq!(tabs.len(),3);
+        assert!(tabs[1].active&&tabs[1].draft&&tabs[2].draft);
+        assert_eq!(m.composer.body_text(),"draft b");
+        let select=tabs[2].select.ok_or_else(||invalid("select a"))?;
+        assert!(m.dispatch(select));assert_eq!(m.composer.body_text(),"draft a");
+        m.service_review.test_history_catalog("a,b")?;
+        let adopt=m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcAdoptGrants).ok_or_else(||invalid("remove empty c"))?;
+        assert!(m.dispatch(adopt));assert_eq!(m.history_tabs().len(),2);
+        assert_eq!(m.composer.body_text(),"draft a");Ok(())
+    }
+
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[test]
     fn live_history_composer_does_not_depend_on_fixture_chat_index()->io::Result<()>{
         let temp=tempfile::tempdir()?;
         let root=temp.path();

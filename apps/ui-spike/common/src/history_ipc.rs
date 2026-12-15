@@ -179,9 +179,30 @@ fn discover_grants(directory:&std::path::Path)->io::Result<(Vec<ConversationId>,
     let ids=history::parse_chat_grants(&reply.grants.join(",")).map_err(|_|invalid())?;
     Ok((ids,reply.grant_info))
 }
+#[derive(Clone)]
 pub(crate) struct GrantSnapshot{observed:Vec<ConversationId>,metadata:Vec<history::GrantInfo>,configured:Vec<ConversationId>}
 impl GrantSnapshot{
     pub(crate) fn observed(&self)->&[ConversationId]{&self.observed}
+    #[cfg(test)]
+    pub(crate) fn test_observation(config:&Config,raw:&str)->io::Result<Self>{
+        let observed=history::parse_chat_grants(raw).map_err(|_|io::Error::other("invalid test grant list"))?;
+        Ok(Self{configured:config.chats().to_vec(),observed,metadata:Vec::new()})
+    }
+    pub(crate) fn tab_label(&self,id:&ConversationId,l:Locale)->String{
+        let tr=|en,es|if l==Locale::Es{es}else{en};
+        let canonical=id.as_str().escape_default().to_string();
+        if !self.observed.contains(id){return format!("{canonical} · {}",tr("not in last grant list","fuera del último permiso"));}
+        let Some(info)=self.metadata.iter().find(|m|m.id==id.as_str()).and_then(|m|m.info.as_ref())else{return canonical;};
+        match history::ChatState::try_from(info.state){
+            Ok(history::ChatState::Live)=>match &info.title{
+                Some(title)=>format!("{} · {canonical} ({})",title.escape_default(),tr("last observed","última consulta")),
+                None=>format!("{canonical} · {}",tr("last observed live","activa en última consulta")),
+            },
+            Ok(history::ChatState::Absent)=>format!("{canonical} · {}",tr("last observed absent","no creada en última consulta")),
+            Ok(history::ChatState::Deleted)=>format!("{canonical} · {}",tr("last observed deleted","eliminada en última consulta")),
+            _=>canonical,
+        }
+    }
     pub(crate) fn lines(&self,l:Locale)->Vec<String>{
         let tr=|en,es|if l==Locale::Es{es}else{en};
         let mut rows=vec![tr("Daemon conversation grants (read-only observation)","Permisos de conversación del daemon (observación de solo lectura)").into()];
@@ -414,6 +435,9 @@ mod tests{
         assert!(rows.iter().any(|s|s=="a · not granted by current daemon"));
         assert!(rows.iter().any(|s|s=="Title: Example"));assert!(rows.iter().any(|s|s=="Observed state: Deleted"));
         assert!(rows.iter().any(|s|s=="Last sequence: 5"));
+        assert_eq!(snapshot.tab_label(&ids("b")?[0],Locale::En),"Example · b (last observed)");
+        assert!(snapshot.tab_label(&ids("c")?[0],Locale::En).contains("deleted"));
+        assert!(snapshot.tab_label(&ids("a")?[0],Locale::En).contains("not in last grant list"));
         Ok(())
     }
     #[test]fn multi_chat_config_preserves_exact_target_and_rejects_shared_directory()->io::Result<()>{

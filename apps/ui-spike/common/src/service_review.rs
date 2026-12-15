@@ -240,6 +240,8 @@ pub(crate) struct View{
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     history_admin:crate::history_ipc::admin::Admin,
     #[cfg(all(target_os="linux",feature="history-ipc"))]
+    history_catalog_observation:Option<crate::history_ipc::GrantSnapshot>,
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
     preferences_ipc:Option<crate::preferences_ipc::Config>,
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     preferences_view:crate::preferences_ipc::View,
@@ -726,7 +728,7 @@ impl View{
                 Command::HistoryAdminPoll=>self.history_admin.poll(),
                 _=>false,
             };
-            if changed&&matches!(c,Command::HistoryAdminConfirm|Command::HistoryAdminPoll){self.result=None;}
+            if changed&&matches!(c,Command::HistoryAdminConfirm|Command::HistoryAdminPoll){self.result=None;self.history_catalog_observation=None;}
             changed
         }
         #[cfg(not(all(target_os="linux",feature="history-ipc")))]
@@ -907,6 +909,23 @@ impl View{
             self.parked_history_outboxes.insert(previous,previous_outbox);
         }
         self.advance()
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_tab_label(&self,id:&ai_domain::ConversationId,l:Locale)->String{
+        self.history_catalog_observation.as_ref().map_or_else(||id.as_str().escape_default().to_string(),|g|g.tab_label(id,l))
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_catalog_review_visible(&self)->bool{
+        matches!(&self.result,Some((Panel::Chat,Ok(Review::HistoryGrants(_)))))
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[cfg(test)]
+    pub(crate) fn test_history_catalog(&mut self,raw:&str)->io::Result<()>{
+        let config=self.history_ipc.as_ref().ok_or_else(||io::Error::other("missing config"))?;
+        let grants=crate::history_ipc::GrantSnapshot::test_observation(config,raw)?;
+        if !self.advance(){return Err(io::Error::other("revision exhausted"));}
+        self.history_catalog_observation=Some(grants.clone());
+        self.result=Some((Panel::Chat,Ok(Review::HistoryGrants(grants))));Ok(())
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn history_catalog_candidate(&self)->Option<&[ai_domain::ConversationId]>{
@@ -1356,7 +1375,7 @@ impl View{
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         let receipt=if self.history_ipc_panel(p)&&command==Command::HistoryIpcReadReceipt{Some((self.history_ipc.clone()?,self.history_outbox.receipt_read()?))}else{None};
         #[cfg(all(target_os="linux",feature="history-ipc"))]
-        let grants=if self.history_ipc_panel(p)&&command==Command::HistoryIpcGrants{self.history_ipc.clone()}else{None};
+        let grants=if self.history_ipc_panel(p)&&command==Command::HistoryIpcGrants{self.history_catalog_observation=None;self.history_ipc.clone()}else{None};
         #[cfg(all(target_os="linux",feature="context-checkpoint"))]
         let checkpoint=if self.checkpoint_panel(p)&&command==Command::CheckpointRead{self.context_checkpoint.clone()}else{None};
         #[cfg(all(target_os="linux",feature="agent-status"))]
@@ -1452,6 +1471,8 @@ impl View{
         let origin=pending.panel;
         let discard=pending.cancel.load(Ordering::Acquire)||p!=origin;
         self.pending=None;if discard{return None;}
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if let Ok(Review::HistoryGrants(grants))=&result{self.history_catalog_observation=Some(grants.clone());}
         let failed=result.is_err();self.result=Some((origin,result));
         failed.then_some(Notice::Failed)
     }

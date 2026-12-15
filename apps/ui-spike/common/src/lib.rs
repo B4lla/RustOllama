@@ -583,6 +583,9 @@ impl Model {
         if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
             let count=self.parked_history_drafts.values().filter(|(draft,_,title)|draft.has_draft()||title.has_draft()).count();
             lines.push(if self.locale()==Locale::Es{format!("Borradores de otras conversaciones en memoria: {count}")}else{format!("Other conversation drafts in memory: {count}")});
+            if self.service_review.history_catalog_review_visible()&&!self.history_catalog_adoptable(){
+                lines.push(if self.locale()==Locale::Es{"No se puede aplicar la lista: sin cambios o chat activo, borradores, recibos u operación pendientes. No se pierde ninguna pestaña.".into()}else{"Cannot apply list: no changes or active chat, drafts, receipts or operation prevent adoption. No tab is lost.".into()});
+            }
             if let Some((remove,ok))=self.history_checkpoint_status{
                 lines.push(self.text(match (remove,ok){(false,true)=>Text::HistoryDraftSaved,(true,true)=>Text::HistoryDraftRemoved,(_,false)=>Text::HistoryDraftFailed}).into());
             }
@@ -680,7 +683,7 @@ impl Model {
                         self.parked_history_drafts.get(chat.as_str()).is_some_and(|(c,_,title)|c.has_draft()||title.has_draft())
                     };
                     let select=if switchable&&!active{u8::try_from(index).ok().and_then(|i|self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatSelect(i)))}else{None};
-                    HistoryTab{name:chat.as_str().chars().flat_map(char::escape_default).collect(),active,draft,
+                    HistoryTab{name:self.service_review.history_tab_label(chat,self.locale()),active,draft,
                         pending:self.service_review.history_pending_label(chat.as_str(),self.locale()).map(str::to_owned),select}
                 }).collect();
             }
@@ -860,7 +863,7 @@ impl Model {
     fn dispatch_inner(&mut self, action: Action) -> bool {
         // Do not silently cancel an active IME composition to switch or checkpoint.
         #[cfg(all(target_os="linux",feature="history-ipc"))]
-        if matches!(action,Action::ServiceReview{command:ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext|ServiceReviewCommand::HistoryChatSelect(_)|ServiceReviewCommand::HistoryDraftCheckpoint(..),..})&&self.composition.is_some(){return false;}
+        if matches!(action,Action::ServiceReview{command:ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext|ServiceReviewCommand::HistoryChatSelect(_)|ServiceReviewCommand::HistoryDraftCheckpoint(..)|ServiceReviewCommand::HistoryIpcAdoptGrants,..})&&self.composition.is_some(){return false;}
          self.pointer_end();
         self.composition_cancel();
         if self.workspace_view.mutation_in_flight() && !matches!(action,Action::SetLocale(_)|Action::SetTheme(_)){return false;}
