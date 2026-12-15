@@ -230,6 +230,21 @@ impl ProductCredentials {
             _ => Err(Error::Denied),
         }
     }
+    /// Initialize only the non-secret native registration directory under
+    /// the original F01 lease. Never create a vault or enable the broker.
+    pub async fn initialize_native_registry(&mut self, confirmed: bool) -> Result<(), Error> {
+        if !confirmed || self.recovery_required() || self.summary().available
+            || self.summary().dispatch_held != Some(false) {
+            return Err(Error::Denied);
+        }
+        self.maintain_once().await?;
+        if self.summary().available || self.summary().dispatch_held != Some(false) {
+            return Err(Error::Denied);
+        }
+        crate::native_registration::Registry::initialize(self.instance.as_ref())
+            .await.map_err(|_| Error::Directory)?;
+        self.maintain_once().await
+    }
     /// Exact pair for the Codex/Claude product library launchers. Retain
     /// this owner throughout all native work and do not substitute a broker.
     /// A clone of the Arc does not authorize dispatch by itself.
@@ -744,12 +759,13 @@ fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed
 /// Explicit daemon entrypoint. Startup commands change startup journals.
 /// Serve retains the same lease and exposes only read-only metadata.
 /// Never accept credentials or provider secrets here.
-pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
+pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials registry-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupAction {
     Reopen,
     Provision,
     Serve,
+    RegistryInit,
 }
 fn installation_hex(raw: &str) -> Option<Hash> {
     if raw.len() != 64
@@ -824,6 +840,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
         Some("reopen") => StartupAction::Reopen,
         Some("provision") => StartupAction::Provision,
         Some("serve") => StartupAction::Serve,
+        Some("registry-init") => StartupAction::RegistryInit,
         _ => return Err(cli_error()),
     };
     if confirmation != "--reviewed-boundary" {
@@ -870,7 +887,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
         }
     }
     let mut owner = match action {
-        StartupAction::Reopen | StartupAction::Serve => {
+        StartupAction::Reopen | StartupAction::Serve | StartupAction::RegistryInit => {
             ProductCredentials::reopen(&dir, installation, witness, vault, true).await
         }
         StartupAction::Provision => {
@@ -892,6 +909,17 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
             .dispatch_held
             .map_or("unknown", |v| if v { "true" } else { "false" })
     );
+    if action == StartupAction::RegistryInit {
+        let prompt = format!("Initialize the private non-secret native registration directory under {:?}. Existing registry paths will not be overwritten. No login or broker enablement.", dir);
+        if !terminal.challenge(&prompt, std::time::Duration::from_secs(20))
+            .await.map_err(|_| cli_error())? {
+            return Err(cli_error());
+        }
+        let result = owner.initialize_native_registry(true).await.map_err(|_| cli_error());
+        let suspended = owner.suspend().await.map_err(|_| cli_error());
+        result.and(suspended)?;
+        println!("native_registry_initialized=true authentication_enabled=false");
+    }
     if let Some(signals) = signals.as_mut() {
         serve_inventory(&mut owner, &dir, signals).await?;
     }
