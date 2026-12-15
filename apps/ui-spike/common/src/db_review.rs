@@ -193,6 +193,21 @@ pub(crate) fn run(dir:&Path,request:OfflineRequest,cancel:&AtomicBool)->Result<O
     let result=rt.block_on(ai_persistence::review_existing(dir,request)).map_err(error)?;
     catalog_capture::check(cancel)?;Ok(result)
 }
+pub(crate) fn verify_activation(dir:&Path,binding:FileBinding,chat:Option<ConversationId>,source:Option<MappingSource>,cancel:&AtomicBool)->Result<FileBinding,Failure>{
+    let validate_paths=||->Result<(),Failure>{
+        for path in [&binding.root,&binding.control]{binding_path(&path.as_os_str().to_owned()).map_err(|_|Failure::UnsafeFile)?;}
+        if overlap(&binding.root,&binding.control){return Err(Failure::UnsafeFile);}
+        if let Some(source)=&source{if !source.read(cancel)?.contains(&binding){return Err(Failure::Changed);}}
+        Ok(())
+    };
+    validate_paths()?;
+    let request=OfflineRequest::MappingScope{workspace:binding.workspace.clone(),project:binding.project.clone(),chat:chat.clone()};
+    match run(dir,request,cancel)?{
+        OfflineSnapshot::MappingScope{workspace,project,chat:observed} if workspace==binding.workspace&&project==binding.project&&observed==chat=>{},
+        _=>return Err(Failure::Invalid),
+    }
+    validate_paths()?;catalog_capture::check(cancel)?;Ok(binding)
+}
 pub(crate) fn mutate(dir:&Path,operation:ai_persistence::OfflineMutation)->Result<(),Failure>{
     let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
     rt.block_on(ai_persistence::mutate_existing(dir,operation)).map_err(error)
@@ -342,6 +357,9 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
             rows.push(format!("{}: {} ({}) · {}: {}",tr(l,"Project catalog","Catálogo de proyectos"),workspace.as_str(),records.len(),
                 tr(l,"After ID","Después de ID"),after.as_ref().map(|id|id.as_str()).unwrap_or("—")));
             for (i,p) in records.iter().enumerate(){rows.push(format!("{}. {} · {}",i+1,p.id.as_str(),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
+        }
+        OfflineSnapshot::MappingScope{workspace,project,chat}=>{
+            rows.push(format!("{}: {} / {} / {}",tr(l,"Verified local scope","Ámbito local comprobado"),workspace.as_str(),project.as_ref().map(|p|p.as_str()).unwrap_or("—"),chat.as_ref().map(|c|c.as_str()).unwrap_or("—")));
         }
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));
