@@ -8,6 +8,8 @@ use super::super::{binary_sha256,status};
 pub mod principal;
 #[cfg(feature="claude-windows-acl-lab")]
 pub mod acl;
+#[cfg(feature="claude-windows-ipc-lab")]
+pub mod pipe_peer;
 use sha2::{Digest,Sha256};
 use std::{ffi::OsString,io::{self,IsTerminal},path::{Path,PathBuf},process::{Command,ExitStatus}};
 

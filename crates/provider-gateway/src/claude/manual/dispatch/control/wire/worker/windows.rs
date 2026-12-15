@@ -3,7 +3,7 @@
 //! product activation requires an independent concrete SID/DACL verifier.
 use super::{Authority,Error as WorkerError,Host,Principal,Progress,Worker};
 use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained,
-    native::catalog::windows::{acl,principal::{Principal as NativePrincipal,PeerPin}}};
+    native::catalog::windows::{acl,pipe_peer,principal::{Principal as NativePrincipal,PeerPin}}};
 use std::{future::Future,io::{self,Read,Write},task::{Context,Poll,Waker}};
 use tokio::net::windows::named_pipe::{NamedPipeServer,PipeEnd,PipeMode};
 
@@ -18,9 +18,9 @@ pub trait Security{
     fn verify_listener(&mut self,pipe:&NamedPipeServer)->Result<(),Error>;
     fn admit(&mut self,pipe:&NamedPipeServer)->Result<Principal,Error>;
     fn revalidate(&mut self,pipe:&NamedPipeServer,principal:&Principal)->Result<(),Error>;
-    /// Obtain the actual accepted client process from OS pipe/token evidence
-    /// and compare with trusted launcher identity. Default deny, never a
-    /// PID supplied by a wire request or inferred from the Principal.
+    /// Independently supply the expected trusted launcher process identity.
+    /// The endpoint also queries the actual pipe PID and session itself;
+    /// a PID from wire input or the Principal is never sufficient.
     fn client_process(&mut self,_pipe:&NamedPipeServer,_principal:&Principal)->Result<ProcessRef,Error>{
         Err(Error::Security)
     }
@@ -103,6 +103,7 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         if self.security.client_process(&peer.stream.pipe,&peer.connection.principal)?!=*process{
             return Err(Error::Security);
         }
+        pipe_peer::verify(&peer.stream.pipe,true,native,process).map_err(|_|Error::Security)?;
         acl::check_pipe(native,&peer.stream.pipe).map_err(|_|Error::Security)?;
         native.recheck_peer(&peer.stream.token).map_err(|_|Error::Security)?;
         peer.stream.client.require_alive(None).map_err(|_|Error::Security)
@@ -150,6 +151,7 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         acl::check_pipe(native,&pipe).map_err(|_|Error::Security)?;
         if native.owner()!=&principal.owner{return Err(Error::Security);}
         let process=self.security.client_process(&pipe,&principal)?;
+        pipe_peer::verify(&pipe,true,native,&process).map_err(|_|Error::Security)?;
         let client=WindowsRetained::open(&process,None).map_err(|_|Error::Security)?;
         self.security.revalidate(&pipe,&principal)?;
         if self.security.client_process(&pipe,&principal)?!=process{return Err(Error::Security);}
@@ -158,6 +160,7 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         self.security.revalidate(&pipe,&principal)?;
         if self.security.client_process(&pipe,&principal)?!=process{return Err(Error::Security);}
         native.recheck_peer(&token).map_err(|_|Error::Security)?;
+        pipe_peer::verify(&pipe,true,native,&process).map_err(|_|Error::Security)?;
         acl::check_pipe(native,&pipe).map_err(|_|Error::Security)?;
         self.worker.attach(Stream{pipe,client,token},principal).map_err(Error::Worker)?;
         Ok(progress)

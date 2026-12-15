@@ -3,7 +3,7 @@
 //! This adapter never opens an arbitrary path or inherits an unverified pipe.
 use super::{Client,ConnectionBinding,Operation,Snapshot,MAX_FRAME};
 use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained,
-    native::catalog::windows::{acl,principal::{Principal as NativePrincipal,PeerPin}}};
+    native::catalog::windows::{acl,pipe_peer,principal::{Principal as NativePrincipal,PeerPin}}};
 use std::time::Duration;
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{NamedPipeClient,PipeEnd,PipeMode},time::timeout};
 
@@ -26,7 +26,9 @@ impl<B:Security> Session<B>{
         }
         self.daemon.require_alive(None).map_err(|_|Error::Peer)?;
         acl::check_pipe(&self.native,&self.pipe).map_err(|_|Error::Security)?;
+        pipe_peer::verify(&self.pipe,false,&self.native,self.daemon.process()).map_err(|_|Error::Security)?;
         self.security.verify_server(&self.pipe,self.daemon.process())?;
+        pipe_peer::verify(&self.pipe,false,&self.native,self.daemon.process()).map_err(|_|Error::Security)?;
         acl::check_pipe(&self.native,&self.pipe).map_err(|_|Error::Security)?;
         if self.native.owner()!=self.client.binding().owner(){return Err(Error::Security);}
         self.native.recheck_peer(&self.token).map_err(|_|Error::Security)?;
@@ -37,6 +39,7 @@ impl<B:Security> Session<B>{
     pub fn from_open_pipe(pipe:NamedPipeClient,daemon:ProcessRef,security:B,binding:ConnectionBinding)->Result<Self,Error>{
         let native=NativePrincipal::current().map_err(|_|Error::Security)?;
         if native.owner()!=binding.owner(){return Err(Error::Security);}
+        pipe_peer::verify(&pipe,false,&native,&daemon).map_err(|_|Error::Security)?;
         let daemon=WindowsRetained::open(&daemon,None).map_err(|_|Error::Peer)?;
         let token=native.pin_process(daemon.process()).map_err(|_|Error::Security)?;
         let mut session=Self{pipe,client:Client::new(binding),daemon,security,native,token};
