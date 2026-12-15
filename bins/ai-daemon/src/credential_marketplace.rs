@@ -129,9 +129,9 @@ pub mod mcp_sessions {
         Approval, Decision, Request, Action,
         connector_oauth::{Binding, custody::Book},
         connector_session::{self as session, Error, Host},
-        connectors::{Binding as ToolBinding, ConnectorManager, Exposure},
+        connectors::{Binding as ToolBinding, ConnectorManager, Exposure, selection::{AccountSettings, Change}},
         mcp_call::{self, Profile},
-        toolset::ToolDescriptor,
+        toolset::{ToolDescriptor, ToolExposureMode},
         mcp_discovery::{self as mcp, ReviewedTool, Target},
         mcp_legacy::{self, close::Outcome},
         web_policy::RemotePolicy,
@@ -167,6 +167,15 @@ pub mod mcp_sessions {
         ) -> Result<mcp_call::Output, Error>;
     }
 
+    /// Current upper grants must permit both the descriptor and the exact
+    /// requested exposure mode. An exposure never grants invocation.
+    pub trait SelectionAuthority: Authority {
+        fn allows_exposure(
+            &mut self, binding: &Binding, settings_revision: u64,
+            descriptor: &ToolDescriptor, mode: ToolExposureMode,
+        ) -> bool;
+    }
+
     struct FencedHost<'a, A> {
         binding: &'a Binding,
         effective: &'a Effective,
@@ -192,7 +201,7 @@ pub mod mcp_sessions {
             &mut self, request: &Request, description: &str, deadline: u64,
         ) -> Result<Approval, Error> {
             if request.scope != self.binding.scope
-                || !matches!(request.action, Action::Network | Action::Credential | Action::Read)
+                || !matches!(request.action, Action::Network | Action::Credential | Action::Read | Action::Write)
                 || self.effective.policy.decide(request) != Decision::Ask
                 || !self.current().is_some_and(|t| t < deadline)
             {
@@ -325,12 +334,112 @@ pub mod mcp_sessions {
             )
         }
 
+        /// Restrict every account-scoped operation to this authenticated
+        /// credential binding, not merely the conversation identity.
+        fn check_target(&self, target: &Target) -> Result<(), Error> {
+            let b = self.host.binding;
+            if target.scope != b.scope
+                || target.binding.key.connector != b.connector
+                || target.binding.key.account != b.account
+                || target.binding.manifest_sha256 != b.manifest
+                || target.binding.policy_revision != b.policy_revision
+                || target.account_epoch != b.account_epoch
+            {
+                return Err(Error::Denied);
+            }
+            Ok(())
+        }
+
+        /// Account-scoped UI projection. Never include other accounts or
+        /// claim a live connection from a stale manager observation.
+        pub fn selections(
+            &mut self, manager: &mut ConnectorManager, book: &mut Book,
+            target: &Target,
+        ) -> Result<(u64, AccountSettings), Error> {
+            self.check_target(target)?;
+            let now = self.host.current().ok_or(Error::Expired)?;
+            let binding = self.host.binding;
+            book.token(manager, binding, &target.endpoint, target.authorization, now)
+                .map_err(Error::OAuth)?;
+            let snapshot = manager.selection_snapshot(now, true)
+                .map_err(|_| Error::Stale)?;
+            let account = snapshot.connectors.into_iter()
+                .flat_map(|c| c.accounts)
+                .find(|a| a.binding == target.binding)
+                .ok_or(Error::Stale)?;
+            let final_now = self.host.current().ok_or(Error::Expired)?;
+            if final_now >= account.expires_ms {
+                return Err(Error::Expired);
+            }
+            book.token(manager, binding, &target.endpoint, target.authorization, final_now)
+                .map_err(Error::OAuth)?;
+            Ok((snapshot.revision, account))
+        }
+
+        /// Atomic mode change after a private review of the exact old and
+        /// new modes. No direct mutation API or unreviewed activation.
+        pub fn select(
+            &mut self, manager: &mut ConnectorManager, book: &mut Book,
+            target: &Target, expected: u64, changes: &[Change],
+            disable_all: bool,
+        ) -> Result<u64, Error>
+        where A: SelectionAuthority,
+        {
+            self.check_target(target)?;
+            let now = self.host.current().ok_or(Error::Expired)?;
+            let binding = self.host.binding;
+            let expiry = book.token(manager, binding, &target.endpoint, target.authorization, now)
+                .map_err(Error::OAuth)?.expires();
+            let review = manager.preview_selection_fresh(
+                &target.binding, expected, changes, disable_all, now, true,
+            ).map_err(|_| Error::Stale)?;
+            let deadline = expiry.min(review.expires_ms());
+            let revision = self.host.effective.revision;
+            for setting in review.requested() {
+                if setting.mode != ToolExposureMode::Off
+                    && !self.host.authority.allows_exposure(binding, revision, &setting.descriptor, setting.mode)
+                {
+                    return Err(Error::Denied);
+                }
+                self.host.current().filter(|t| *t < deadline).ok_or(Error::Expired)?;
+            }
+            let mut description = format!(
+                "Review tool exposure changes for {}/{} (no execution permission):",
+                binding.connector, binding.account,
+            );
+            for (old, new) in review.previous().iter().zip(review.requested()) {
+                if old.mode != new.mode {
+                    description.push_str(&format!(
+                        "\n{}: {:?} -> {:?}", new.descriptor.key.name, old.mode, new.mode,
+                    ));
+                }
+            }
+            let approval = self.host.approve(review.request(), &description, deadline)?;
+            // Consent may take time. Revalidate ALL retained enabled modes
+            // and credential lifetime before committing the atomic change.
+            for setting in review.requested() {
+                if setting.mode != ToolExposureMode::Off
+                    && !self.host.authority.allows_exposure(binding, revision, &setting.descriptor, setting.mode)
+                {
+                    return Err(Error::Denied);
+                }
+                self.host.current().filter(|t| *t < deadline).ok_or(Error::Expired)?;
+            }
+            let now = self.host.current().filter(|t| *t < deadline).ok_or(Error::Expired)?;
+            book.token(manager, binding, &target.endpoint, target.authorization, now)
+                .map_err(Error::OAuth)?;
+            manager.apply_selection(
+                review, &target.binding, &self.host.effective.policy, approval, now, true,
+                |_, _| true,
+            ).map_err(|_| Error::Stale)
+        }
+
         /// Read-only execution with live schema/handle authorization,
         /// exact user approval and output review before leaving the daemon.
         pub async fn invoke_read<C, F>(
             &mut self, manager: &mut ConnectorManager, book: &mut Book,
             target: &Target, discovery: &Discovery, exposure: Exposure,
-            arguments: mcp_call::Value, deadline: u64, cancel: F,
+            arguments_json: &str, deadline: u64, cancel: F,
         ) -> Result<mcp_call::Output, Error>
         where A: CallAuthority, C: Future<Output = ()>, F: FnMut() -> C,
         {
@@ -350,8 +459,8 @@ pub mod mcp_sessions {
                 Discovery::Stateless(s) => Profile::Stateless(s),
                 Discovery::Streamable2025(s) => Profile::Streamable2025(s),
             };
-            let plan = mcp_call::Plan::prepare(
-                manager, target, profile, exposure, arguments, now, deadline,
+            let plan = mcp_call::Plan::prepare_json(
+                manager, target, profile, exposure, arguments_json, now, deadline,
                 |descriptor, schema, args| self.host.authority.validate_read(
                     binding, revision, descriptor, schema, args,
                 ),
