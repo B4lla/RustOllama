@@ -864,6 +864,8 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     let model = RwSignal::new(model);
     let ui = ReadUi { model, window_id, scope: Scope::current(), editor_focus: RwSignal::new(None), workspace_focus: RwSignal::new(None), navigation_focus: RwSignal::new(None), ime_token: RwSignal::new(None) };
     ui.pump();
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    {ui.pump_codex_runtime();ui.pump_claude_runtime();}
     let groups=dyn_stack(
         move ||model.with(Model::navigation_groups),|entry|*entry,
         move |(group,active)|optional_control(ControlSpec{id:group.id(),label:group.label(),action:(!active).then_some(Action::Select(group.landing())),selected:active},ui),

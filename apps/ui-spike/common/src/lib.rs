@@ -595,6 +595,15 @@ impl Model {
         if self.history_title.has_draft()||self.parked_history_drafts.values().any(|(draft,_,title)|draft.has_draft()||title.has_draft()){return true;}
         false
     }
+    fn runtime_provider_configured(&self)->bool{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {self.codex_runtime.configured()||self.claude_runtime.configured()}
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {false}
+    }
+    fn live_provider_panel(&self)->bool{
+        self.runtime_provider_configured()||self.service_review.live_provider_panel(Panel::Providers)
+    }
     pub fn diagnostic_visible(&self)->bool {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.display.panel==Panel::Providers&&(self.codex_runtime.configured()||self.claude_runtime.configured()){return true;}
@@ -647,10 +656,13 @@ impl Model {
     }
 
     pub fn diagnostic_lines(&self) -> Vec<String> {
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.display.panel==Panel::Providers&&self.runtime_provider_configured(){
+            let mut lines=self.codex_runtime.lines(self.locale(),self.codex_saved_receipt().as_ref());
+            lines.extend(self.claude_runtime.lines(self.locale()));return lines;
+        }
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
         lines.extend(self.service_review.lines(self.display.panel,self.locale()));
-        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if self.display.panel==Panel::Providers{lines.extend(self.codex_runtime.lines(self.locale(),self.codex_saved_receipt().as_ref()));lines.extend(self.claude_runtime.lines(self.locale()));}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
             let count=self.parked_history_drafts.values().filter(|(draft,_,title)|draft.has_draft()||title.has_draft()).count();
@@ -2087,6 +2099,29 @@ mod integrated_startup_tests {
         assert!(!model.diagnostic_controls().is_empty());
         assert!(!instance.exists());
         Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]
+    fn both_live_runtimes_hide_fixture_actions_and_fence_workers_on_navigation()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let root=dir.path();std::fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let claude=root.join("claude-host");let codex=root.join("codex-host");
+        let args=vec![root.as_os_str().to_owned(),"--claude-runtime".into(),claude.clone().into_os_string(),
+            "session-c".into(),"account-c".into(),"--codex-runtime".into(),codex.clone().into_os_string(),
+            "session-x".into(),"run-x".into(),"account-x".into(),"1".into()];
+        let mut model=model_from_startup_args(args)?;
+        assert!(model.dispatch(Action::Select(Panel::Providers)));
+        assert!(model.provider_controls().is_empty());assert!(model.display.rows.is_empty());
+        assert!(model.diagnostic_visible());
+        assert!(model.diagnostic_lines().iter().any(|line|line.contains("Codex")));
+        assert!(model.diagnostic_lines().iter().any(|line|line.contains("Claude")));
+        assert!(model.take_codex_runtime().is_some());assert!(model.take_claude_runtime().is_some());
+        assert!(model.take_codex_runtime().is_none());assert!(model.take_claude_runtime().is_none());
+        assert!(model.dispatch(Action::Select(Panel::Overview)));
+        assert!(model.take_codex_runtime().is_none());assert!(model.take_claude_runtime().is_none());
+        assert!(model.dispatch(Action::Select(Panel::Providers)));
+        assert!(model.take_codex_runtime().is_some());assert!(model.take_claude_runtime().is_some());
+        assert!(!claude.exists()&&!codex.exists());Ok(())
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="offline-db"))]
     #[test]

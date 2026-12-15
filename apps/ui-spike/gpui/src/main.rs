@@ -1192,6 +1192,8 @@ fn make_shell(model: Model, window: &mut Window, cx: &mut Context<Shell>) -> She
     let history_title_focus=cx.focus_handle().tab_index(0).tab_stop(true);
     let mut shell = Shell { model, editor_focus, composer_focus, history_title_focus, primary: PaneList::new(), secondary: PaneList::new(), native_token: None };
     shell.pump_read(cx);
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    {shell.pump_codex_runtime(cx);shell.pump_claude_runtime(cx);}
     shell
 }
 
