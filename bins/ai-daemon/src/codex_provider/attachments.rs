@@ -22,6 +22,9 @@ use ai_tool_broker::Policy;
 pub struct SavedAttachments<'a> {
     prompt: SavedPrompt,
     attachments: CodexPlan<'a>,
+    // Exact ordered provenance captured from the same reviewed F09 objects.
+    // Local terminal only: never serialize source labels or hashes to IPC.
+    source_review: String,
     digest: [u8; 32],
     expires_ms: u64,
 }
@@ -109,7 +112,14 @@ pub async fn prepare<'a, A: Authority, S: AnchorStore>(
     // Bind ordering and provenance even if two distinct sources produce
     // identical reviewed plaintext. No opaque IPC path becomes authority.
     h.update((attachments.len() as u64).to_le_bytes());
-    for a in attachments {
+    let mut source_review=String::new();
+    use std::fmt::Write as _;
+    fn hex(bytes:[u8;32])->String{bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")}
+    for (index,a) in attachments.iter().enumerate() {
+        let _=write!(source_review,"\nAttachment {}: original {} sha256={} / derivative {} sha256={} / provenance={} / revision={}",
+            index+1,a.fragment.original().label.as_str().escape_default(),hex(a.fragment.original().hash),
+            a.fragment.derivative().label.as_str().escape_default(),hex(a.fragment.derivative().hash),
+            hex(a.fragment.provenance()),a.fragment.revision());
         for source in [a.fragment.original(), a.fragment.derivative()] {
             let label = source.label.as_str().as_bytes();
             h.update((label.len() as u64).to_le_bytes());
@@ -123,6 +133,7 @@ pub async fn prepare<'a, A: Authority, S: AnchorStore>(
     Ok(SavedAttachments {
         prompt,
         attachments: plan,
+        source_review,
         digest: h.finalize().into(),
         expires_ms,
     })
@@ -323,6 +334,33 @@ impl<'a> Endpoint<'a> {
     }
     pub(super) fn has_plan(&self) -> bool {
         self.plan.is_some()
+    }
+    /// Exact local review, not a wire response. The whole rendered payload,
+    /// canonical message, provider route, destination and ordered sources
+    /// are shown together; the digest is retained only by the owner.
+    #[cfg(feature="canonical-provider-host")]
+    pub(super) fn local_review(&self,intent:&BatchIntent,now:u64)->Result<(String,[u8;32]),Error>{
+        if self.pending.as_ref()!=Some(intent)||now<self.last_now||now>=intent.expires_ms{return Err(Error::Binding);}
+        let p=self.plan.as_ref().ok_or(Error::Binding)?;
+        let route=&p.prompt.route;
+        let selection=route.binding().selection();
+        let d=p.destination();
+        let hex=|bytes:[u8;32]|bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let text=format!(
+            "Export reviewed attachment text through Codex subscription. Batch {} / revision {} / account {} epoch {} / session {} / run {} / model {} / conversation {} / saved message {} #{} / endpoint {} / transport {}.{}\nExact escaped outgoing text ({} bytes):\n{}",
+            intent.batch.as_str().escape_default(),intent.revision,p.prompt.expected.account.id.escape_default(),
+            p.prompt.expected.account.epoch,intent.session.as_str().escape_default(),intent.run.as_str().escape_default(),
+            selection.model.as_str().escape_default(),selection.scope.conversation.as_str().escape_default(),
+            p.message_id().as_str().escape_default(),p.message_sequence(),hex(d.endpoint),hex(d.transport),
+            p.source_review,p.preview().len(),p.preview().escape_default());
+        Ok((text,p.digest()))
+    }
+    /// Refusal/expiry consumes the exact reviewed batch. A withdrawal
+    /// that already removed it is not permission to consume a new proposal.
+    #[cfg(feature="canonical-provider-host")]
+    pub(super) fn discard_pending(&mut self,intent:&BatchIntent)->Result<bool,Error>{
+        if self.pending.as_ref()!=Some(intent){return Ok(false);}
+        self.advance()?;self.pending=None;self.plan=None;Ok(true)
     }
     /// Before publishing status, recheck the canonical message and live
     /// route. Final F09 ACL/lease checks remain mandatory at dispatch.

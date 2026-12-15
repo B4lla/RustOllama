@@ -257,6 +257,32 @@ impl<'a> HostedRuntime<'a> {
             Controller::Attachments(attachments::Endpoint::new(batch, plan, seed, now)?);
         Ok(())
     }
+    /// Prepare a single batch from the canonical saved message and real
+    /// F09 prepared fragments. No arbitrary client path or approval is
+    /// accepted by the runtime. The host retains the registry and leases.
+    #[cfg(feature="codex-attachment-service")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_attachment_offer<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
+        batch:ai_domain::JobId,message:&MessageId,sequence:u64,
+        selected:&[ai_context_engine::attachment_export::codex::Attachment<'a,'_>],
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        resolve_destination:impl FnOnce(&TextRoute)->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        check_read:impl FnMut(&TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)->Result<bool,ai_context_engine::attachment_export::codex::Error>,
+        expires_ms:u64,mut clock:impl FnMut()->u64,
+    )->Result<(),HostError>{
+        if self.closed||self.reconcile||self.published_terminal||self.mode()!=Mode::Active
+            ||self.controller.pending()||self.worker!=Some(run.worker())
+            ||self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        let uid=linux::local_uid()?;
+        let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|Error::Binding)?;
+        let plan=attachments::prepare(db,uid,&self.expected,run,decoder,message,sequence,selected,
+            registry,resolve_destination,check_read,nonce,expires_ms,&mut clock).await?;
+        self.enter_attachments(batch,plan,clock())
+    }
+
     /// Explicit local transition only, never automatic fallback after an
     /// attachment/compaction failure. An outstanding plan requires explicit
     /// discard. A fresh exact ActiveRun is revalidated before publication.
@@ -297,6 +323,94 @@ impl<'a> HostedRuntime<'a> {
         self.published_terminal = false;
         Ok(())
     }
+    /// One bounded poll, canonical check and local exchange in attachment
+    /// mode. Never service the ordinary text controller while a batch
+    /// exists, including during independent terminal confirmation.
+    #[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+    async fn observe_attachments<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&mut Decoder,
+        tick:&mut AttachmentTick,clock:&mut impl FnMut()->u64,
+    )->Result<(),HostError>{
+        if self.closed||self.reconcile||self.published_terminal||self.mode()!=Mode::Attachments
+            ||self.worker!=Some(run.worker())||self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        let uid=linux::local_uid()?;
+        let result=async{
+            self.attachments().ok_or(Error::Binding)?.revalidate(db,run,decoder,&mut *clock).await?;
+            let mut polled=poll_recorded(db,uid,&self.expected,run,decoder,20,&mut *clock).await?;
+            if tick.evidence.len().saturating_add(polled.evidence.len())>1024{
+                return Err(Error::ReconciliationRequired.into());
+            }
+            tick.evidence.append(&mut polled.evidence);
+            tick.handled|=self.serve_history_once(db,&mut *clock).await?;
+            self.attachments().ok_or(Error::Binding)?.revalidate(db,run,decoder,&mut *clock).await?;
+            tick.handled|=self.serve_one(20,&mut *clock).await?;
+            Ok::<(),HostError>(())
+        }.await;
+        // A failed observation is not permission to downgrade to text.
+        if result.is_err(){self.seal();}
+        result
+    }
+    /// Drive the exclusive attachment offer through a real local human
+    /// review. During review keep polling and allow withdrawal. Send only
+    /// after a fresh canonical check and exact one-use F09 confirmation.
+    /// No implicit text-only fallback, no replay after a partial effect.
+    #[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_attachments_terminal<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&mut Decoder,
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        current:&[ai_context_engine::attachment_export::codex::Attachment<'_,'_>],
+        policy:&ai_tool_broker::Policy,
+        resolve_destination:impl FnOnce(&TextRoute)->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        check_acl:impl FnMut(&TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)->Result<(bool,bool),ai_context_engine::attachment_export::codex::Error>,
+        terminal:&mut crate::provider_auth_launcher::Terminal,mut clock:impl FnMut()->u64,
+    )->Result<AttachmentTick,HostError>{
+        let mut tick=AttachmentTick{handled:false,evidence:Vec::new(),ticket:None};
+        self.observe_attachments(db,run,decoder,&mut tick,&mut clock).await?;
+        let Some(intent)=self.attachments().and_then(|e|e.pending().cloned()) else{return Ok(tick);};
+        let now=clock();
+        let (description,digest)=self.attachments().ok_or(Error::Binding)?.local_review(&intent,now)?;
+        let remaining=intent.expires_ms().checked_sub(now).ok_or(Error::Binding)?;
+        if remaining==0{return Err(Error::Binding.into());}
+        let challenge=terminal.challenge(&description,Duration::from_millis(remaining.min(30_000)));
+        tokio::pin!(challenge);
+        let mut timer=tokio::time::interval(Duration::from_millis(20));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let approved=loop{
+            if clock()>=intent.expires_ms()||self.attachments().and_then(|e|e.pending())!=Some(&intent){break false;}
+            tokio::select!{
+                biased;
+                result=&mut challenge=>break result.unwrap_or(false),
+                _=timer.tick()=>self.observe_attachments(db,run,decoder,&mut tick,&mut clock).await?,
+            }
+        };
+        if !approved||clock()>=intent.expires_ms()||self.attachments().and_then(|e|e.pending())!=Some(&intent){
+            if let Some(e)=self.attachments(){e.discard_pending(&intent)?;}
+            return Ok(tick);
+        }
+        self.observe_attachments(db,run,decoder,&mut tick,&mut clock).await?;
+        if self.attachments().and_then(|e|e.pending())!=Some(&intent){return Ok(tick);}
+        let (_,fresh)=self.attachments().ok_or(Error::Binding)?.local_review(&intent,clock())?;
+        if fresh!=digest{return Err(Error::Binding.into());}
+        let mut confirmation=AttachmentApproval{intent:Some(intent.clone()),digest};
+        // Install the uncertainty fence BEFORE the consuming async call.
+        // Keep the existing history only on fully successful send/sample.
+        let history=self.history.take();self.seal();
+        let ticket=match &mut self.controller{
+            Controller::Attachments(e)=>e.execute(&intent,&mut confirmation,db,run,decoder,
+                registry,current,policy,resolve_destination,check_acl,2_000,&mut clock).await?,
+            _=>return Err(Error::Binding.into()),
+        };
+        let seed=next_revision(self.controller.high_water())?;
+        let mut next=controls::Endpoint::new_seeded(self.expected.clone(),clock(),seed)?;
+        next.sample(db,run,decoder,&mut clock).await?;
+        self.pin_worker(run.worker())?;
+        self.controller=Controller::Active(next);self.history=history;self.reconcile=false;
+        tick.ticket=Some(ticket);Ok(tick)
+    }
+
     /// One product-facing active tick on the already admitted and bound
     /// native owner. There is no worker creation or hidden task. A terminal
     /// receipt is not polled again. The caller retains cleanup authority.
@@ -1019,6 +1133,26 @@ impl<'a> HostedRuntime<'a> {
             Ok(Err(e)) => Err(e.into()),
             Err(_) => Ok(false),
         }
+    }
+}
+/// Attachment driver result. A ticket is only a native request receipt,
+/// not a completed response. All observed evidence remains bounded.
+#[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+pub struct AttachmentTick{
+    pub handled:bool,
+    pub evidence:Vec<EvidenceId>,
+    pub ticket:Option<Ticket>,
+}
+#[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+struct AttachmentApproval{
+    intent:Option<attachments::BatchIntent>,
+    digest:[u8;32],
+}
+#[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+impl attachments::Confirmation for AttachmentApproval{
+    fn confirm(&mut self,intent:&attachments::BatchIntent,plan:&attachments::SavedAttachments<'_>,now:u64)->bool{
+        self.intent.take().as_ref()==Some(intent)&&now<intent.expires_ms()
+            &&now<plan.expires_ms()&&plan.digest()==self.digest
     }
 }
 /// Keep the latest full preview while retaining all newly accepted evidence

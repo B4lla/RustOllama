@@ -373,6 +373,63 @@ impl ProductCredentials {
         runtime.resume_successor_terminal(db,broker,run,decoder,next_run,correlation,access,resume,frame_limit,
             terminal,||SystemClock.now_ms().unwrap_or(u64::MAX),review).await
     }
+    /// Prepare an offer on the exact retained product instance from
+    /// already-authorized F09 text derivatives. The file selection/import
+    /// authority is deliberately separate from this native dispatch.
+    #[cfg(feature="codex-attachment-service")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_codex_attachments<'a,A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'a>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,batch:ai_domain::JobId,
+        message:&ai_domain::MessageId,sequence:u64,
+        selected:&[ai_context_engine::attachment_export::codex::Attachment<'a,'_>],
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        resolve_destination:impl FnOnce(&ai_provider_gateway::lifecycle::process::managed::TextRoute)
+            ->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        check_read:impl FnMut(&ai_provider_gateway::lifecycle::process::managed::TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)
+            ->Result<bool,ai_context_engine::attachment_export::codex::Error>,
+        expires_ms:u64,
+    )->Result<(),crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_provider::Error as RuntimeError;
+        self.maintain_once().await.map_err(|_|RuntimeError::Binding)?;
+        let (db,broker)=self.ready_parts().map_err(|_|RuntimeError::Binding)?;
+        let now=SystemClock.now_ms().map_err(|_|RuntimeError::Binding)?;
+        let route=run.review_text_route(now,decoder).map_err(RuntimeError::from)?;
+        crate::canonical_auth::check_native_broker(broker,&route.account().key,now).await.map_err(|_|RuntimeError::Binding)?;
+        runtime.prepare_attachment_offer(db,run,decoder,batch,message,sequence,selected,registry,
+            resolve_destination,check_read,expires_ms,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
+    /// Supervise an already prepared batch and perform the independently
+    /// reviewed exact export. A failure cannot fall back to plain text.
+    #[cfg(feature="codex-attachment-service")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_codex_attachments<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&mut ai_provider_gateway::codex::wire_v2::Decoder,
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        current:&[ai_context_engine::attachment_export::codex::Attachment<'_,'_>],
+        policy:&ai_tool_broker::Policy,
+        resolve_destination:impl FnOnce(&ai_provider_gateway::lifecycle::process::managed::TextRoute)
+            ->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        check_acl:impl FnMut(&ai_provider_gateway::lifecycle::process::managed::TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)
+            ->Result<(bool,bool),ai_context_engine::attachment_export::codex::Error>,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+    )->Result<crate::codex_provider::runtime_host::AttachmentTick,crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_provider::Error as RuntimeError;
+        self.maintain_once().await.map_err(|_|RuntimeError::Binding)?;
+        let (db,broker)=self.ready_parts().map_err(|_|RuntimeError::Binding)?;
+        let now=SystemClock.now_ms().map_err(|_|RuntimeError::Binding)?;
+        let route=run.review_text_route(now,decoder).map_err(RuntimeError::from)?;
+        crate::canonical_auth::check_native_broker(broker,&route.account().key,now).await.map_err(|_|RuntimeError::Binding)?;
+        runtime.drive_attachments_terminal(db,run,decoder,registry,current,policy,resolve_destination,check_acl,
+            terminal,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
     /// Product local revocation uses the same durable broker, including
     /// registered stop delivery. Never interprets revocation as logout.
     pub async fn revoke_codex<S:ai_provider_gateway::codex::profile_journal::AnchorStore>(

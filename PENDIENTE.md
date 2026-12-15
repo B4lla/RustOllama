@@ -580,3 +580,5 @@ PR #32: apertura inicial Codex read-only con confirmación local, ACK nativo aco
 PR #32: confirmación terminal nativa y guardado transaccional de respuestas, creación de sucesor F01 con binding inmutable y resume del mismo proceso/hilo, conservación de IPC de historial tras park exitoso. Limitado a predecesor completado y capability vigente; pendiente autoridad/checkpoint, selección GUI, otros sucesores, launcher Claude y Windows. Sin ejecución ni validación.
 
 PR #32: descubrimiento de run vigente de solo lectura por sesión local autenticada, seguimiento GUI de sesión/cuenta/epoch en destinos con chat explícito, acciones y páginas exact-run; limpiar configuración inválida. Pendiente picker/orquestador y cambios de cuenta explícitos, adjuntos, Claude y Windows. Sin ejecución ni validación.
+
+PR #32: owner de producto prepara oferta de adjuntos F09, driver exclusivo con terminal de texto/destino/provenance, retirada durante review y envío revisado, vuelve a Active sólo con ticket y sample válidos; sin fallback. Pendiente picker/import/ACL/destino concreto y soporte binario autorizado, Claude/Windows. Sin ejecución ni validación.
