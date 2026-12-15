@@ -257,6 +257,28 @@ mod tests{
         j.issued_ms=1011;j.deadline_ms=2011;assert!(db.begin_vault_custody(42,j,0,1011,true).await.is_err());
     }
     #[tokio::test]
+    async fn installation_slot_fence_is_atomic_and_does_not_release_locators(){
+        let d=tempfile::tempdir().unwrap();let mut db=fixture(&d,true).await;
+        let a=intent(Operation::Park,4,10);
+        let f=db.begin_vault_custody(42,a,0,10,true).await.unwrap();
+        db.settle_vault_custody(42,f,Outcome::Acknowledged,11,true).await.unwrap();
+        let mut b=intent(Operation::Park,5,20);b.slot=[6;32];b.locator=[7;32];
+        let f=db.begin_vault_custody(42,b,0,20,true).await.unwrap();
+        db.settle_vault_custody(42,f,Outcome::Acknowledged,21,true).await.unwrap();
+        let slots=[a.slot,b.slot];
+        assert!(db.invalidate_vault_slots(42,Some("other"),&slots,22,true).await.is_err());
+        assert!(db.invalidate_vault_slots(42,Some("alice"),&slots,22,false).await.is_err());
+        assert!(db.invalidate_vault_slots(42,Some("alice"),&slots,15,true).await.is_err());
+        assert!(db.vault_custody_records(42,true).await.unwrap().iter().all(|x|x.state==State::Parked));
+        assert_eq!(db.invalidate_vault_slots(42,Some("alice"),&slots,22,true).await.unwrap(),2);
+        let rows=db.vault_custody_records(42,true).await.unwrap();
+        assert_eq!(rows.len(),2);
+        assert!(rows.iter().all(|x|x.state==State::Uncertain&&x.revision==3));
+        assert_eq!(db.invalidate_vault_slots(42,Some("alice"),&slots,23,true).await.unwrap(),0);
+        let take=Intent{operation:Operation::Take,request:[9;32],issued_ms:24,deadline_ms:1024,..a};
+        assert!(db.begin_vault_custody(42,take,3,24,true).await.is_err());
+    }
+    #[tokio::test]
     async fn schema_owner_and_sql_guards(){
         let d=tempfile::tempdir().unwrap();let db=fixture(&d,false).await;
         assert!(matches!(db.vault_custody_records(42,true).await,Err(Error::Unsupported)));

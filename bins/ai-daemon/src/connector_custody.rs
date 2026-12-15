@@ -162,6 +162,14 @@ impl<'a,A:Authority> Context<'a,A>{
         let (permit,fence,at)=self.authorize(plan,0,"Store the reviewed account in the private OS credential store").await?;
         let result=book.stage_park(manager,self.binding,vault,permit,at);
         let now=self.settle(fence,result.is_ok(),store::State::Parked).await?;
+        // Never publish the parked reference as usable after activation
+        // changes. The retained locator remains available for reconciliation.
+        if self.require_active_manifest().await.is_err(){
+            let slot=vault::custody_slot(self.binding).map_err(Error::Vault)?;
+            self.db.invalidate_vault_slot(self.uid,slot,self.clock.last.max(now),true).await.map_err(Error::Journal)?;
+            return Err(Error::Reconcile);
+        }
+        let now=self.current().await?.max(now);
         book.finish_staged_park(manager,self.binding,result.map_err(Error::Vault)?,now,true).map_err(Error::Vault)
     }
 
