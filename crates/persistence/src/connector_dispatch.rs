@@ -43,7 +43,7 @@ fn hex(hash:[u8;32])->String{
 pub(super) fn validate(r:&Reservation)->Result<()> {
     let i=&r.intent;let p=&r.live;let h=hex(i.review.request.fingerprint);
     if i.scope!=p.scope||i.run!=p.run||i.review.request.scope!=i.scope
-        ||i.scope.conversation.is_none()||i.target_sha256!=p.binding.target_sha256
+        ||i.scope.conversation.is_none()||i.scope.project.is_none()||i.target_sha256!=p.binding.target_sha256
         ||i.key.connector!=p.binding.key.connector||i.key.account!=p.binding.key.account
         ||p.permission_revision!=i.permission_revision
         ||p.binding.policy_revision==0||p.binding.manifest_sha256==[0;32]
@@ -53,6 +53,8 @@ pub(super) fn validate(r:&Reservation)->Result<()> {
         ||r.approval_id!=format!("approval_{h}")||r.created_ms!=i.approval_issued_ms
         ||r.dispatch_ms<r.created_ms||r.dispatch_ms>=i.approval_expires_ms
         ||i.approval_expires_ms>i.review.deadline_ms||i.review.request.fingerprint==[0;32]
+        ||i.approval_expires_ms.saturating_sub(i.approval_issued_ms)>300_000
+        ||i.review.deadline_ms>i64::MAX as u64||i.permission_revision==0
         ||[p.account_epoch,p.catalog_no,p.activation_version,p.exposure_version].contains(&0){
         return Err(StoreError::InvalidEvent);
     }
@@ -174,13 +176,6 @@ impl Instance {
             .bind(scope.owner.as_str()).bind(chat.as_str()).fetch_one(&mut *tx).await?;
         tx.commit().await?;Ok(unresolved==0)
     }
-    /// Exact database fence only, not a live effective-policy or F18 check.
-    pub async fn connector_dispatch_active(&self,uid:u32,r:&Reservation,now:u64)->Result<()>{
-        let mut tx=self.pool.begin().await?;
-        if exact(&mut tx,uid,r).await?!=State::DispatchIntent{return Err(StoreError::InvalidEvent);}
-        live(&mut tx,r,now).await?;
-        tx.commit().await?;Ok(())
-    }
     /// Mark actual reserved dispatch Unknown. A partial pending declaration
     /// stays unresolved; never manufacture a dispatch or overwrite terminal.
     pub async fn connector_dispatch_unknown(&self,uid:u32,r:&Reservation,now:u64)->Result<()>{
@@ -192,18 +187,6 @@ impl Instance {
             State::DispatchIntent=>append(&mut tx,r,"dispatch_intent","unknown",2,now,None).await?,
             _=>return Err(StoreError::InvalidEvent)
         }
-        tx.commit().await?;Ok(())
-    }
-    /// Called by the authenticated host ONLY after independent effects
-    /// evidence and current F01/F18 policy verification. Does not grant
-    /// authority or infer success from a server response.
-    pub async fn connector_dispatch_terminal(&self,uid:u32,r:&Reservation,o:&Output,now:u64)->Result<()>{
-        let class=Classification::from_outcome(o.outcome)?;
-        let hash=evidence(r,o,class)?;
-        let mut tx=self.pool.begin().await?;
-        if exact(&mut tx,uid,r).await?!=State::DispatchIntent{return Err(StoreError::InvalidEvent);}
-        live(&mut tx,r,now).await?;
-        append(&mut tx,r,"dispatch_intent",class.code(),2,now,Some(hash)).await?;
         tx.commit().await?;Ok(())
     }
     /// Explicit offline/host recovery of the original Unknown effect.

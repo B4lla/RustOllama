@@ -565,6 +565,8 @@ impl Instance {
         if !valid_id(&credential_ref){return Err(StoreError::Integrity);}
         let policy=evaluate_on(&mut tx,uid,session,c.action,target,now).await?;
         if policy.decision==PolicyDecision::Deny{return Err(StoreError::AuthorityTransition);}
+        if version.is_empty()||version.len()>128||version.chars().any(char::is_control)
+            ||uint(expires)?<=now{return Err(StoreError::AuthorityTransition);}
         let identity=DispatchIdentity{spec:c.spec,manifest_hash:decode_hash(manifest)?,
             manifest_version:version,credential_ref,exposure_mode,expires_ms:uint(expires)?,schema_hash:c.hash,action:c.action,
             policy_hash:policy.hash,workspace_revision:policy.workspace_revision};
