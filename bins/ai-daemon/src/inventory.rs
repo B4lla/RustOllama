@@ -1,7 +1,8 @@
 //! Diagnostic SQLite catalog only; never opens model/attachment payloads.
-use crate::{parse_id, parse_number};
+use crate::{now_ms, parse_id, parse_number};
 use ai_domain::{Project, Session, Workspace};
-use ai_persistence::{InstalledModelCursor, Instance, PreferenceScope, StoreError};
+use ai_persistence::{ConnectorAccountKey, ConnectorCatalogState, ConnectorEnvironment, ExtensionKind,
+    InstalledModelCursor, Instance, PreferenceScope, StoreError, ToolAction};
 use std::{ffi::OsString, path::Path};
 
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
@@ -15,6 +16,9 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         (command, rest),
         ("lab-list-installed-models", [] | [_, _])
             | ("lab-list-attachment-refs", [_, _] | [_, _, _])
+            | ("lab-list-extensions", [_, _] | [_, _, _])
+            | ("lab-list-connector-accounts", [_, _, _] | [_, _, _, _])
+            | ("lab-list-connector-tools", [_, _, _, _, _, _])
     ) {
         return Ok(false);
     }
@@ -72,6 +76,52 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
                     println!("next={cursor}");
                 }
             }
+            ("lab-list-extensions", [kind,id] | [kind,id,_]) => {
+                let scope=installation_scope(kind,id)?;
+                let page=db.list_extensions(uid,&scope,cursor(rest.get(2))?,16).await?;
+                for r in page.records{
+                    let kind=match r.kind{ExtensionKind::Skill=>"skill",ExtensionKind::Connector=>"connector",
+                        ExtensionKind::Mcp=>"mcp",ExtensionKind::Extension=>"extension"};
+                    println!("installation={} kind={} revision={} activation_version={} active_revision={} retired_ms={} metadata_only=true",
+                        r.id,kind,r.revision,r.activation_version,optional(r.active_revision),optional(r.retired_ms));
+                }
+                if let Some(next)=page.next{println!("next={next}");}
+            }
+            ("lab-list-connector-accounts", [kind,id,inst] | [kind,id,inst,_]) => {
+                let scope=installation_scope(kind,id)?;
+                let inst=inst.to_str().ok_or(StoreError::InvalidScope)?;
+                let page=db.list_connector_accounts(uid,&scope,inst,cursor(rest.get(3))?,16,now_ms()?).await?;
+                for r in page.records{
+                    let state=match r.catalog_state{
+                        ConnectorCatalogState::Missing=>"missing",ConnectorCatalogState::Reviewed=>"reviewed",
+                        ConnectorCatalogState::Expired=>"expired",ConnectorCatalogState::Stale=>"stale",
+                        ConnectorCatalogState::Disabled=>"disabled",ConnectorCatalogState::Revoked=>"revoked",
+                    };
+                    let environment=match r.environment{ConnectorEnvironment::Development=>"development",
+                        ConnectorEnvironment::Test=>"test",ConnectorEnvironment::Production=>"production"};
+                    println!("installation={} account={} epoch={} environment={} bound_ms={} revoked_ms={} catalog_revision={} catalog_expires_ms={} catalog_state={} metadata_only=true",
+                        r.key.installation,r.key.account,r.key.epoch,environment,r.bound_ms,optional(r.revoked_ms),
+                        r.catalog_revision,optional(r.catalog_expires_ms),state);
+                }
+                if let Some(next)=page.next{println!("next={next}");}
+            }
+            ("lab-list-connector-tools", [kind,id,inst,account,epoch,revision]) => {
+                let scope=installation_scope(kind,id)?;
+                let key=ConnectorAccountKey{installation:inst.to_str().ok_or(StoreError::InvalidScope)?.into(),
+                    account:account.to_str().ok_or(StoreError::InvalidScope)?.into(),epoch:parse_number(epoch)?};
+                let revision:u64=parse_number(revision)?;
+                if revision==0{return Err(StoreError::ExtensionTransition);}
+                // Never fall back to a newly published catalog if the
+                // operator selected a different revision in the inventory.
+                let now=now_ms()?;
+                let saved=db.read_connector_catalog(uid,&scope,&key,now).await?
+                    .filter(|s|s.key.revision==revision).ok_or(StoreError::ExtensionTransition)?;
+                println!("installation={} account={} epoch={} catalog_revision={} catalog_expires_ms={} metadata_only=true",
+                    key.installation,key.account,key.epoch,revision,saved.expires_ms);
+                for t in saved.tools{
+                    println!("tool={} action={} metadata_only=true",t.id,action(t.action));
+                }
+            }
             _ => return Err(StoreError::InvalidScope),
         }
         Ok::<(), StoreError>(())
@@ -80,4 +130,24 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     db.close().await;
     result?;
     Ok(true)
+}
+
+fn installation_scope(kind:&OsString,id:&OsString)->Result<PreferenceScope,StoreError>{
+    match kind.to_str(){
+        Some("global") if id=="global"=>Ok(PreferenceScope::Global),
+        Some("workspace")=>Ok(PreferenceScope::Workspace(parse_id::<Workspace>(id)?)),
+        Some("project")=>Ok(PreferenceScope::Project(parse_id::<Project>(id)?)),
+        _=>Err(StoreError::InvalidScope),
+    }
+}
+fn cursor(raw:Option<&OsString>)->Result<Option<&str>,StoreError>{
+    raw.map(|s|s.to_str().ok_or(StoreError::InvalidCatalogPage)).transpose()
+}
+fn optional(value:Option<u64>)->String{
+    value.map_or_else(||"none".into(),|v|v.to_string())
+}
+fn action(value:ToolAction)->&'static str{
+    match value{ToolAction::Read=>"read",ToolAction::Write=>"write",ToolAction::Execute=>"execute",
+        ToolAction::Network=>"network",ToolAction::Credential=>"credential",ToolAction::Delete=>"delete",
+        ToolAction::GitMutation=>"git_mutation",ToolAction::Install=>"install"}
 }

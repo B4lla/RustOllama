@@ -448,3 +448,45 @@ async fn backup_content_preflight_cli_does_not_export_or_hide_missing_blobs() ->
     assert!(!dir.path().join("cas-v1").exists());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn offline_marketplace_inventory_uses_owner_and_exact_catalog()->Result<(),Box<dyn std::error::Error>>{
+    use ai_persistence::*;
+    use std::{fs,os::unix::fs::PermissionsExt};
+    let dir=tempfile::tempdir()?;
+    fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;
+    let uid=ai_ipc::linux::local_uid()?;
+    let mut db=Instance::initialize(dir.path()).await?;
+    db.bind_local_owner(uid,&ai_domain::OwnerId::parse("alice")?).await?;
+    let scope=PreferenceScope::Global;
+    let h=[7;32];
+    db.record_cas_reference(uid,&scope,&CasObject{namespace:CasNamespace::Artifact,id:"manifest".into()},
+        BlobMetadata{hash:h,bytes:10,committed_ms:104},104,false).await?;
+    db.record_extension(uid,&scope,&ExtensionDraft{id:"inst".into(),kind:ExtensionKind::Mcp,origin_ref:"origin".into()},105).await?;
+    db.append_extension_revision(uid,&scope,"inst",0,&ExtensionRevisionDraft{version_label:"v1".into(),
+        manifest:ScheduleArtifact{id:"manifest".into(),hash:h},permissions_hash:h,review_ref:"review".into()},106).await?;
+    db.set_extension_activation(uid,&scope,"inst",0,Some(1),107).await?;
+    let account=db.record_connector_account(uid,&scope,"inst","acc",0,ConnectorEnvironment::Test,"private-vault-reference",108).await?;
+    let draft=CatalogDraft{installation_revision:1,hash:h,expires_ms:i64::MAX as u64,
+        tools:vec![CatalogTool{id:"find".into(),schema_hash:h,action:ToolAction::Read}]};
+    db.append_connector_catalog(uid,&scope,&account,0,&draft,109).await?;
+    db.close().await;
+    let call=|cmd:&str,args:&[&str]|Command::new(env!("CARGO_BIN_EXE_ai-daemon")).arg(cmd).arg(dir.path()).args(args).output();
+    let extensions=call("lab-list-extensions",&["global","global"])?;
+    assert!(extensions.status.success());
+    assert!(String::from_utf8_lossy(&extensions.stdout).contains("installation=inst kind=mcp"));
+    let accounts=call("lab-list-connector-accounts",&["global","global","inst"])?;
+    assert!(accounts.status.success());
+    let output=String::from_utf8_lossy(&accounts.stdout);
+    assert!(output.contains("catalog_revision=1"));
+    assert!(output.contains("catalog_state=reviewed"));
+    assert!(!output.contains("private-vault-reference"));
+    let tools=call("lab-list-connector-tools",&["global","global","inst","acc","1","1"])?;
+    assert!(tools.status.success());
+    assert!(String::from_utf8_lossy(&tools.stdout).contains("tool=find action=read metadata_only=true"));
+    assert!(!call("lab-list-connector-tools",&["global","global","inst","acc","1","2"])?.status.success());
+    assert!(!call("lab-list-connector-accounts",&["session","s","inst"])?.status.success());
+    assert!(!call("lab-list-connector-accounts",&["workspace","other","inst"])?.status.success());
+    Ok(())
+}
