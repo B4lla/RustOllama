@@ -669,7 +669,7 @@ impl Model {
     fn dispatch_inner(&mut self, action: Action) -> bool {
          self.pointer_end();
         self.composition_cancel();
-        if self.workspace_view.mutation_in_flight() && !matches!(action,Action::SetLocale(_)|Action::SetTheme(_)){return false;}
+        if (self.workspace_view.mutation_in_flight()||self.git_capture.mutation_in_flight()) && !matches!(action,Action::SetLocale(_)|Action::SetTheme(_)){return false;}
         if self.git_capture_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::SetDiffMode(_)) { return false; }
         if self.workspace_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::ToggleFolder(_) | Action::OpenFile { .. } | Action::ExplorerFilter { .. } | Action::ExplorerClear { .. } | Action::ExplorerEdge { .. } | Action::ExplorerOpen { .. } | Action::ExplorerContentOpen { .. }) { return false; }
         let (panel, start) = match action {
@@ -681,9 +681,9 @@ impl Model {
                     let Some(binding)=self.service_review.file_binding(panel)else{return false;};
                     if !self.workspace_view.can_switch_files(binding){return false;}
                     let Some(binding)=self.service_review.activate_files(panel,revision)else{return false;};
-                    let root=binding.root.clone();let scope=binding.label();
+                    let root=binding.root.clone();let scope=binding.label();let write=binding.write_lab;
                     if !self.workspace_view.activate_files(binding,self.preferences.locale){return false;}
-                    self.git_capture.map_project(root,scope);
+                    self.git_capture.map_project(root,scope,write);
                     self.update_display(Panel::Explorer,0,true);return true;
                 }
                 if command==ServiceReviewCommand::ApplyAppearance{
@@ -1369,7 +1369,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--project-git <absolute-trusted-git>] [--project-files|--project-files-write-lab <workspace-id> <project-id-or--> <absolute-root> <absolute-control-dir> ... | --project-files-config <absolute-private-file>] [--offline-db|--offline-db-write-lab <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--project-git|--project-git-write-lab <absolute-trusted-git>] [--project-files|--project-files-write-lab <workspace-id> <project-id-or--> <absolute-root> <absolute-control-dir> ... | --project-files-config <absolute-private-file>] [--offline-db|--offline-db-write-lab <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1441,7 +1441,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     }
     if let Some(file) = git_capture_file { model.git_capture.configure(file); }
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    if let Some(binary)=project_git{model.git_capture.configure_project_git(binary);}
+    if let Some((binary,write))=project_git{model.git_capture.configure_project_git(binary,write);}
     if let Some((root, control, write)) = workspace_config {
         model.workspace_view.configure(root, control);
         if write {model.workspace_view.enable_write_lab();}
