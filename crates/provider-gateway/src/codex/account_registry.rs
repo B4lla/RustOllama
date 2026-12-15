@@ -91,7 +91,7 @@ fn apply(state: &mut State, record: Record, bytes: &[u8]) -> Result<()> {
             let stage = row.staged.as_ref().ok_or(Error::Review)?;
             let auth = row.identity_evidence.as_ref().ok_or(Error::Review)?;
             let exit = row.exit_evidence.as_ref().ok_or(Error::Review)?;
-            if [stage, auth, exit].iter().any(|s| EvidenceId::parse(s).is_err() || **s == row.claim)
+            if [stage, auth, exit].iter().any(|s| EvidenceId::parse(s.as_str()).is_err() || s.as_str() == row.claim.as_str())
                 || stage == auth || stage == exit || auth == exit || row.local_anchor.is_some()
                 || state.rows.values().any(|r| r.account != row.account && r.identity == Some(identity))
             { return Err(Error::Review); }
@@ -118,9 +118,12 @@ fn scan(bytes: &[u8], initial: Anchor) -> Result<State> {
         return Err(Error::Review);
     }
     let mut state = State { anchor: initial, now: 0, rows: BTreeMap::new() };
-    for line in bytes.split_terminator(|b| *b == b'\n') {
-        let record: Record = serde_json::from_slice(line).map_err(|_| Error::Review)?;
-        apply(&mut state, record, line)?;
+    if !bytes.is_empty() {
+        let records = bytes.strip_suffix(b"\n").ok_or(Error::Review)?;
+        for line in records.split(|b| *b == b'\n') {
+            let record: Record = serde_json::from_slice(line).map_err(|_| Error::Review)?;
+            apply(&mut state, record, line)?;
+        }
     }
     Ok(state)
 }
@@ -276,11 +279,28 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
         self.append(now.max(self.state.now), row)?;
         Ok(())
     }
+    /// Metadata-only account picker check. Pending/uncertain central
+    /// enrollment blocks inference across the principal until reconciliation.
+    pub fn review_ready(&mut self, journal: &Journal, store: &mut impl AnchorStore,
+        account: &AccountKey) -> Result<bool> {
+        self.verify()?;
+        let key = self.key(account)?;
+        if self.state.rows.values().any(|r| r.phase != Phase::Confirmed) { return Ok(false); }
+        let Some(row) = self.state.rows.get(&key) else { return Ok(false); };
+        let local = journal.require_published(store).map_err(|_| Error::Review)?;
+        let Some(view) = journal.view(account).map_err(|_| Error::Review)? else { return Ok(false); };
+        Ok(row.phase == Phase::Confirmed && view.status == Status::Ready && !view.held
+            && view.generation == row.generation && view.identity == row.identity
+            && view.profile == row.profile && view.schema == row.schema
+            && view.release == row.release && view.policy == row.policy
+            && row.local_anchor.is_some_and(|(seq, _)| local.sequence > seq))
+    }
+
     /// Central confirmation alone is not authorization. The current local
     /// profile must be Ready, anchored, identical and unheld.
     pub fn review_selection(&mut self, journal: &Journal, store: &mut impl AnchorStore,
         selection: &SelectionReview, now: u64) -> Result<()> {
-        self.verify()?;
+        if !self.review_ready(journal, store, &selection.snapshot.key)? { return Err(Error::Review); }
         let key = self.key(&selection.snapshot.key)?;
         let row = self.state.rows.get(&key).ok_or(Error::Review)?;
         let local = journal.require_published(store).map_err(|_| Error::Review)?;
@@ -358,5 +378,79 @@ impl<P: Protection, S: AnchorStore, H: Platform> onboarding::Host for Enrollment
         exit: onboarding::Exit, successful_login: bool, now: u64) -> Result<EvidenceId> {
         self.registry.check(prepared, claim, now)?;
         self.platform.verify_exit(prepared, claim, exit, successful_login, now)
+    }
+}
+
+/// Concrete Unix file protection for use with this registry and its anchor
+/// store. The UID comes from the authenticated daemon, not a wire request.
+/// Private parent and file must be the same objects as their live handles.
+#[cfg(unix)]
+pub struct PrivateOwnerProtection { uid: u32 }
+#[cfg(unix)]
+impl PrivateOwnerProtection {
+    pub fn new(uid: u32) -> Self { Self { uid } }
+}
+#[cfg(unix)]
+impl Protection for PrivateOwnerProtection {
+    fn review(&mut self, path: &Path, file: &File) -> std::result::Result<(), super::profile_journal::Error> {
+        use std::os::unix::fs::MetadataExt;
+        use super::profile_journal::Error as E;
+        let parent = path.parent().ok_or(E::Path)?;
+        let a = fs::symlink_metadata(path).map_err(|_| E::Path)?;
+        let b = file.metadata().map_err(|_| E::Io)?;
+        let dir = fs::symlink_metadata(parent).map_err(|_| E::Path)?;
+        if !path.is_absolute() || fs::canonicalize(parent).map_err(|_| E::Path)? != parent
+            || fs::canonicalize(path).map_err(|_| E::Path)? != path
+            || !dir.is_dir() || !a.is_file() || !b.is_file() || a.file_type().is_symlink()
+            || a.uid() != self.uid || b.uid() != self.uid || dir.uid() != self.uid
+            || a.dev() != b.dev() || a.ino() != b.ino() || a.nlink() != 1 || b.nlink() != 1
+            || a.mode() & 0o077 != 0 || b.mode() & 0o077 != 0 || dir.mode() & 0o077 != 0 {
+            return Err(E::Path);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    fn row(account: &str, profile: Digest) -> Row {
+        Row { account: account.into(), generation: 1, profile, path: profile, fingerprint: [2;32],
+            release: [3;32], schema: [4;32], policy: [5;32], identity: None,
+            claim: "claim".into(), staged: None, identity_evidence: None, exit_evidence: None,
+            local_anchor: None, expires: 1000, phase: Phase::Claimed }
+    }
+    fn add(state: &mut State, row: Row, now: u64) -> Result<Vec<u8>> {
+        let record = Record { seq: state.anchor.sequence + 1, previous: state.anchor.tail, now, row };
+        let bytes = serde_json::to_vec(&record).unwrap();
+        apply(state, record, &bytes)?;
+        Ok(bytes)
+    }
+    #[test]
+    fn exclusive_claim_stage_confirm_and_replay() {
+        let initial = initial_anchor(&OwnerId::parse("owner").unwrap(), [1;32]).unwrap();
+        let mut state = scan(&[], initial).unwrap();
+        let one = row("first", [9;32]);
+        let mut log = add(&mut state, one.clone(), 1).unwrap();
+        log.push(b'\n');
+        assert!(add(&mut state, row("second", [8;32]), 2).is_err());
+        let mut staged = one.clone();
+        staged.phase = Phase::Staged; staged.identity = Some([7;32]);
+        staged.staged = Some("stage".into()); staged.identity_evidence = Some("identity".into());
+        staged.exit_evidence = Some("exit".into());
+        let mut confirmed = staged.clone(); confirmed.phase = Phase::Confirmed;
+        confirmed.local_anchor = Some((2, [6;32]));
+        assert!(add(&mut state, confirmed.clone(), 2).is_err());
+        log.extend(add(&mut state, staged, 3).unwrap()); log.push(b'\n');
+        log.extend(add(&mut state, confirmed, 4).unwrap()); log.push(b'\n');
+        assert!(add(&mut state, row("alias", [9;32]), 5).is_err());
+        log.extend(add(&mut state, row("second", [8;32]), 5).unwrap()); log.push(b'\n');
+        let replay = scan(&log, initial).unwrap();
+        assert_eq!(replay.anchor, state.anchor);
+        assert!(scan(&log[..log.len()-1], initial).is_err());
+        let mut fenced = state.rows.get("second").unwrap().clone(); fenced.phase = Phase::Fenced;
+        add(&mut state, fenced, 6).unwrap();
+        assert!(add(&mut state, row("third", [10;32]), 7).is_err());
     }
 }

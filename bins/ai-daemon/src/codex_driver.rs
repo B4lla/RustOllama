@@ -5,7 +5,8 @@ use ai_domain::{MessageId, Origin, RunEvent, RunEventInput, RunId, RunState, Ses
 use ai_persistence::{ImportMessage, Instance, MessageRole, StoreError};
 use sha2::{Digest, Sha256};
 use ai_provider_gateway::{
-    codex::{self, profile_journal::{AnchorStore, Journal}, wire_v2::{self, journal_host, startup}},
+    codex::{self, account_registry::Registry, anchor_store::Protection,
+        profile_journal::{AnchorStore, Journal}, wire_v2::{self, journal_host, startup}},
     credential_broker::host::{self, codex_runner},
     credential_vault::OsStore,
     lifecycle::{Pool, sessions::Book, process::{admission, retirement, turn_driver}},
@@ -18,6 +19,7 @@ pub enum Error {
     Storage(StoreError),
     Clock(host::Error),
     Review,
+    Registry(ai_provider_gateway::lifecycle::process::Error),
     Driver(codex_runner::Error),
     /// The broker and physical driver have completed but F01 event
     /// publication failed. Never replay the provider request automatically.
@@ -60,8 +62,8 @@ fn terminal(outcome: codex::Outcome) -> Result<RunState, Error> {
 /// the turn and final event publication finish. UID is from authenticated
 /// local OS identity, never an input from the UI/model. Host, registry and
 /// observer remain mandatory independent services; none are mocked here.
-pub async fn execute<B, A, S, H, O>(
-    db: &mut Instance, uid: u32, session: &SessionId,
+pub async fn execute<B, A, S, H, O, P, R>(
+    db: &mut Instance, uid: u32, session: &SessionId, registry: &mut Registry<P,R>,
     service: Arc<Mutex<host::Service<B>>>, intent: codex_runner::Intent,
     pool: &mut Pool, book: &mut Book, journal: &mut Journal, store: &mut S,
     authority: &mut A, driver: &mut H, startup_decoder: &mut startup::Decoder,
@@ -69,6 +71,7 @@ pub async fn execute<B, A, S, H, O>(
 ) -> Result<codex_runner::Completed, Error>
 where B: OsStore, A: admission::Authority + journal_host::Authority + retirement::RetainedExitAuthority,
     S: AnchorStore, H: turn_driver::Host, O: codex_runner::Observer,
+    P: Protection, R: AnchorStore,
 {
     let selection = &intent.request.selection;
     let owner = selection.scope.owner.clone();
@@ -96,7 +99,9 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
     if queued.sequence() != 1 || queued.state() != RunState::Queued {
         return Err(Error::Review);
     }
-    let preparing = next_event(&queued, RunState::Preparing, clock.now_ms().map_err(Error::Clock)?)?;
+    let now = clock.now_ms().map_err(Error::Clock)?;
+    registry.review_selection(journal, store, selection, now).map_err(Error::Registry)?;
+    let preparing = next_event(&queued, RunState::Preparing, now)?;
     db.append_event(&preparing).await?;
 
     // No synthetic terminal event on an ambiguous provider/cleanup error.
