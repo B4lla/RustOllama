@@ -250,7 +250,11 @@ impl WorkspaceView{
             return self.apply(self.revision,WorkspaceCommand::Open,locale);
         }
         let revision=self.revision+1;
-        *self=Self{config:Some((binding.root,binding.control)),mapped_scope:Some(label),revision,active:true,..Self::default()};
+        // Move the entire fresh view, not fields out of a type with Drop.
+        let mut next=Self::default();
+        next.config=Some((binding.root,binding.control));next.mapped_scope=Some(label);
+        next.revision=revision;next.active=true;
+        *self=next;
         if !self.enqueue(Location::Root){return false;}
         self.rebuild(locale);true
     }
@@ -1447,6 +1451,26 @@ impl WorkspaceView{
 mod tests{
     use super::*;
     fn configure(v:&mut WorkspaceView,root:PathBuf,control:PathBuf){v.configure(root,control);}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]
+    fn mapped_root_switch_is_read_only_and_invalidates_old_controls()->io::Result<()>{
+        use ai_domain::WorkspaceId;
+        let dir=tempfile::tempdir()?;
+        let binding=|id:&str|->io::Result<crate::db_review::FileBinding>{
+            Ok(crate::db_review::FileBinding{workspace:WorkspaceId::parse(id).map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"test id"))?,project:None,root:dir.path().join(id),control:dir.path().join(format!("{id}-control"))})
+        };
+        let first=binding("one")?;let second=binding("two")?;
+        let mut v=WorkspaceView::default();
+        let rev=v.revision;
+        assert!(v.activate_files(first.clone(),Locale::En));
+        assert!(v.ready());assert!(!v.write_enabled);assert_eq!(v.mapped_scope.as_deref(),Some("one"));
+        assert!(!v.can_switch_files(&second));
+        assert!(!v.apply(rev,WorkspaceCommand::Close,Locale::En));
+        v.leave();assert!(v.can_switch_files(&second));
+        assert!(v.activate_files(second,Locale::En));
+        assert!(v.ready());assert_eq!(v.mapped_scope.as_deref(),Some("two"));assert!(!v.write_enabled);
+        Ok(())
+    }
     fn apply(v:&mut WorkspaceView,command:WorkspaceCommand)->bool{v.apply(v.revision,command,Locale::En)}
     fn finish(v:&mut WorkspaceView)->io::Result<()>{
         let request=v.take().ok_or_else(||io::Error::other("missing workspace request"))?;
