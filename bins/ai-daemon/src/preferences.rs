@@ -28,6 +28,8 @@ fn value(k: SettingKey, raw: &OsString) -> Result<Setting, StoreError> {
     }
 }
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    #[cfg(feature = "marketplace-sync-lab")]
+    if crate::marketplace_operator::run(args).await? { return Ok(true); }
     #[cfg(any(feature = "model-marketplace",feature = "credential-marketplace"))]
     if catalog_cache_command(args).await? { return Ok(true); }
     #[cfg(feature = "model-marketplace")]

@@ -39,6 +39,11 @@ async fn require(tx:&mut Transaction<'_,Sqlite>,uid:u32,owner:&str,s:&SessionSco
     let n:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('extension_installation','extension_revision','extension_activation','connector_account','connector_catalog_revision','connector_catalog_seal','connector_tool','tool_exposure_revision')")
         .fetch_one(&mut **tx).await?;
     if n!=8{return Err(Error::Unsupported);}
+    require_session(tx,uid,owner,s).await
+}
+/// Shared session identity check; independent of extension catalog tables.
+/// Does not create grants or authenticate a caller-provided UID.
+async fn require_session(tx:&mut Transaction<'_,Sqlite>,uid:u32,owner:&str,s:&SessionScope)->Result<()>{
     let n:i64=sqlx::query_scalar("SELECT count(*) FROM local_owner l JOIN owner_preference_scope p USING(owner_id) JOIN conversation_session s ON s.owner_id=l.owner_id AND s.session_id=p.id JOIN conversation c ON c.owner_id=s.owner_id AND c.conversation_id=s.conversation_id WHERE l.linux_uid=? AND l.owner_id=? AND p.kind=3 AND p.id=? AND p.live=1 AND p.workspace_id=? AND p.project_id IS ? AND s.conversation_id=? AND s.closed_ms IS NULL AND c.deleted_ms IS NULL")
         .bind(i64::from(uid)).bind(owner).bind(s.session.as_str()).bind(s.workspace.as_str())
         .bind(s.project.as_ref().map(ProjectId::as_str)).bind(s.conversation.as_str()).fetch_one(&mut **tx).await?;
@@ -134,5 +139,17 @@ impl Instance{
         let result=load(&mut tx,owner,scope,catalog,now).await?;
         if result!=wanted{return Err(Error::Stale);}
         tx.commit().await?;Ok(result)
+    }
+}
+
+
+impl Instance{
+    /// Exact live owner/session/conversation/workspace/project binding.
+    /// The caller must obtain UID from its authenticated transport and
+    /// retain the instance lease, not infer authority from a typed ID.
+    pub async fn verify_marketplace_session(&self,uid:u32,owner:&str,scope:&SessionScope)->Result<()>{
+        let mut tx=self.pool.begin().await?;
+        require_session(&mut tx,uid,owner,scope).await?;
+        tx.commit().await?;Ok(())
     }
 }

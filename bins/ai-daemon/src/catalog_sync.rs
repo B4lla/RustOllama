@@ -101,13 +101,14 @@ where H:Host,C:Future<Output=()>,F:FnMut()->C{
     let selected=peer(&answers)?;
     let t=ctx.now(host)?;
     let req=upstream_http::request(&ctx.remote,ctx.scope,&plan,owner,t,&answers,selected).map_err(Error::ModelHttp)?;
-    let(a,_)=ctx.ask(host,&req,&format!("GET {} via {selected}:443",plan.url()))?;
-    let remaining=ctx.remaining(host)?;
+    let(a,t)=ctx.ask(host,&req,&format!("GET {} via {selected}:443",plan.url()))?;
+    let approval_end=a.expires_ms().min(ctx.clock.deadline);
+    let remaining=ctx.remaining(host)?.min(Duration::from_millis(approval_end.checked_sub(t).ok_or(Error::Clock)?));
     let scope=ctx.scope;
     let revision=ctx.effective.revision;
     let snapshot=tokio::time::timeout(remaining,upstream_http::fetch(&ctx.remote,scope,plan,prior,owner,
         &answers,selected,&ctx.effective.policy,a,
-        ||ctx.clock.observe(host.current(scope,revision)),cancel()))
+        ||ctx.clock.observe(host.current(scope,revision)).filter(|n|*n<approval_end),cancel()))
         .await.map_err(|_|Error::Clock)?.map_err(Error::ModelHttp)?;
     ctx.now(host)?;
     Ok(snapshot)

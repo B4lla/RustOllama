@@ -321,5 +321,5 @@ pub async fn preview_policy(instance:&Instance,host:&mut impl Host,uid:u32,owner
 
 #[cfg(target_os = "linux")]
 pub mod linux;
-#[cfg(feature = "marketplace-sync-lab")]
+#[cfg(all(target_os = "linux",feature = "marketplace-sync-lab"))]
 pub mod work;
