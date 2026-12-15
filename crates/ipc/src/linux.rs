@@ -818,6 +818,17 @@ impl ConnectorConsentClient{
             Err(e)=>{self.closed=true;Err(e)},
         }
     }
+    /// Require the UI's independently selected scope and current wall
+    /// clock before returning anything for display. A mismatch closes the
+    /// session instead of selecting the conversation from the challenge.
+    pub async fn next_scoped_review(&mut self,scope:&crate::connector_consent::ReviewScope,
+        now:impl FnOnce()->Option<u64>)->Result<crate::connector_consent::Challenge,ControlError>{
+        let c=self.next_review().await?;
+        let valid=scope.check(&c).and_then(|_|crate::connector_consent::remaining(
+            &c,now().ok_or(ControlError::Timeout)?).map(|_|()));
+        if let Err(e)=valid{self.closed=true;self.pending=None;return Err(e);}
+        Ok(c)
+    }
     pub async fn respond(&mut self,displayed:&crate::connector_consent::Challenge,approved:bool)
         ->Result<(),ControlError>{
         if self.closed||self.pending.as_ref()!=Some(displayed){

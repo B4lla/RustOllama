@@ -20,6 +20,8 @@ mod service_review;
 mod provider_auth_view;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 mod product_credentials_view;
+#[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+pub mod connector_consent_view;
 mod browser_review;
 mod planning_review;
 #[cfg(all(target_os="linux",feature="offline-db"))]

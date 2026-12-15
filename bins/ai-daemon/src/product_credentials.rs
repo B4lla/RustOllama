@@ -1130,9 +1130,15 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     }
     if args.len() == 2 && args[1] == "--help" {
         print!("{CLI_HELP}");
+        #[cfg(feature="linux-mcp-oauth")]
+        println!("  ai-daemon product-credentials connector-consent <dir> <owner> <workspace> <project> <conversation> (foreground review only)");
         #[cfg(feature="claude-native-linux-lab")]
         print!("{}",claude::NATIVE_CLI_HELP);
         return Ok(true);
+    }
+    #[cfg(feature="linux-mcp-oauth")]
+    if args.get(1).is_some_and(|a|a=="connector-consent"){
+        return connector_consent::run_client_cli(args).await;
     }
     if args.get(1).is_some_and(|a| a == "codex-host-review") {
         return codex_physical::review_cli(args);

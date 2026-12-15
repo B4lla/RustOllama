@@ -201,3 +201,39 @@ impl super::ProductCredentials{
         Ok(ScopedConsent{channel,worker})
     }
 }
+
+/// Concrete local human client. No DB open, broker activation, automated
+/// decision or login initiation. It answers only the daemon's exact pending
+/// challenge for the independently supplied active conversation.
+pub(crate) async fn run_client_cli(args:&[std::ffi::OsString])->Result<bool,std::io::Error>{
+    let refused=||std::io::Error::other("connector consent refused or closed");
+    let [_,_,dir,owner,workspace,project,conversation]=args else{return Err(refused());};
+    let scope=wire::ReviewScope::parse(owner.to_str().ok_or_else(refused)?,
+        workspace.to_str().ok_or_else(refused)?,project.to_str().ok_or_else(refused)?,
+        conversation.to_str().ok_or_else(refused)?).map_err(|_|refused())?;
+    let mut terminal=crate::provider_auth_launcher::Terminal::open().map_err(|_|refused())?;
+    let mut client=ai_ipc::linux::ConnectorConsentClient::connect(std::path::Path::new(dir))
+        .await.map_err(|_|refused())?;
+    loop{
+        let challenge=match client.next_scoped_review(&scope,||SystemClock.now_ms().ok()).await{
+            Ok(c)=>c,
+            Err(ai_ipc::control::ControlError::Io(e)) if e.kind()==std::io::ErrorKind::UnexpectedEof=>return Ok(true),
+            Err(_)=>return Err(refused()),
+        };
+        let observed=SystemClock.now_ms().map_err(|_|refused())?;
+        let remaining=wire::remaining(&challenge,observed).map_err(|_|refused())?;
+        let end=tokio::time::Instant::now()+remaining;
+        let action=wire::Action::try_from(challenge.action).map_err(|_|refused())?;
+        let fingerprint=challenge.fingerprint.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let text=format!("Connector consent #{sequence}\nOwner: {owner}\nWorkspace: {workspace}\nProject: {project}\nConversation: {conversation}\nAction: {action:?}\nFingerprint: {fingerprint}\n{description}",
+            sequence=challenge.sequence,owner=challenge.owner,workspace=challenge.workspace,
+            project=challenge.project,conversation=challenge.conversation,description=challenge.description);
+        let approved=terminal.challenge(&text,remaining).await.map_err(|_|refused())?;
+        let fresh=SystemClock.now_ms().map_err(|_|refused())?;
+        if fresh<observed||tokio::time::Instant::now()>=end||wire::remaining(&challenge,fresh).is_err(){
+            return Err(refused());
+        }
+        client.respond(&challenge,approved).await.map_err(|_|refused())?;
+        if !approved{return Ok(true);}
+    }
+}
