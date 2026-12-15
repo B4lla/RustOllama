@@ -67,6 +67,44 @@ async fn load(tx:&mut Transaction<'_,Sqlite>,owner:&str,s:&SessionScope,c:&Catal
     Ok(Snapshot{catalog_no:uint(catalog)?,expires_ms:uint(expiry)?,tools})
 }
 impl Instance{
+    /// Append the reviewed, inactive discovery to the authoritative
+    /// catalog. The exact active installation and account epoch must
+    /// already exist; no credentials or account registration here.
+    pub async fn seal_remote_tool_catalog(&mut self,uid:u32,owner:&str,scope:&SessionScope,catalog:&Catalog,
+        expected:u64,expires_ms:u64,tools:&[Tool],now:u64)->Result<Snapshot>{
+        if !valid_id(&catalog.installation)||!valid_id(&catalog.account)||catalog.epoch==0
+            ||catalog.digest==[0;32]||catalog.manifest==[0;32]||now==0||expires_ms<=now
+            ||expires_ms-now>300_000||tools.len()>256
+            ||tools.iter().any(|t|!valid_id(&t.id)||t.schema==[0;32]||t.version!=0||t.mode!=Mode::Off
+                ||!matches!(t.action.as_str(),"read"|"write"|"execute"|"network"|"credential"|"delete"|"git_mutation"|"install"))
+            ||tools.windows(2).any(|p|p[0].id>=p[1].id){return Err(Error::Invalid);}
+        let mut tx=self.pool.begin().await?;
+        require(&mut tx,uid,owner,scope).await?;
+        let epoch=int(catalog.epoch)?;let at=int(now)?;
+        let inst:Option<i64>=sqlx::query_scalar("SELECT x.revision_no FROM extension_current_revision x JOIN extension_installation i USING(owner_id,installation_id) JOIN extension_revision r ON r.owner_id=x.owner_id AND r.installation_id=x.installation_id AND r.revision_no=x.revision_no JOIN connector_account a USING(owner_id,installation_id) JOIN owner_preference_scope source ON source.owner_id=i.owner_id AND source.kind=i.scope_kind AND source.id=i.scope_id WHERE x.owner_id=?1 AND x.installation_id=?2 AND a.account_id=?3 AND a.epoch=?4 AND a.revoked_ms IS NULL AND a.bound_ms<=?5 AND r.manifest_hash=?6 AND r.reviewed_ms<=?5 AND source.live=1 AND (i.scope_kind=0 OR (i.scope_kind=1 AND i.scope_id=?7) OR (i.scope_kind=2 AND i.scope_id=?8))")
+            .bind(owner).bind(&catalog.installation).bind(&catalog.account).bind(epoch).bind(at)
+            .bind(catalog.manifest.as_slice()).bind(scope.workspace.as_str()).bind(scope.project.as_ref().map(ProjectId::as_str))
+            .fetch_optional(&mut *tx).await?;
+        let inst=inst.ok_or(Error::Stale)?;
+        let head:i64=sqlx::query_scalar("SELECT coalesce(max(catalog_no),0) FROM connector_catalog_revision WHERE owner_id=? AND installation_id=? AND account_id=? AND epoch=?")
+            .bind(owner).bind(&catalog.installation).bind(&catalog.account).bind(epoch).fetch_one(&mut *tx).await?;
+        if uint(head)?!=expected{return Err(Error::Stale);}
+        let next=expected.checked_add(1).ok_or(Error::Invalid)?;
+        sqlx::query("INSERT INTO connector_catalog_revision(owner_id,installation_id,account_id,epoch,catalog_no,installation_revision,catalog_hash,observed_ms,expires_ms) VALUES(?,?,?,?,?,?,?,?,?)")
+            .bind(owner).bind(&catalog.installation).bind(&catalog.account).bind(epoch).bind(int(next)?)
+            .bind(inst).bind(catalog.digest.as_slice()).bind(at).bind(int(expires_ms)?).execute(&mut *tx).await?;
+        for t in tools{
+            sqlx::query("INSERT INTO connector_tool(owner_id,installation_id,account_id,epoch,catalog_no,tool_id,schema_hash,action) VALUES(?,?,?,?,?,?,?,?)")
+                .bind(owner).bind(&catalog.installation).bind(&catalog.account).bind(epoch).bind(int(next)?)
+                .bind(&t.id).bind(t.schema.as_slice()).bind(&t.action).execute(&mut *tx).await?;
+        }
+        sqlx::query("INSERT INTO connector_catalog_seal(owner_id,installation_id,account_id,epoch,catalog_no,sealed_ms) VALUES(?,?,?,?,?,?)")
+            .bind(owner).bind(&catalog.installation).bind(&catalog.account).bind(epoch).bind(int(next)?).bind(at).execute(&mut *tx).await?;
+        let result=load(&mut tx,owner,scope,catalog,now).await?;
+        if result.catalog_no!=next||result.expires_ms!=expires_ms||result.tools!=tools{return Err(Error::Stale);}
+        tx.commit().await?;Ok(result)
+    }
+
     /// Exact authenticated session and latest sealed catalog only.
     pub async fn read_remote_tool_preferences(&self,uid:u32,owner:&str,scope:&SessionScope,catalog:&Catalog,now:u64)->Result<Snapshot>{
         let mut tx=self.pool.begin().await?;
