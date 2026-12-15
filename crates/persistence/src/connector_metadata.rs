@@ -378,8 +378,13 @@ impl Instance {
         use sha2::{Digest,Sha256};
         use ai_tool_broker::{Action,connectors::Transport};
         let b=record.binding();let s=catalog.session();
+        let expected_environment=match s.binding.environment{
+            ai_tool_broker::connectors::Environment::Development=>ConnectorEnvironment::Development,
+            ai_tool_broker::connectors::Environment::Test=>ConnectorEnvironment::Test,
+            ai_tool_broker::connectors::Environment::Production=>ConnectorEnvironment::Production,
+        };
         let expiry=record.expires_ms().min(discovery.snapshot().expires_ms());
-        if expiry<=now||b.account!=key.account||b.account_epoch!=key.epoch
+        if expiry<=now||environment!=expected_environment||b.account!=key.account||b.account_epoch!=key.epoch
             ||target.scope!=b.scope||target.account_epoch!=b.account_epoch
             ||target.binding!=s.binding||s.protocol_revision!=discovery.version()
             ||b.connector!=s.binding.key.connector||b.account!=s.binding.key.account

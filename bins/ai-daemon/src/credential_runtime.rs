@@ -478,6 +478,36 @@ impl<B:OsStore> Runtime<B>{
     where H:ai_tool_broker::connector_session::Host,
         C:std::future::Future<Output=()>,F:FnMut()->C
     {
+        let (login,_)=self.connect_oauth_mcp_login_with_discovery(uid,installation_scope,session,
+            installation,binding,environment,manager,book,entry,metadata,remote,policy,
+            deadline,clock,network,confirmed,cancel,limits,verify_account,None).await?;
+        Ok(login)
+    }
+
+    /// The initial OAuth exchange may immediately perform reviewed discovery
+    /// using its temporary Book BEFORE the token is handed to F18. This is
+    /// not a way to retrieve a token from an existing or revoked vault slot.
+    /// No tools are exposed; later publication and selection require review.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_oauth_mcp_login_with_discovery<H,C,F>(
+        &self,uid:u32,installation_scope:&ai_persistence::PreferenceScope,
+        session:&ai_domain::SessionId,installation:&str,
+        binding:&ai_tool_broker::connector_oauth::Binding,
+        environment:ai_persistence::ConnectorEnvironment,
+        manager:&mut ai_tool_broker::connectors::ConnectorManager,
+        book:&mut ai_tool_broker::connector_oauth::custody::Book,
+        entry:&ai_tool_broker::marketplace_catalog::Entry,
+        metadata:ai_tool_broker::connector_oauth::Metadata,
+        remote:&ai_tool_broker::web_policy::RemotePolicy,policy:&ai_tool_broker::Policy,
+        deadline:u64,clock:&impl host::Clock,network:&mut H,
+        confirmed:bool,mut cancel:F,limits:ai_persistence::CasPhysicalLimits,
+        verify_account:impl FnOnce(&ai_tool_broker::connector_oauth::Binding,
+            &ai_tool_broker::connector_oauth::custody::View)->bool,
+        discover:Option<McpLoginDiscovery>,
+    )->std::result::Result<(McpLogin,Option<McpDiscovered>),McpLoginError>
+    where H:ai_tool_broker::connector_session::Host,
+        C:std::future::Future<Output=()>,F:FnMut()->C
+    {
         use ai_provider_gateway::{AccountKey,AccountId,ProviderId};
         use ai_tool_broker::connector_session;
         use McpLoginError as E;
@@ -497,15 +527,57 @@ impl<B:OsStore> Runtime<B>{
             let inventory=service.account_inventory(at,&account,0).await.map_err(E::Authority)?;
             if inventory.revoked||!inventory.slots.is_empty(){return Err(E::Denied);}
         }
+        let resource=metadata.resource().to_owned();
+        if let Some(request)=&discover{
+            if request.binding.key.connector!=binding.connector
+                ||request.binding.key.account!=binding.account
+                ||request.binding.manifest_sha256!=binding.manifest
+                ||request.binding.policy_revision!=binding.policy_revision
+                ||request.binding.target_sha256==[0;32]
+                ||crate::connector_dispatch_backend::environment(request.binding.environment)!=environment
+                ||request.manifest.connector!=binding.connector
+                ||request.manifest.manifest_sha256!=binding.manifest
+                ||request.manifest.version!=entry.key.version
+                ||request.manifest.transport!=ai_tool_broker::connectors::Transport::RemoteHttp
+                ||entry.endpoint.as_deref()!=Some(resource.as_str()){
+                return Err(E::Denied);
+            }
+        }
         let view=connector_session::connect(manager,book,entry,binding,metadata,remote,
-            policy,deadline,network,true,cancel).await.map_err(E::Session)?;
+            policy,deadline,network,true,&mut cancel).await.map_err(E::Session)?;
         // From here the exchange may have created a token. Never expose
         // tools on a failed adoption, or retry with the old epoch.
         let result=async{
             let at=clock.now_ms().map_err(E::Authority)?;
             if at<now||at>=deadline||!verify_account(binding,&view){return Err(E::Denied);}
-            self.adopt_oauth_mcp_login(uid,installation_scope,session,installation,binding,
-                environment,manager,book,clock,true,limits).await
+            let discovered=if let Some(request)=discover{
+                use ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Discovery;
+                self.instance.brokered_connector_login_ready(uid,installation_scope,session,&binding.scope,
+                    installation,&binding.account,binding.account_epoch,binding.manifest,at)
+                    .await.map_err(E::Storage)?;
+                let target=ai_tool_broker::mcp_discovery::Target{
+                    scope:binding.scope.clone(),binding:request.binding,account_epoch:binding.account_epoch,
+                    endpoint:resource,authorization:view.authorization.ok_or(E::Denied)?,manifest:request.manifest,
+                };
+                let until=deadline.min(view.expires_ms.ok_or(E::Denied)?);
+                if at>=until{return Err(E::Denied);}
+                let discovery=match request.profile{
+                    McpDiscoveryProfile::Stateless=>Discovery::Stateless(
+                        connector_session::discover(manager,book,binding,&target,remote,policy,
+                            until,network,true,&mut cancel).await.map_err(E::Session)?),
+                    McpDiscoveryProfile::Streamable2025(version)=>Discovery::Streamable2025(
+                        connector_session::discover_legacy(manager,book,binding,&target,version,remote,policy,
+                            until,network,true,&mut cancel).await.map_err(E::Session)?),
+                };
+                let fresh=clock.now_ms().map_err(E::Authority)?;
+                if fresh<at||fresh>=until||fresh>=discovery.snapshot().expires_ms(){
+                    return Err(E::Denied);
+                }
+                Some(McpDiscovered{target,discovery})
+            }else{None};
+            let login=self.adopt_oauth_mcp_login(uid,installation_scope,session,installation,binding,
+                environment,manager,book,clock,true,limits).await?;
+            Ok((login,discovered))
         }.await;
         if result.is_err(){
             let _=book.abandon_broker_login(manager,binding);
@@ -615,4 +687,26 @@ impl<B:OsStore> Runtime<B>{
             &login.record,environment,expected_catalog,target,discovery,&catalog,at,limits).await.map_err(E::Storage)?;
         Ok((key,catalog))
     }
+}
+
+
+/// Explicitly reviewed protocol for initial discovery; no automatic
+/// fallback after initialize/tools/list errors.
+#[cfg(feature="credential-mcp-oauth")]
+pub enum McpDiscoveryProfile {
+    Stateless,
+    Streamable2025(ai_tool_broker::mcp_legacy::Version),
+}
+#[cfg(feature="credential-mcp-oauth")]
+pub struct McpLoginDiscovery{
+    pub binding:ai_tool_broker::connectors::Binding,
+    pub manifest:ai_tool_broker::connectors::Manifest,
+    pub profile:McpDiscoveryProfile,
+}
+/// Carries the existing opaque protocol session into later publication
+/// and mount. No access token or wire session identifier exposed.
+#[cfg(feature="credential-mcp-oauth")]
+pub struct McpDiscovered{
+    pub target:ai_tool_broker::mcp_discovery::Target,
+    pub discovery:ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Discovery,
 }
