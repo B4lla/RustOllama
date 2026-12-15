@@ -73,6 +73,8 @@ impl Shell {
         let changed = self.model.dispatch(action);
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if changed&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::CodexRuntime{..}){self.pump_codex_runtime(cx);}
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if changed&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}|Action::ClaudeStop{..}){self.pump_claude_runtime(cx);}
         if changed { self.pump_read(cx); self.pump_diagnostic(cx); self.pump_git_capture(cx); self.pump_workspace(cx); cx.notify(); }
         changed
     }
@@ -93,6 +95,28 @@ impl Shell {
             let completion = work.await;
             let _ = entity.update(cx, |this, cx| {
                 if this.model.complete_git_capture(completion) { cx.notify(); }
+            });
+        }).detach();
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn pump_claude_runtime(&mut self,cx:&mut Context<Self>){
+        let Some(request)=self.model.take_claude_runtime()else{return;};
+        let work=cx.background_executor().spawn(async move{request.run_local()});
+        cx.spawn(async move|entity,cx|{
+            let completion=work.await;
+            let _=entity.update(cx,|this,cx|{
+                if this.model.complete_claude_runtime(completion){cx.notify();this.arm_claude_runtime(cx);}
+            });
+        }).detach();
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn arm_claude_runtime(&mut self,cx:&mut Context<Self>){
+        let Some(wake)=self.model.arm_claude_runtime()else{return;};
+        let timer=cx.background_executor().timer(wake.delay());
+        cx.spawn(async move|entity,cx|{
+            timer.await;
+            let _=entity.update(cx,|this,cx|{
+                if this.model.wake_claude_runtime(wake){this.pump_claude_runtime(cx);cx.notify();}
             });
         }).detach();
     }
