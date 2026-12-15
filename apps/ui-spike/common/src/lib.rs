@@ -646,8 +646,8 @@ impl Model {
     pub fn git_capture_controls(&self) -> Vec<ControlSpec> {
         if self.display.panel != Panel::Changes{return Vec::new();}
         let mut controls=self.git_capture.controls();
-        if !self.workspace_view.can_change_worktree(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-branch-confirm"){c.action=None;}}}
-        if self.mapped_terminal_blocks_git(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-branch-confirm"|"git-stage"|"git-unstage"|"git-index-confirm"|"git-branch-create"|"git-commit-begin"|"git-commit-review"|"git-commit-confirm"){c.action=None;}}}
+        if !self.workspace_view.can_change_worktree(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-ff-prepare"|"git-branch-confirm"){c.action=None;}}}
+        if self.mapped_terminal_blocks_git(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-ff-prepare"|"git-branch-confirm"|"git-stage"|"git-unstage"|"git-index-confirm"|"git-branch-create"|"git-commit-begin"|"git-commit-review"|"git-commit-confirm"){c.action=None;}}}
         controls
     }
     pub fn git_capture_summary(&self) -> Vec<String> {
@@ -809,8 +809,8 @@ impl Model {
             Action::GitCapture { revision, command } => {
                 if self.display.panel != Panel::Changes { return false; }
                 let locale = self.locale();
-                if matches!(command,GitCaptureCommand::PrepareSwitch|GitCaptureCommand::ConfirmSwitch)&&!self.workspace_view.can_change_worktree(){return false;}
-                if self.mapped_terminal_blocks_git()&&matches!(command,GitCaptureCommand::PrepareSwitch|GitCaptureCommand::ConfirmSwitch|GitCaptureCommand::PrepareStage|GitCaptureCommand::PrepareUnstage|GitCaptureCommand::ConfirmIndex|GitCaptureCommand::BeginBranch|GitCaptureCommand::BeginCommit|GitCaptureCommand::ReviewCommit|GitCaptureCommand::ConfirmCommit){return false;}
+                if matches!(command,GitCaptureCommand::PrepareSwitch|GitCaptureCommand::PrepareFastForward|GitCaptureCommand::ConfirmSwitch)&&!self.workspace_view.can_change_worktree(){return false;}
+                if self.mapped_terminal_blocks_git()&&matches!(command,GitCaptureCommand::PrepareSwitch|GitCaptureCommand::PrepareFastForward|GitCaptureCommand::ConfirmSwitch|GitCaptureCommand::PrepareStage|GitCaptureCommand::PrepareUnstage|GitCaptureCommand::ConfirmIndex|GitCaptureCommand::BeginBranch|GitCaptureCommand::BeginCommit|GitCaptureCommand::ReviewCommit|GitCaptureCommand::ConfirmCommit){return false;}
                 if !self.git_capture.apply(revision, command, locale) { return false; }
                 if command==GitCaptureCommand::ConfirmSwitch{self.workspace_view.leave();}
                 if command == GitCaptureCommand::Close { self.update_display(Panel::Changes, 0, true); }
