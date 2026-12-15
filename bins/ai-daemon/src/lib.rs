@@ -17,3 +17,6 @@ pub mod catalog_sync;
 
 #[cfg(feature = "credential-marketplace")]
 pub mod connector_installation;
+
+#[cfg(feature = "marketplace-custody-lab")]
+pub mod connector_custody;
