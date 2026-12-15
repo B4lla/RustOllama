@@ -209,7 +209,7 @@ struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Fail
 #[cfg(all(target_os="linux",feature="offline-db"))]
 enum CatalogChoice{Chat(ConversationId),Workspace(WorkspaceId),Project(ProjectId)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -229,6 +229,12 @@ pub(crate) struct View{
     catalog_back:Vec<ai_persistence::OfflineRequest>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     message:Option<(usize,usize)>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    write_plan:Option<(Panel,ai_persistence::OfflineMutation)>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    write_pending:Option<(ai_persistence::OfflineMutation,Receiver<Result<(),Failure>>)>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    write_receipt:Option<(ai_persistence::OfflineMutation,Result<(),Failure>)>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
@@ -260,7 +266,7 @@ impl View{
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
         self.result=None;
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        {if from==Panel::Chat{self.history_pages.clear();}self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;}
+        {self.write_plan=None;if from==Panel::Chat{self.history_pages.clear();}self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;}
         let _=self.advance();
     }
     // A next cursor must originate in the current successful, bounded database page.
@@ -461,6 +467,93 @@ impl View{
         {let _=(p,c);}
         None
     }
+    fn write_enabled(&self,p:Panel,c:Command)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            if !self.database_panel(p)||!self.db.as_ref().is_some_and(|db|db.write_lab()){return false;}
+            if c==Command::PollWrite{return self.write_pending.is_some();}
+            if self.pending.is_some()||self.write_pending.is_some(){return false;}
+            if let Some((origin,_))=&self.write_plan{
+                return *origin==p&&matches!(c,Command::ConfirmWrite|Command::DiscardWrite);
+            }
+            match c{
+                Command::PrepareChat=>p==Panel::Chat,
+                Command::PrepareWorkspace=>p==Panel::Library,
+                Command::PrepareProject=>p==Panel::Library&&matches!(&self.result,
+                    Some((Panel::Library,Ok(Review::Database(ai_persistence::OfflineSnapshot::Library{workspace,workspaces,..}))))
+                    if self.db.as_ref().is_some_and(|db|db.workspace()==workspace)
+                       &&workspaces.iter().any(|w|&w.id==workspace&&!w.retired)),
+                Command::PrepareBinding=>p==Panel::Chat&&matches!(&self.result,
+                    Some((Panel::Chat,Ok(Review::Database(ai_persistence::OfflineSnapshot::Chat{chat,project:None,..}))))
+                    if self.db.as_ref().is_some_and(|db|db.chat()==chat&&db.project().is_some())),
+                _=>false,
+            }
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=(p,c);false}
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    fn build_write_plan(&self,c:Command)->Result<ai_persistence::OfflineMutation,Failure>{
+        use ai_persistence::OfflineMutation as M;
+        let db=self.db.as_ref().ok_or(Failure::Invalid)?;
+        Ok(match c{
+            Command::PrepareChat=>M::CreateChat{chat:ConversationId::parse(&crate::db_review::generated_id("chat")?).map_err(|_|Failure::Invalid)?},
+            Command::PrepareWorkspace=>M::CreateWorkspace{workspace:WorkspaceId::parse(&crate::db_review::generated_id("workspace")?).map_err(|_|Failure::Invalid)?},
+            Command::PrepareProject=>M::CreateProject{workspace:db.workspace().clone(),project:ProjectId::parse(&crate::db_review::generated_id("project")?).map_err(|_|Failure::Invalid)?},
+            Command::PrepareBinding=>M::BindProject{chat:db.chat().clone(),workspace:db.workspace().clone(),project:db.project().cloned().ok_or(Failure::Invalid)?},
+            _=>return Err(Failure::Invalid),
+        })
+    }
+    fn write_apply(&mut self,p:Panel,c:Command)->Option<Notice>{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            match c{
+                Command::DiscardWrite=>{self.write_plan=None;None}
+                Command::ConfirmWrite=>{
+                    let (_,operation)=self.write_plan.take()?;
+                    let path=self.db.as_ref()?.path().clone();
+                    let work=operation.clone();let(tx,rx)=mpsc::sync_channel(1);
+                    self.result=None;self.message=None;self.catalog=None;self.catalog_back.clear();self.catalog_index=0;
+                    self.write_receipt=None;
+                    if std::thread::Builder::new().name("rust-ai-offline-write".into()).spawn(move||{
+                        let _=tx.send(crate::db_review::mutate(&path,work));
+                    }).is_err(){
+                        self.write_receipt=Some((operation,Err(Failure::Io)));return Some(Notice::Failed);
+                    }
+                    self.write_pending=Some((operation,rx));None
+                }
+                Command::PollWrite=>{
+                    let (_,rx)=self.write_pending.as_ref()?;
+                    let result=match rx.try_recv(){
+                        Err(TryRecvError::Empty)=>return None,
+                        Ok(result)=>result,
+                        Err(TryRecvError::Disconnected)=>Err(Failure::Io),
+                    };
+                    let (operation,_)=self.write_pending.take()?;
+                    let failed=result.is_err();
+                    if !failed{
+                        use ai_persistence::OfflineMutation as M;
+                        if let Some(db)=self.db.as_mut(){
+                            match &operation{
+                                M::CreateChat{chat}=>{db.select_chat(chat.clone());self.history_pages.clear();}
+                                M::CreateWorkspace{workspace}=>db.select_workspace(workspace.clone()),
+                                M::CreateProject{project,..}=>db.select_project(project.clone()),
+                                M::BindProject{..}=>{}
+                            }
+                        }
+                    }
+                    self.write_receipt=Some((operation,result));
+                    failed.then_some(Notice::Failed)
+                }
+                _=>match self.build_write_plan(c){
+                    Ok(op)=>{self.write_plan=Some((p,op));None}
+                    Err(e)=>{self.result=Some((p,Err(e)));Some(Notice::Failed)}
+                }
+            }
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=(p,c);None}
+    }
     // Only compatible concrete preferences are applied. System/absent preferences
     // are intentionally not mapped to an arbitrary theme or language.
     fn appearance(&self,p:Panel)->Option<(Option<crate::Theme>,Option<Locale>)>{
@@ -503,7 +596,12 @@ impl View{
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if self.write_plan.is_some()||self.write_pending.is_some(){
+            return self.write_enabled(p,c);
+        }
         match c{
+            Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite=>self.write_enabled(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_enabled(p,c),
             Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_enabled(p,c),
             Command::Read=>self.pending.is_none(),
@@ -528,6 +626,26 @@ impl View{
             ("service-review-poll",Text::ServiceReviewPoll,Command::Poll,false),
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if self.database_panel(p)&&self.db.as_ref().is_some_and(|db|db.write_lab()){
+            if p==Panel::Chat{
+                controls.extend([
+                    ("offline-prepare-chat",Text::OfflinePrepareChat,Command::PrepareChat,false),
+                    ("offline-prepare-binding",Text::OfflinePrepareBinding,Command::PrepareBinding,false),
+                ]);
+            }
+            if p==Panel::Library{
+                controls.extend([
+                    ("offline-prepare-workspace",Text::OfflinePrepareWorkspace,Command::PrepareWorkspace,false),
+                    ("offline-prepare-project",Text::OfflinePrepareProject,Command::PrepareProject,false),
+                ]);
+            }
+            controls.extend([
+                ("offline-write-confirm",Text::OfflineConfirmWrite,Command::ConfirmWrite,false),
+                ("offline-write-discard",Text::OfflineDiscardWrite,Command::DiscardWrite,false),
+                ("offline-write-poll",Text::OfflinePollWrite,Command::PollWrite,false),
+            ]);
+        }
         if p==Panel::Settings&&self.database_panel(p){
             controls.push(("offline-appearance-apply",Text::PreferencesCaptureApply,Command::ApplyAppearance,false));
         }
@@ -655,6 +773,7 @@ impl View{
         // Appearance is handed to Model via take_appearance, not this metadata dispatcher.
         if c==Command::ApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
+            Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite=>self.write_apply(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_apply(p,c),
             Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_apply(p,c),
             Command::ApplyAppearance=>None,
@@ -712,6 +831,20 @@ impl View{
             if let Some(db)=&self.db{
                 rows.push(format!("{}: {} · {}: {}",tr(l,"Selected workspace","Espacio seleccionado"),db.workspace().as_str(),
                     tr(l,"Preference project","Proyecto de preferencias"),db.project().map(|id|id.as_str()).unwrap_or("—")));
+            }
+        }
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if self.database_panel(p)&&self.db.as_ref().is_some_and(|db|db.write_lab()){
+            rows.push(tr(l,"Offline write lab · explicit confirmation · daemon stopped","Laboratorio de escritura offline · confirmación explícita · daemon detenido").into());
+            if let Some((origin,op))=&self.write_plan{
+                if *origin==p{rows.push(format!("{}: {}",tr(l,"Confirm exact operation","Confirma la operación exacta"),crate::db_review::mutation_label(op,l)));}
+            }
+            if let Some((op,_))=&self.write_pending{
+                rows.push(format!("{}: {}",tr(l,"Write in progress; poll, do not retry","Escritura en curso; consulta, no repitas"),crate::db_review::mutation_label(op,l)));
+            }
+            if let Some((op,result))=&self.write_receipt{
+                rows.push(format!("{}: {}",if result.is_ok(){tr(l,"Committed; read again","Confirmada; vuelve a consultar")}
+                    else{tr(l,"Not confirmed; read before any retry","Sin confirmar; consulta antes de repetir")},crate::db_review::mutation_label(op,l)));
             }
         }
         if let Some(pending)=&self.pending{
@@ -951,6 +1084,25 @@ mod tests{
         assert_eq!(v.message,Some((1,0)));
         v.navigate(Panel::Chat,Panel::Library);
         assert!(v.message.is_none());assert!(v.result.is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn offline_write_controls_require_opt_in_confirmation_and_current_revision()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let mut args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args.clone())?else{panic!("missing configuration");};
+        let mut v=View::default();v.configure_db(config);
+        assert!(v.action(Panel::Chat,Command::PrepareChat).is_none());
+        args[1]="--offline-db-write-lab".into();
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        v.configure_db(config);let rev=v.revision;
+        assert!(v.action(Panel::Chat,Command::ConfirmWrite).is_none());
+        assert!(v.apply(Panel::Chat,rev,Command::PrepareChat).0);
+        assert!(v.write_plan.is_some());assert!(v.write_pending.is_none());
+        assert!(!v.apply(Panel::Chat,rev,Command::ConfirmWrite).0);
+        assert!(v.action(Panel::Chat,Command::Read).is_none());
+        assert!(v.action(Panel::Library,Command::ConfirmWrite).is_none());
+        v.navigate(Panel::Chat,Panel::Library);assert!(v.write_plan.is_none());
+        assert!(v.action(Panel::Library,Command::ConfirmWrite).is_none());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
