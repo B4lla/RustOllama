@@ -186,6 +186,7 @@ impl Queue {
         now: u64,
     ) -> Result<protocol::Reply, Error> {
         if uid != self.uid || q.session != self.session || q.account != self.account || q.epoch != 1
+            ||(!q.conversation.is_empty()&&q.conversation!=self.conversation)
         {
             return Err(Error::Denied);
         }
@@ -853,6 +854,7 @@ mod tests {
             epoch: 1,
             operation: op as i32,
             revision,
+            conversation:"chat".into(),
         }
     }
     #[test]
@@ -892,6 +894,11 @@ mod tests {
         };
         assert!(q.update(sample(), 2, 50).is_ok());
         let rev = q.revision;
+        let mut wrong=request(protocol::Operation::ProposeStop,rev);
+        wrong.conversation="other".into();
+        assert!(q.request(7,&wrong,3).is_err());
+        assert!(q.pending.is_none());
+        assert_eq!(q.revision,rev);
         assert!(q.update(sample(), 3, 50).is_ok());
         assert_eq!(q.revision, rev);
         assert!(
