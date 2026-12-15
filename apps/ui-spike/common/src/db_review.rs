@@ -126,6 +126,29 @@ pub(crate) fn body_previous(body:&str,start:usize)->Option<usize>{
     }
     None
 }
+// Reuse existing bounded inert parser. Directional/format controls stay
+// in escaped source rather than acquiring misleading rendered semantics.
+pub(crate) fn message_markdown(message:&ai_persistence::HistoryMessage)->Option<Vec<crate::Block>>{
+    if message.body.chars().any(|c|matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return None;}
+    let role=match message.role{ai_persistence::MessageRole::User=>crate::ChatRole::User,ai_persistence::MessageRole::Assistant=>crate::ChatRole::Assistant};
+    match crate::ChatMessage::new(role,&message.body).ok()?.markdown{
+        crate::Markdown::Rendered(blocks)=>Some(blocks),
+        crate::Markdown::SourceOnly=>None,
+    }
+}
+pub(crate) fn reuse_message(message:&ai_persistence::HistoryMessage,quote:bool,nonempty:bool)->Option<String>{
+    if message.body.trim().is_empty()||message.body.len()>crate::MAX_DRAFT_BYTES{return None;}
+    if !quote{
+        return (message.role==ai_persistence::MessageRole::User).then(||message.body.clone());
+    }
+    let mut out=if nonempty{"\n\n".to_owned()}else{String::new()};
+    out.push_str(&format!("> [{} #{}]\n",message.role.as_str(),message.sequence));
+    for line in message.body.replace("\r\n","\n").split('\n'){
+        if out.len().checked_add(line.len())?.checked_add(3)?>crate::MAX_DRAFT_BYTES{return None;}
+        out.push_str("> ");out.push_str(line);out.push('\n');
+    }
+    Some(out)
+}
 pub(crate) fn body_lines(message:&ai_persistence::HistoryMessage,start:usize,l:Locale)->Vec<String>{
     let Some((parts,end))=body_page(&message.body,start)else{return Vec::new();};
     let mut rows=vec![format!("#{} · {} · {}",message.sequence,message.id.as_str(),message.role.as_str()),
@@ -240,6 +263,16 @@ mod tests{
         assert_eq!(actual,body.chars().flat_map(char::escape_default).collect::<String>());
         assert!(body_page(&body,1).is_none());
         assert!(body_page(&body,body.len()).is_none());
+    }
+    #[test]fn persisted_message_render_and_reuse_are_bounded(){
+        let id=ai_domain::MessageId::parse("m").expect("test id");
+        let mut m=ai_persistence::HistoryMessage{sequence:1,id,role:ai_persistence::MessageRole::User,body:"# Title\n**bold**".into(),created_ms:0};
+        assert!(message_markdown(&m).is_some_and(|b|b[0].kind==crate::BlockKind::Heading(1)));
+        assert_eq!(reuse_message(&m,false,false),Some(m.body.clone()));
+        assert!(reuse_message(&m,true,true).is_some_and(|s|s.starts_with("\n\n> [user #1]")));
+        m.role=ai_persistence::MessageRole::Assistant;assert!(reuse_message(&m,false,false).is_none());
+        m.body="\u{202e}unsafe".into();assert!(message_markdown(&m).is_none());
+        m.body="x".repeat(crate::MAX_DRAFT_BYTES+1);assert!(message_markdown(&m).is_none());assert!(reuse_message(&m,true,false).is_none());
     }
     #[test]fn preview_is_bounded_and_escaped(){
         let (p,short)=preview("a\n\u{202e}\u{1b}");
