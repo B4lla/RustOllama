@@ -103,6 +103,32 @@ impl Endpoint {
     pub fn pending(&self) -> Option<&Intent> {
         self.pending.as_ref()
     }
+
+    /// The local operator reviews the immutable retained plan, not fields
+    /// provided by the proposing peer. Unknown occupancy remains unknown.
+    pub(super) fn local_review(&self,intent:&Intent,now:u64)->Result<(String,[u8;32]),Error>{
+        let plan=self.plan.as_ref().ok_or(Error::Binding)?;
+        if self.pending.as_ref()!=Some(intent)||now<self.last_now
+            ||now>=intent.expires_ms()||now>=plan.expires_ms(){
+            return Err(Error::Binding);
+        }
+        let preview=&self.preview;
+        let digest=plan.digest();
+        let occupancy=preview.occupied_context_tokens.map_or_else(||"unknown".to_owned(),|n|n.to_string());
+        Ok((format!("Compact retained Codex conversation context (no new prompt)\nAccount: {} epoch {}\nSession: {}\nPrevious run: {}\nMaintenance run: {}\nModel: {}\nObserved occupied context tokens: {}\nRevision: {}\nExpires: {}\nExact plan digest: {:02x?}",
+            preview.account.escape_default(),plan.expected.account.epoch,
+            preview.session.escape_default(),intent.previous_run().as_str().escape_default(),
+            preview.maintenance_run.escape_default(),preview.model.escape_default(),
+            occupancy,intent.revision(),intent.expires_ms(),digest),digest))
+    }
+    /// Declining a local challenge must not consume a replacement intent.
+    pub(super) fn reject(&mut self,intent:&Intent)->Result<(),Error>{
+        if self.pending.as_ref()==Some(intent){
+            self.advance()?;
+            self.pending=None;
+        }
+        Ok(())
+    }
     pub(super) fn high_water(&self) -> u64 {
         self.revision
     }
