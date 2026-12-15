@@ -101,6 +101,8 @@ enum Kind {
     Fixed { action: ReadAction, tenant: Hash, resource: Hash, digest: Hash },
     #[cfg(feature = "connector-mcp")]
     Mcp(Box<super::mcp_adapter::McpOperation>),
+    #[cfg(feature="connector-mcp-oauth")]
+    Discovery(Box<super::mcp_adapter::discovery::Operation>),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectorOperation(Kind);
@@ -110,6 +112,8 @@ impl ConnectorOperation {
             Kind::Fixed { digest, .. } => *digest,
             #[cfg(feature = "connector-mcp")]
             Kind::Mcp(op) => op.digest(),
+            #[cfg(feature="connector-mcp-oauth")]
+            Kind::Discovery(op)=>op.digest(),
         }
     }
     #[cfg(feature = "connector-mcp")]
@@ -118,8 +122,18 @@ impl ConnectorOperation {
     }
     #[cfg(feature = "connector-mcp")]
     pub fn mcp(&self) -> Option<&super::mcp_adapter::McpOperation> {
-        match &self.0 { Kind::Mcp(op) => Some(op), Kind::Fixed { .. } => None }
+        match &self.0 { Kind::Mcp(op) => Some(op), _=>None }
     }
+    #[cfg(feature="connector-mcp-oauth")]
+    pub(super) fn from_discovery(op:super::mcp_adapter::discovery::Operation)->Self{
+        Self(Kind::Discovery(Box::new(op)))
+    }
+    #[cfg(feature="connector-mcp-oauth")]
+    pub fn discovery(&self)->Option<&super::mcp_adapter::discovery::Operation>{
+        match &self.0{Kind::Discovery(op)=>Some(op),_=>None}
+    }
+    #[cfg(feature="connector-mcp")]
+    pub(super) fn requires_typed_completion(&self)->bool{!matches!(&self.0,Kind::Fixed{..})}
     pub(super) fn valid_for(&self, account: &AccountKey) -> bool {
         match &self.0 {
             Kind::Fixed { action, tenant, resource, .. } =>
@@ -127,6 +141,8 @@ impl ConnectorOperation {
                     && Request::new(*action, *tenant, *resource).is_ok_and(|r| r.operation() == *self),
             #[cfg(feature = "connector-mcp")]
             Kind::Mcp(op) => op.account() == account,
+            #[cfg(feature="connector-mcp-oauth")]
+            Kind::Discovery(op)=>op.account()==account,
         }
     }
     pub(super) fn valid_access(&self, _access: &super::Access, _now: u64) -> bool {
@@ -134,6 +150,8 @@ impl ConnectorOperation {
             Kind::Fixed { .. } => true,
             #[cfg(feature = "connector-mcp")]
             Kind::Mcp(op) => op.valid_access(_access, _now),
+            #[cfg(feature="connector-mcp-oauth")]
+            Kind::Discovery(op)=>op.valid_access(_access,_now),
         }
     }
     pub(super) fn deadline_ms(&self) -> Option<u64> {
@@ -141,6 +159,8 @@ impl ConnectorOperation {
             Kind::Fixed { .. } => None,
             #[cfg(feature = "connector-mcp")]
             Kind::Mcp(op) => Some(op.deadline_ms()),
+            #[cfg(feature="connector-mcp-oauth")]
+            Kind::Discovery(op)=>Some(op.deadline_ms()),
         }
     }
 }

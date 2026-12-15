@@ -192,3 +192,6 @@ pub mod route;
 
 #[cfg(feature="connector-mcp-oauth")]
 pub mod oauth;
+
+#[cfg(feature="connector-mcp-oauth")]
+pub mod discovery;

@@ -745,7 +745,7 @@ impl Broker {
             return Err(Error::State);
         }
         #[cfg(feature="connector-mcp")]
-        if matches!(&d.access.operation,Operation::Connector(c) if c.mcp().is_some())!=_mcp_verified{
+        if matches!(&d.access.operation,Operation::Connector(c) if c.requires_typed_completion())!=_mcp_verified{
             self.transition(d.grant.id,Phase::Unknown,None,None)?;
             return Err(Error::Evidence);
         }

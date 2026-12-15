@@ -987,3 +987,6 @@ where H:Host,C:Future<Output=()>,F:FnMut()->C{
 }
 #[cfg(feature="mcp-authorized-http-lab")]
 pub use authorized_calls::invoke_read;
+
+#[cfg(feature="mcp-broker-custody")]
+pub mod brokered_discovery;
