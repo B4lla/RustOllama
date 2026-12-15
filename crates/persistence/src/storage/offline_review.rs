@@ -1,5 +1,5 @@
 //! Explicit offline review of a trusted private Linux instance.
-//! No IPC, migrations or logical writes. SQLite may manage WAL/SHM sidecars.
+//! No IPC or migrations. Review is read-only; separately opted-in local lab mutations reuse owner-scoped operations.
 use super::{DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_version, validate_db_files, verify_schema};
 use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectRecord,ProjectRef,ResolvedPreference,
     Result,SettingKey,StoreError,WorkspaceRecord,MAX_MESSAGE_BYTES};
@@ -86,6 +86,58 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
     db.close().await;
     result
 }
+/// Explicit, local-only lab operation; never accepts a UID, arbitrary SQL,
+/// a message body or a filesystem path from a model.
+#[derive(Clone,PartialEq,Eq)]
+pub enum OfflineMutation {
+    CreateChat{chat:ConversationId},
+    CreateWorkspace{workspace:WorkspaceId},
+    CreateProject{workspace:WorkspaceId,project:ProjectId},
+    BindProject{chat:ConversationId,project:ProjectId,workspace:WorkspaceId},
+}
+/// Same trusted-private-directory and existing exclusive lease as review.
+/// No implicit creation of instance/lock, schema migration or retry.
+pub async fn mutate_existing(dir:&Path,operation:OfflineMutation)->Result<()>{
+    if !dir.is_absolute(){return Err(StoreError::UnsafePath);}
+    let lease=lease_with_create(dir,false)?;
+    if !validate_db_files(dir)?{return Err(StoreError::MissingDatabase);}
+    let uid=local_uid()?;
+    let path=dir.join(DATABASE);
+    let ro=connect(&path,true).await?;
+    let checked=async{
+        let version=schema_version(&ro).await?;
+        if version!=SCHEMA{return Err(StoreError::UnsupportedSchema(version));}
+        verify_schema(&ro).await?;
+        let bound:Option<i64>=sqlx::query_scalar("SELECT linux_uid FROM local_owner WHERE singleton=1")
+            .fetch_optional(&ro).await?;
+        if bound!=Some(i64::from(uid)){return Err(StoreError::OwnerBinding);}
+        Ok(())
+    }.await;
+    ro.close().await;checked?;
+    let pool=connect(&path,false).await?;
+    let mut db=Instance{pool,_lease:lease,directory:dir.to_owned()};
+    let result=async{
+        match operation{
+            OfflineMutation::CreateChat{chat}=>{
+                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|StoreError::IntegerRange)?;
+                let ms=u64::try_from(now.as_millis()).map_err(|_|StoreError::IntegerRange)?;
+                db.create_conversation(uid,&chat,ms).await
+            }
+            OfflineMutation::CreateWorkspace{workspace}=>db.create_workspace(uid,&workspace).await,
+            OfflineMutation::CreateProject{workspace,project}=>db.create_project(uid,&project,&workspace).await,
+            OfflineMutation::BindProject{chat,project,workspace}=>{
+                // Recheck the exact selected scope under the lease. The
+                // existing binding statement also rejects retired/deleted
+                // records, preexisting bindings and session-linked chats.
+                let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM owner_project p JOIN local_owner l USING(owner_id) JOIN owner_workspace w ON w.owner_id=p.owner_id AND w.workspace_id=p.workspace_id WHERE l.singleton=1 AND l.linux_uid=?1 AND p.project_id=?2 AND p.workspace_id=?3 AND p.retired=0 AND w.retired=0)")
+                    .bind(i64::from(uid)).bind(project.as_str()).bind(workspace.as_str()).fetch_one(&db.pool).await?;
+                if exists!=1{return Err(StoreError::CatalogUnavailable);}
+                db.bind_conversation_project(uid,&chat,&project).await
+            }
+        }
+    }.await;
+    db.close().await;result
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -109,6 +161,33 @@ mod tests{
         assert!(matches!(review_existing(dir.path(),OfflineRequest::Library{workspace:workspace()?}).await,Err(StoreError::Busy)));
         db.close().await;
         assert!(matches!(review_existing(dir.path(),OfflineRequest::Library{workspace:workspace()?}).await,Err(StoreError::OwnerBinding)));Ok(())
+    }
+    #[tokio::test]
+    async fn explicit_mutations_require_existing_bound_instance_and_exact_scope()->Result<()>{
+        let dir=private()?;let w=workspace()?;
+        let create=OfflineMutation::CreateWorkspace{workspace:w.clone()};
+        assert!(matches!(mutate_existing(dir.path(),create.clone()).await,Err(StoreError::MissingDatabase)));
+        let db=Instance::initialize(dir.path()).await?;
+        assert!(matches!(mutate_existing(dir.path(),create.clone()).await,Err(StoreError::Busy)));
+        db.close().await;
+        assert!(matches!(mutate_existing(dir.path(),create.clone()).await,Err(StoreError::OwnerBinding)));
+        let db=Instance::open(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;db.close().await;
+        mutate_existing(dir.path(),create.clone()).await?;
+        assert!(mutate_existing(dir.path(),create).await.is_err());
+        let p=ProjectId::parse("p").map_err(|_|StoreError::Integrity)?;
+        let c=ConversationId::parse("chat").map_err(|_|StoreError::Integrity)?;
+        mutate_existing(dir.path(),OfflineMutation::CreateProject{workspace:w.clone(),project:p.clone()}).await?;
+        mutate_existing(dir.path(),OfflineMutation::CreateChat{chat:c.clone()}).await?;
+        let other=WorkspaceId::parse("other").map_err(|_|StoreError::Integrity)?;
+        assert!(matches!(mutate_existing(dir.path(),OfflineMutation::BindProject{chat:c.clone(),project:p.clone(),workspace:other}).await,Err(StoreError::CatalogUnavailable)));
+        let bind=OfflineMutation::BindProject{chat:c.clone(),project:p.clone(),workspace:w.clone()};
+        mutate_existing(dir.path(),bind.clone()).await?;
+        assert!(mutate_existing(dir.path(),bind).await.is_err());
+        let OfflineSnapshot::Chat{project,..}=review_existing(dir.path(),OfflineRequest::Chat{chat:c,after:0}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(project,Some(ProjectRef{workspace:w,project:p}));Ok(())
     }
     #[tokio::test]
     async fn independent_catalog_pages_and_workspace_scope()->Result<()>{
