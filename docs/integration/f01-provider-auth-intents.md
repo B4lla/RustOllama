@@ -141,3 +141,18 @@ The Linux executable exposes explicit `product-credentials registry-init <dir> <
 GPUI/Floem share a revision-bound Refresh selected account control in the credential inventory view. It derives the exact account/epoch from a validated page and uses the existing bounded worker and authenticated IPC lookup. The result is a separate read-only view, including explicit missing-record feedback; refresh returns to the inventory. Navigation and cancellation discard stale results, and no activation or execution grant is inferred. Regressions for exact request construction and stale controls are written, not executed.
 
 The executable native host and independent physical provider identity/entitlement source remain outstanding, as do interactive Claude authentication, operational UI activation, physical reconnect and Windows. No compilation, test execution, actual authentication or manual CI was run. Lockfiles/checksums are not regenerated here.
+
+## Concrete Codex journal witness and product startup
+
+The Linux product can now initialize and reopen a concrete Codex profile journal with a separately namespaced Secret Service witness in the existing authenticated witness collection. The witness is scoped to the stable installation, local owner and deterministic journal ID; it does not share the broker authority/vault anchor targets. Its compare-and-swap requires the exact previous head, consecutive revision and readback; missing/malformed/unavailable witnesses or ambiguous writes fail closed. This is protection against application-only backup rollback, not OS keyring rollback or concurrent external modification: the originating exclusive F01 lease and independently reviewed private, persistent, non-synced collection remain mandatory.
+
+`ProductCredentials` retains installation and collection binding through recovery and owns the fixed private `codex-profile-journal-v1.jsonl` path. `ProductCodexJournal` retains the originating instance, locked journal and actual OS anchor, checks the live file handle against the private canonical pathname and published witness, and is accepted by `launch_codex_anchored` only for that same lease. Existing low-level generic launch/management helpers remain available to trusted composition code; this new concrete path is not a new identity or subscription authority. Failed initialization/reopen attempts suspend the broker; they never overwrite or automatically rebuild an inconsistent journal or witness. If a crash occurs between file creation and witness provisioning, independent recovery is required.
+
+After existing credential provisioning and registry initialization, explicit commands are available:
+
+```text
+ai-daemon product-credentials codex-journal-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary
+ai-daemon product-credentials codex-journal-check <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary
+````
+
+Initialization requires a second controlling-terminal confirmation, absence of both file and witness, suspension and no held dispatch. Check reopens under the original configuration, verifies the published anchor and retains suspension. Neither command starts a provider or enables authentication. The namespace/isolation regression is written, not executed. The native executable host and independent live identity/entitlement verification, interactive Claude sign-in/sign-out, operational UI selection, physical reconnect and Windows remain outstanding. No build, test, actual authentication, migration or manual CI was run. Lockfiles/checksums are not regenerated here.
