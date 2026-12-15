@@ -60,7 +60,11 @@ impl FirstRun{
         }
     }
     fn matches(&self)->bool{
-        self.segment.generation==1&&matches!(self.segment.thread.origin(),ThreadOrigin::New)&&self.matches_binding()
+        let fresh=match self.segment.thread.origin(){
+            ThreadOrigin::New=>self.segment.generation==1,
+            ThreadOrigin::Handoff{..}=>self.segment.generation>1,
+        };
+        fresh&&self.matches_binding()
     }
     fn matches_binding(&self)->bool{
         let s=self.segment.thread.binding().selection();
@@ -142,6 +146,7 @@ pub async fn create_and_reserve<B:OsStore>(
     if !physical_slot(pool,&request){return Err(Error::Review);}
     let now=clock();
     journal.review_idle_selection(store,now,&request.selection).map_err(admission::Failure::from)?;
+    journal.review_fresh_opening(store,&request.segment,request.selection.generation).map_err(admission::Failure::from)?;
     authority.revalidate(&request.selection,&request.segment,&request.access,now)?;
     let deadline=request.selection.expires_ms.min(request.access.expires_at_ms)
         .min(request.selection.snapshot.valid_until_ms).min(request.negotiation.valid_until_ms);
@@ -165,6 +170,7 @@ pub async fn reserve<B:OsStore>(
     request:FirstRun,mut clock:impl FnMut()->u64,
 )->Result<Reserved,Error>{
     preflight(db,uid,broker,&request,book,true,&mut clock).await?;
+    journal.review_fresh_opening(store,&request.segment,request.selection.generation).map_err(admission::Failure::from)?;
     // ActiveRun currently admits only one physical Codex owner per Pool.
     if !physical_slot(pool,&request){return Err(Error::Review);}
     let expected=request.expected();
