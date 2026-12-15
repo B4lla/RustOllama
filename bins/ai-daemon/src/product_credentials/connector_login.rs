@@ -289,3 +289,125 @@ impl ProductCredentials{
         self.login_and_discover_connector(l,manager,book,remote,policy,approval,&mut host,cancel,review_tools,limits).await
     }
 }
+
+/// Recovered local account identity. Holds only non-secret record and
+/// canonical discovery target; it is not a mounted session or a bearer.
+pub struct RestoredConnector{
+    installation_scope:PreferenceScope,session:SessionId,key:ConnectorAccountKey,
+    record:Record,target:Target,environment:ConnectorEnvironment,expected:u64,
+}
+impl RestoredConnector{
+    pub fn key(&self)->&ConnectorAccountKey{&self.key}
+    pub fn target(&self)->&Target{&self.target}
+    pub fn catalog_revision(&self)->u64{self.expected}
+    pub fn expires_ms(&self)->u64{self.record.expires_ms()}
+    /// A caller must obtain a fresh discovery using an independently
+    /// authorized path. Never reconstruct a live discovery from F01 hashes
+    /// or use the previous process's incarnation. Review each tool again.
+    pub fn review_discovery(self,discovery:Discovery,specs:Vec<ReviewedToolSpec>,at:u64,deadline:u64)
+        ->Result<RecoveredDiscovery>{
+        if deadline.checked_sub(at).is_none_or(|d|d==0||d>60_000)
+            ||deadline>self.record.expires_ms()||deadline>discovery.snapshot().expires_ms(){
+            return Err(Error::Denied);
+        }
+        let catalog=discovery.review(Session{binding:self.target.binding.clone(),incarnation:fresh()?,
+            protocol_revision:discovery.version().to_owned()},&self.target,specs,at).map_err(|_|Error::Denied)?;
+        let request=super::connector_discovery_review(&self.installation_scope,&self.session,&self.key,
+            &self.record,self.environment,self.expected,&discovery,&catalog,deadline);
+        Ok(RecoveredDiscovery{restored:self,discovery,catalog,request,deadline})
+    }
+}
+pub struct RecoveredDiscovery{
+    restored:RestoredConnector,discovery:Discovery,catalog:ReviewedCatalog,
+    request:Request,deadline:u64,
+}
+impl RecoveredDiscovery{
+    pub fn request(&self)->&Request{&self.request}
+    pub fn deadline_ms(&self)->u64{self.deadline}
+}
+impl ProductCredentials{
+    /// Recover after a restart using F18's current actual slot and the
+    /// matching physical F01 metadata. The host supplies independently
+    /// reviewed issuer metadata (obtained again, not a restored bearer).
+    /// Revoked/ambiguous/expired credentials and unresolved calls deny.
+    pub async fn restore_connector_account(&mut self,installation_scope:&PreferenceScope,session:&SessionId,
+        key:&ConnectorAccountKey,binding:Binding,metadata:ai_tool_broker::connector_oauth::Metadata,
+        env:ConnectorEnvironment,target_hash:[u8;32],deadline:u64)->Result<RestoredConnector>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
+        let at=now(1,deadline)?;
+        if deadline-at>60_000||target_hash==[0;32]||binding.connector!=key.installation
+            ||binding.account!=key.account||binding.account_epoch!=key.epoch||binding.policy_revision==0
+            ||binding.scope.project.is_none()||binding.scope.conversation.is_none()
+            ||!matches!(installation_scope,PreferenceScope::Workspace(_)|PreferenceScope::Project(_)){
+            return Err(Error::Denied);
+        }
+        let (db,broker)=self.ready_parts().map_err(Error::Product)?;
+        db.verify_live_tool_scope(uid,&binding.scope).await.map_err(Error::Store)?;
+        if !db.connector_dispatch_clear(uid,&binding.scope).await.map_err(Error::Store)?{return Err(Error::Reconcile);}
+        let account=account(&binding)?;
+        let selected=broker.select_credential(at,&account,Purpose::Connector).await.map_err(|_|Error::Denied)?;
+        let reference=crate::connector_dispatch_backend::resident::oauth_authority::credential_ref(&selected);
+        let installed=db.remote_installation_record(uid,binding.scope.owner.as_str(),installation_scope,
+            &binding.connector,at).await.map_err(|_|Error::Denied)?.ok_or(Error::Denied)?;
+        if installed.active.revision.manifest_hash!=binding.manifest{return Err(Error::Denied);}
+        let raw=db.read_cas_bytes(uid,installation_scope,&CasObject{namespace:CasNamespace::Artifact,
+            id:installed.active.manifest_ref},binding.manifest,16*1024).await.map_err(Error::Store)?;
+        let entry=marketplace_catalog::remote_manifest::decode(&raw,binding.manifest).map_err(|_|Error::Denied)?;
+        marketplace_catalog::initial::matches_canonical(&entry).map_err(|_|Error::Denied)?;
+        let endpoint=entry.endpoint.clone().ok_or(Error::Denied)?;
+        if entry.key.id!=binding.connector||metadata.resource()!=endpoint{return Err(Error::Denied);}
+        let fresh=now(at,deadline)?;
+        let (record,expected)=db.restore_brokered_connector_snapshot(uid,installation_scope,session,key,binding,
+            metadata,env,&reference,fresh).await.map_err(Error::Store)?;
+        let b=record.binding();
+        if record.resource()!=endpoint||deadline>record.expires_ms()
+            ||selected.id!=record.locator()||selected.generation!=record.generation(){return Err(Error::Reconcile);}
+        // Metadata recovery never bypasses the live F01 read/network policy.
+        for action in [ToolAction::Read,ToolAction::Network]{
+            let p=db.evaluate_tool_policy(uid,session,action,target_hash,fresh).await.map_err(Error::Store)?;
+            if p.decision==PolicyDecision::Deny||p.workspace_revision.is_none(){return Err(Error::Denied);}
+        }
+        let end=now(fresh,deadline)?;
+        let current=broker.select_credential(end,&account,Purpose::Connector).await.map_err(|_|Error::Denied)?;
+        if current!=selected{return Err(Error::Reconcile);}
+        db.verify_brokered_connector_record(uid,installation_scope,session,key,&record,env,&reference,end)
+            .await.map_err(Error::Store)?;
+        if !db.connector_dispatch_clear(uid,&b.scope).await.map_err(Error::Store)?{return Err(Error::Reconcile);}
+        now(end,deadline)?;
+        let target=Target{scope:b.scope.clone(),binding:connectors::Binding{
+            key:connectors::AccountKey{connector:b.connector.clone(),account:b.account.clone()},
+            manifest_sha256:b.manifest,target_sha256:target_hash,environment:environment(env),policy_revision:b.policy_revision},
+            account_epoch:b.account_epoch,endpoint,authorization:record.authorization(),
+            manifest:Manifest{connector:b.connector.clone(),version:entry.key.version,
+                manifest_sha256:b.manifest,transport:Transport::RemoteHttp}};
+        Ok(RestoredConnector{installation_scope:installation_scope.clone(),session:session.clone(),key:key.clone(),
+            record,target,environment:env,expected})
+    }
+    /// Reuse the same atomic seal and exact expected revision for a
+    /// freshly reviewed discovery. All new exposures start Off; old
+    /// selections never inherit authority across process/session changes.
+    pub async fn publish_recovered_connector(&mut self,review:RecoveredDiscovery,
+        policy:&Policy,approval:Approval,limits:CasPhysicalLimits)->Result<Connected>{
+        let RecoveredDiscovery{restored,discovery,catalog,request,deadline}=review;
+        let at=now(1,deadline)?;
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
+        {
+            let (db,_)=self.ready_parts().map_err(Error::Product)?;
+            if !db.connector_dispatch_clear(uid,&restored.target.scope).await.map_err(Error::Store)?{
+                return Err(Error::Reconcile);
+            }
+        }
+        if request!=super::connector_discovery_review(&restored.installation_scope,&restored.session,&restored.key,
+            &restored.record,restored.environment,restored.expected,&discovery,&catalog,deadline){
+            return Err(Error::Denied);
+        }
+        let key=self.seal_connector_discovery(&restored.installation_scope,&restored.session,&restored.key,
+            &restored.record,restored.environment,restored.expected,&restored.target,&discovery,&catalog,
+            policy,approval,deadline,limits).await.map_err(Error::Product)?;
+        if key.account!=restored.key||restored.expected.checked_add(1)!=Some(key.revision){
+            return Err(Error::Reconcile);
+        }
+        now(at,deadline)?;
+        Ok(Connected{key:restored.key,catalog_key:key,record:restored.record,target:restored.target,discovery,catalog})
+    }
+}

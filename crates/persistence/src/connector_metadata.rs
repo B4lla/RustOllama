@@ -527,11 +527,21 @@ impl Instance {
         session:&SessionId,key:&ConnectorAccountKey,binding:ai_tool_broker::connector_oauth::Binding,
         metadata:ai_tool_broker::connector_oauth::Metadata,environment:ConnectorEnvironment,
         vault_ref:&str,now:u64)->Result<ai_tool_broker::connector_oauth::broker_record::Record>{
+        let (record,_)=self.restore_brokered_connector_snapshot(uid,scope,session,key,binding,metadata,environment,vault_ref,now).await?;
+        Ok(record)
+    }
+    /// Restore the exact non-secret account record and its durable catalog
+    /// head, including expired/missing catalog states. No exposure or token
+    /// is recovered here; replacement must CAS against this head.
+    pub async fn restore_brokered_connector_snapshot(&self,uid:u32,scope:&PreferenceScope,
+        session:&SessionId,key:&ConnectorAccountKey,binding:ai_tool_broker::connector_oauth::Binding,
+        metadata:ai_tool_broker::connector_oauth::Metadata,environment:ConnectorEnvironment,
+        vault_ref:&str,now:u64)->Result<(ai_tool_broker::connector_oauth::broker_record::Record,u64)>{
         use ai_tool_broker::connector_oauth::broker_record::Record;
-        let raw=self.brokered_connector_record_bytes(uid,scope,session,key,&binding,environment,vault_ref,now).await?;
+        let (raw,head)=self.brokered_connector_record_snapshot(uid,scope,session,key,&binding,environment,vault_ref,now).await?;
         let record=Record::restore_metadata(&raw,binding,metadata,now).map_err(|_|StoreError::AuthorityTransition)?;
         if broker_locator(record.locator())!=vault_ref{return Err(StoreError::AuthorityTransition);}
-        Ok(record)
+        Ok((record,head))
     }
     /// Validate the same non-secret record at mount and before a new grant.
     /// No metadata supplied by the caller can replace the persisted bytes.
@@ -541,16 +551,16 @@ impl Instance {
         record:&ai_tool_broker::connector_oauth::broker_record::Record,
         environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<()> {
         if broker_locator(record.locator())!=vault_ref{return Err(StoreError::AuthorityTransition);}
-        let raw=self.brokered_connector_record_bytes(uid,scope,session,key,record.binding(),environment,vault_ref,now).await?;
+        let (raw,_)=self.brokered_connector_record_snapshot(uid,scope,session,key,record.binding(),environment,vault_ref,now).await?;
         if raw!=record.metadata_bytes(now).map_err(|_|StoreError::AuthorityTransition)?{
             return Err(StoreError::AuthorityTransition);
         }
         Ok(())
     }
     #[cfg(feature="credential-mcp-oauth")]
-    async fn brokered_connector_record_bytes(&self,uid:u32,scope:&PreferenceScope,
+    async fn brokered_connector_record_snapshot(&self,uid:u32,scope:&PreferenceScope,
         session:&SessionId,key:&ConnectorAccountKey,binding:&ai_tool_broker::connector_oauth::Binding,
-        environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<Vec<u8>>{
+        environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<(Vec<u8>,u64)>{
         use ai_tool_broker::connector_oauth::broker_record::MAX_METADATA_BYTES;
         if binding.connector!=key.installation||binding.account!=key.account||binding.account_epoch!=key.epoch{return Err(StoreError::AuthorityTransition);}
         let object=broker_object(vault_ref)?;
@@ -579,7 +589,22 @@ impl Instance {
             .bind(kind).bind(id).bind(&object.id).bind(&current).bind(&key.installation).bind(&key.account)
             .bind(int(key.epoch)?).bind(environment.as_str()).bind(vault_ref).bind(int(now)?).bind(hash.as_slice()).fetch_one(&mut *tx).await?;
         if current!=principal||exact!=1{return Err(StoreError::AuthorityTransition);}
-        tx.commit().await?;Ok(raw)
+        let head:i64=sqlx::query_scalar("SELECT coalesce(max(catalog_no),0) FROM connector_catalog_revision
+            WHERE owner_id=? AND installation_id=? AND account_id=? AND epoch=?")
+            .bind(&principal).bind(&key.installation).bind(&key.account).bind(int(key.epoch)?)
+            .fetch_one(&mut *tx).await?;
+        // Never skip an incomplete historical publication. The existing
+        // recovery/retirement path must resolve it before a replacement.
+        if head>0{
+            let sealed:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM connector_catalog_revision c
+                JOIN connector_catalog_seal z USING(owner_id,installation_id,account_id,epoch,catalog_no)
+                WHERE c.owner_id=? AND c.installation_id=? AND c.account_id=? AND c.epoch=? AND c.catalog_no=?
+                AND c.observed_ms<=? AND z.sealed_ms<=?)")
+                .bind(&principal).bind(&key.installation).bind(&key.account).bind(int(key.epoch)?)
+                .bind(head).bind(int(now)?).bind(int(now)?).fetch_one(&mut *tx).await?;
+            if sealed!=1{return Err(StoreError::AuthorityTransition);}
+        }
+        tx.commit().await?;Ok((raw,uint(head)?))
     }
 }
 

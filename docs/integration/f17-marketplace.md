@@ -137,3 +137,7 @@ Added the concrete human-only terminal consent client `product-credentials conne
 ## F18 execution consent and network consent under one mount
 
 Added a concrete LocalHost adapter using the same scoped consent channel for F18 credential-use approval and existing network-authority approvals. F18 approval digest binds the typed operation plus actual node/certificate, job/fence, deadlines and limits. Recheck actor, execution lease and live observation after consent; exact expiry, no synthetic approval, no independent physical terminal claim. The mounted service still needs a real ExecutionSource and network Authority; adapters do not fabricate observations or evidence. No new broker or listener. No tests/builds executed.
+
+## Recover account metadata and reviewed catalog CAS
+
+The existing F01 restore now yields the exact latest sealed catalog revision alongside physically verified non-secret OAuth metadata. ProductCredentials restores the account from the actual current F18 slot, canonical manifest, independently reviewed issuer metadata and live read/network policy; unresolved calls block restoration. A new reviewed discovery can use the same seal/publish path with that exact revision and fresh incarnation, with all new tool exposures Off. No automatic replay, login or raw bearer read; the physical authorized rediscovery producer still needs connection. No builds/tests executed.
