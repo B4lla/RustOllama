@@ -221,10 +221,20 @@ fn external_review(journal:&Journal,owner:&OwnerId)->Result<ExternalReview,Error
     decode_catalog(root,owner,committed.as_deref())?;
     // Even a partially written marker remains a fence. The token binds
     // exact current bytes, including an empty marker after interrupted IO.
-    let marker=read_bounded(root,&root.join(EXTERNAL))?.ok_or(Error::Missing)?;
+    let legacy=read_bounded(root,&root.join(EXTERNAL))?;
+    #[cfg(windows)]
+    let (marker,stable)=match (legacy,fixed_fence::pending_bytes(root)?){
+        (Some(_),Some(_))=>return Err(Error::Uncertain),
+        (Some(raw),None)=>(raw,false),
+        (None,Some(raw))=>(raw,true),
+        (None,None)=>return Err(Error::Missing),
+    };
+    #[cfg(not(windows))]
+    let (marker,stable)=(legacy.ok_or(Error::Missing)?,false);
     journal.check_root().map_err(|_|Error::Uncertain)?;
     let mut hash=Sha256::new();
     hash.update(b"rustollama-claude-external-review-v1");
+    if stable{hash.update(b"fixed-state-v2");}
     hash.update((owner.as_str().len() as u64).to_le_bytes());hash.update(owner.as_str());
     if let Some(raw)=committed{hash.update([1]);hash.update(fingerprint(&raw));}else{hash.update([0]);}
     hash.update(fingerprint(&marker));
@@ -288,6 +298,8 @@ impl Catalog{
         let root=journal.root();root_check(root)?;
         if checked_file(root,&root.join(STAGING))?{return Err(Error::Uncertain);}
         if checked_file(root,&root.join(EXTERNAL))?{return Err(Error::Busy);}
+        #[cfg(windows)]
+        fixed_fence::check_idle(root)?;
         let raw=read_catalog(root)?;
         let Decoded{profiles,retired_homes}=decode_catalog(root,&owner,raw.as_deref())?;
         let committed=raw.as_deref().map(fingerprint);
@@ -300,6 +312,8 @@ impl Catalog{
         root_check(self.journal.root())?;
         if checked_file(self.journal.root(),&self.journal.root().join(STAGING))?{return Err(Error::Uncertain);}
         if checked_file(self.journal.root(),&self.journal.root().join(EXTERNAL))?{return Err(Error::Busy);}
+        #[cfg(windows)]
+        fixed_fence::check_idle(self.journal.root())?;
         if read_catalog(self.journal.root())?.as_deref().map(fingerprint)!=self.committed{return Err(Error::Uncertain);}
         self.journal.check_root().map_err(|_|Error::Uncertain)?;
         Ok(())
@@ -849,3 +863,5 @@ mod tests{
 /// Windows-specific local profile management and foreground CLI preparation.
 #[cfg(windows)]
 pub mod windows;
+#[cfg(windows)]
+mod fixed_fence;

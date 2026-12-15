@@ -6,7 +6,8 @@ use crate::claude::manual::native::binary_sha256;
 use std::{fs::{File,OpenOptions},os::windows::fs::{MetadataExt,OpenOptionsExt},
     path::{Component,Path,PathBuf,Prefix}};
 use verifysign::{CodeSignVerifier,Name,Revocation,VerifyPolicy};
-use winsafe::{self as w,co};
+use winsafe::{self as w,co,prelude::*};
+use std::io::{self,BufRead,IsTerminal,Read,Write};
 
 const ANTHROPIC:&str="Anthropic, PBC";
 const MICROSOFT:&str="Microsoft Corporation";
@@ -113,7 +114,7 @@ impl VolumeBarrier{
 /// maintenance. Neither can approve a provider launch or fence release.
 /// This avoids accidentally running Claude Code with an elevated token.
 pub struct LocalAccess{
-    principal:Principal,root:PathBuf,volume:Option<VolumeBarrier>,
+    principal:Principal,root:PathBuf,volume:Option<VolumeBarrier>,foreground:bool,
     claude:Option<VerifiedBinary>,cmd:Option<VerifiedBinary>,
 }
 impl LocalAccess{
@@ -121,7 +122,7 @@ impl LocalAccess{
         let root=canonical(root,false)?;
         let principal=Principal::current()?;
         acl::check_store(&principal,&root)?;
-        Ok(Self{principal,root,volume:None,claude:None,cmd:None})
+        Ok(Self{principal,root,volume:None,foreground:false,claude:None,cmd:None})
     }
     pub fn maintenance(root:&Path)->Result<Self,Error>{
         let mut access=Self::inspect(root)?;
@@ -130,7 +131,43 @@ impl LocalAccess{
         Ok(access)
     }
     pub fn owner_id(&self)->&OwnerId{self.principal.owner()}
+    /// Normal-user interactive path; no volume handle, no elevation.
+    pub fn foreground(root:&Path)->Result<Self,Error>{
+        require_normal_console()?;
+        let mut access=Self::inspect(root)?;
+        access.foreground=true;
+        Ok(access)
+    }
+    pub(super) fn confirm_finished(&mut self,review:&ExternalReview)->Result<(),Error>{
+        if !self.foreground{return Err(Error::Identity);}
+        self.principal.recheck()?;
+        require_normal_console()?;
+        println!("Tracked process tree was observed empty. Close any other independent Claude sessions before releasing.");
+        prompt_exact("To release the fixed session fence, enter", &format!("RELEASE {}",review.token))?;
+        self.principal.recheck()
+    }
+
 }
+fn require_normal_console()->Result<(),Error>{
+    if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
+        return Err(Error::Identity);
+    }
+    let token=w::HPROCESS::GetCurrentProcess().OpenProcessToken(co::TOKEN::QUERY).map_err(|_|Error::Identity)?;
+    let w::TokenInfo::Elevation(elevation)=token.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::Elevation)
+        .map_err(|_|Error::Identity)? else{return Err(Error::Identity);};
+    if elevation.TokenIsElevated(){return Err(Error::Identity);}
+    Ok(())
+}
+fn prompt_exact(message:&str,expected:&str)->Result<(),Error>{
+    println!("{message}: {expected}");
+    io::stdout().flush().map_err(|_|Error::Io)?;
+    let mut line=String::new();
+    let mut input=io::stdin().lock().take(128);
+    input.read_line(&mut line).map_err(|_|Error::Io)?;
+    if !line.ends_with('\n')||line.trim_end_matches(['\r','\n'])!=expected{return Err(Error::Identity);}
+    Ok(())
+}
+
 impl Access for LocalAccess{
     fn owner(&mut self)->Result<OwnerId,Error>{
         self.principal.recheck()?;Ok(self.principal.owner().clone())
@@ -163,7 +200,15 @@ impl Access for LocalAccess{
         self.volume.as_ref().ok_or(Error::Uncertain)?.flush(root)?;
         self.store(root,&owner)
     }
-    fn confirm_run(&mut self,_:&Review)->Result<(),Error>{Err(Error::Identity)}
+    fn confirm_run(&mut self,review:&Review)->Result<(),Error>{
+        if !self.foreground||review.account().owner!=*self.principal.owner(){return Err(Error::Identity);}
+        require_normal_console()?;self.principal.recheck()?;
+        println!("Account={} executable={:?} workspace={:?} args={:?}",
+            review.account().account.as_str(),review.executable(),review.workspace(),review.args());
+        println!("Verify the account and subscription in the official CLI. Shared credential-store isolation is not established.");
+        prompt_exact("To start the reviewed native foreground action, enter",&format!("RUN {}",review.token()))?;
+        self.principal.recheck()
+    }
     fn confirm_release(&mut self,_:&ExternalReview)->Result<(),Error>{Err(Error::Identity)}
 }
 #[cfg(test)]

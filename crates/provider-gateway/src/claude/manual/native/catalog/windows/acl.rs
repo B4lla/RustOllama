@@ -120,7 +120,7 @@ pub(super) fn check_store(principal:&Principal,root:&Path)->Result<(),Error>{
     // Only the known local control metadata. Never read credentials,
     // enumerate home contents, or follow a reparse point.
     for name in ["claude-manual.lock","claude-manual.pending","claude-manual.lifecycle",
-        "claude-profiles-v1.json","claude-profiles-v1.pending","claude-external-run-v1.pending",
+        "claude-profiles-v1.json","claude-profiles-v1.pending","claude-external-run-v1.pending","claude-external-state-v2",
         "instance.lock","state.sqlite3","state.sqlite3-wal","state.sqlite3-shm"]{
         let path=root.join(name);
         match fs::symlink_metadata(&path){

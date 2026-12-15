@@ -325,7 +325,7 @@ impl<A:Access> WindowsCatalog<A>{
     /// by model/scheduler/remote routes. No shell, capture, or auto-login.
     /// The catalog lease stays held during the direct child's wait. The
     /// persistent marker stays after exit, spawn error or wrapper death.
-    fn begin_external(&mut self,review:&Review,confirmed:&str)->Result<ExternalReview,Error>{
+    fn confirm_external(&mut self,review:&Review,confirmed:&str)->Result<(),Error>{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
             return Err(Error::Identity);
         }
@@ -335,6 +335,10 @@ impl<A:Access> WindowsCatalog<A>{
         self.access.confirm_run(review)?;
         let current=self.preview(review.account.account.clone(),&review.exe,&review.workspace,review.mode,review.runtime.clone())?;
         if &current!=review{return Err(Error::Uncertain);}
+        Ok(())
+    }
+    fn begin_external(&mut self,review:&Review,confirmed:&str)->Result<ExternalReview,Error>{
+        self.confirm_external(review,confirmed)?;
         self.catalog.write_external_fence()?;
         let root=self.catalog.journal.root();
         self.access.flush_store(root)?;
@@ -376,9 +380,15 @@ impl<A:Access> WindowsCatalog<A>{
     /// the Job becomes empty. No model input, output capture or ConPTY claim.
     #[cfg(feature="claude-windows-tracked-external-lab")]
     pub fn run_external_tracked(&mut self,review:&Review,confirmed:&str)->Result<ExitStatus,Error>{
+        let fence=self.begin_external(review,confirmed)?;
+        self.run_tracked_reviewed(review,&fence).map(|(status,_job)|status)
+    }
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    fn run_tracked_reviewed(&mut self,review:&Review,fence:&ExternalReview)
+        ->Result<(ExitStatus,crate::claude::manual::windows_atomic::TrackedJob),Error>{
         use crate::claude::manual::{windows_atomic::TrackedJob,os_identity::{self,ProcessState}};
         use windows_spawn::{Command,SpawnOptions,Stdio};
-        let fence=self.begin_external(review,confirmed)?;
+        self.check_external_fence(review,fence)?;
         let mut job=TrackedJob::create().map_err(|_|Error::Io)?;
         let mut command=Command::new(&review.exe);
         command.current_dir(&review.workspace).env_clear()
@@ -392,7 +402,7 @@ impl<A:Access> WindowsCatalog<A>{
         job.attach(&child).map_err(|_|Error::Uncertain)?;
         // No instructions from the model or inherited credentials. Recheck
         // the exact account/workspace/binary/fence while child is suspended.
-        self.check_external_fence(review,&fence)?;
+        self.check_external_fence(review,fence)?;
         self.principal.verify_process(&observed.process).map_err(|_|Error::Uncertain)?;
         job.require_single_root(child.id()).map_err(|_|Error::Uncertain)?;
         let fresh=os_identity::sample_executable(child.id(),&review.exe).map_err(|_|Error::Uncertain)?;
@@ -404,8 +414,52 @@ impl<A:Access> WindowsCatalog<A>{
         // Always terminate remaining Job members, even when waiting failed.
         job.terminate().map_err(|_|Error::Uncertain)?;
         job.wait_empty(std::time::Duration::from_secs(5)).map_err(|_|Error::Uncertain)?;
+        self.check_external_fence(review,fence)?;
+        Ok((result.map_err(|_|Error::Uncertain)?,job))
+    }
+}
+
+/// Native local maintenance may provision the stable fence once. The
+/// normal-user foreground route never creates or deletes that file.
+#[cfg(feature="claude-windows-local-access-lab")]
+impl WindowsCatalog<local_access::LocalAccess>{
+    pub fn provision_fixed_fence(&mut self)->Result<(),Error>{
+        self.check()?;
+        let root=self.catalog.journal.root().to_owned();
+        self.access.flush_store(&root)?;
+        self.catalog.fault=true;
+        let guard=super::fixed_fence::Guard::provision(&root,||{
+            self.access.flush_store(&root)
+        })?;
+        drop(guard);
+        store(&mut self.access,&root,&self.catalog.owner)?;
+        // A successful explicit provisioning is the only reset here.
+        self.catalog.fault=false;
+        self.check()
+    }
+    /// Non-elevated human-only tracked foreground route. No namespace
+    /// mutation while launching, waiting, or releasing a completed run.
+    /// Any interruption leaves Pending; no crash-recovery shortcut.
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    pub fn run_external_fixed(&mut self,review:&Review,confirmed:&str)->Result<ExitStatus,Error>{
+        self.confirm_external(review,confirmed)?;
+        let root=self.catalog.journal.root().to_owned();
+        let mut guard=super::fixed_fence::Guard::open_idle(&root)?;
+        self.catalog.fault=true;
+        guard.begin()?;
+        self.catalog.journal.check_root().map_err(|_|Error::Uncertain)?;
+        let fence=external_review(&self.catalog.journal,&self.catalog.owner)?;
+        let (status,job)=self.run_tracked_reviewed(review,&fence)?;
+        // The Job stays owned across the user's separate release decision.
+        // No release after crash, failed launch, failed wait or unknown job.
+        self.access.confirm_finished(&fence)?;
+        job.wait_empty(std::time::Duration::from_secs(5)).map_err(|_|Error::Uncertain)?;
         self.check_external_fence(review,&fence)?;
-        result.map_err(|_|Error::Uncertain)
+        guard.check()?;
+        guard.finish()?;
+        // Keep this catalog faulted even after successful release. A new
+        // process/selection must re-open the durable idle record.
+        Ok(status)
     }
 }
 
@@ -473,6 +527,9 @@ impl<A:Access> WindowsRecovery<A>{
     pub fn release(mut self,confirmed:&str)->Result<WindowsCatalog<A>,Error>{
         if confirmed!=self.review.token{return Err(Error::Identity);}
         let root=self.journal.root();
+        // This legacy release API cannot clear a stable-file Pending record.
+        // Crash recovery requires independent native reconciliation.
+        if super::fixed_fence::pending_bytes(root)?.is_some(){return Err(Error::Uncertain);}
         store(&mut self.access,root,&self.owner)?;
         self.access.confirm_release(&self.review)?;
         if external_review(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
