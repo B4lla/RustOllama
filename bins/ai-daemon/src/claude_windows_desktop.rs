@@ -8,9 +8,9 @@ pub use ai_provider_gateway::claude::manual::native::catalog::windows::{
     Mode,desktop::{ConsoleRequest,ConsoleProcess,ConsoleState,InstalledDaemon,REVIEW_TTL},
 };
 pub use ai_provider_gateway::claude::manual::native::status::{Report,Login,Plan,MAX_REPORT_BYTES};
-use std::{path::{Path,PathBuf,Component,Prefix},os::windows::fs::MetadataExt};
+use std::{path::{Path,PathBuf,Component,Prefix},os::windows::fs::MetadataExt,time::Instant};
 #[derive(Debug)]
-pub enum Error{Path,Catalog(CatalogError),MissingFence}
+pub enum Error{Path,Catalog(CatalogError),MissingFence,Busy,Selection,Stale}
 impl From<CatalogError> for Error{fn from(e:CatalogError)->Self{Self::Catalog(e)}}
 /// Verify supplied spelling before canonicalization so junctions cannot
 /// be hidden at the desktop/CLI boundary.
@@ -69,5 +69,197 @@ impl Panel{
                 Runtime{system_root:system_root()?,git_bash:None})?;
             Ok(ConsoleRequest::new(&self.root,review)?)
         })
+    }
+}
+
+/// A complete local selection, never an identity or entitlement grant.
+/// Keep the product broker's account ID unchanged. Workspace and binary
+/// changes are selection changes even if the account ID stays the same.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Selection{
+    account:AccountId,executable:PathBuf,workspace:PathBuf,
+}
+impl Selection{
+    pub fn new(account:AccountId,executable:&Path,workspace:&Path)->Result<Self,Error>{
+        Ok(Self{account,executable:local_path(executable)?,workspace:local_path(workspace)?})
+    }
+    pub fn account(&self)->&AccountId{&self.account}
+    pub fn executable(&self)->&Path{&self.executable}
+    pub fn workspace(&self)->&Path{&self.workspace}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Activity{
+    Idle,ReviewReady,ConsoleOpen,ObservationUnavailable,NeedsRefresh,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Completion{
+    Pending,WrapperExited(u32),DiagnosticReady,DiagnosticUnavailable,Discarded,
+}
+/// Copyable display state only. It never grants provider access.
+pub struct Snapshot<'a>{
+    pub generation:u64,pub selection:Option<&'a Selection>,
+    pub inventory:Option<&'a Inventory>,pub activity:Activity,
+    pub diagnostic:Option<Report>,
+}
+struct Pending{generation:u64,request:ConsoleRequest}
+struct Active{generation:u64,process:ConsoleProcess}
+struct Diagnostic{generation:u64,report:Report,until:Instant}
+/// Single owner on the local UI worker. No timer, scheduler, remote route,
+/// auto-retry, or second account registry. The selected account is always
+/// explicit. All UI actions refer to a generation returned by snapshot().
+/// Opening the wrapper is not provider authorization; the separate native
+/// console still requires RUN/RELEASE.
+pub struct Controller{
+    panel:Panel,selection:Option<Selection>,generation:u64,
+    inventory:Option<Inventory>,pending:Option<Pending>,active:Option<Active>,
+    diagnostic:Option<Diagnostic>,observation_failed:bool,
+}
+impl Controller{
+    pub fn new(panel:Panel)->Self{
+        Self{panel,selection:None,generation:0,inventory:None,pending:None,
+            active:None,diagnostic:None,observation_failed:false}
+    }
+    fn advance(&mut self)->Result<(),Error>{
+        self.generation=self.generation.checked_add(1).ok_or(Error::Stale)?;
+        self.pending=None;self.diagnostic=None;
+        Ok(())
+    }
+    fn expect_generation(&self,generation:u64)->Result<(),Error>{
+        if self.generation!=generation{return Err(Error::Stale);}
+        Ok(())
+    }
+    /// Changing even just the workspace invalidates reviews and reports.
+    /// An existing wrapper is retained and still observed; it is never
+    /// retargeted, interrupted or treated as a session for the new selection.
+    pub fn select(&mut self,generation:u64,selection:Option<Selection>)->Result<(),Error>{
+        self.expect_generation(generation)?;
+        self.advance()?;
+        self.selection=selection;
+        Ok(())
+    }
+    pub fn snapshot(&self)->Snapshot<'_>{
+        let activity=if self.active.is_some(){
+            if self.observation_failed{Activity::ObservationUnavailable}else{Activity::ConsoleOpen}
+        }else if self.pending.as_ref().is_some_and(|p|p.generation==self.generation&&!p.request.expired()){
+            Activity::ReviewReady
+        }else if self.inventory.is_none(){Activity::NeedsRefresh}else{Activity::Idle};
+        Snapshot{generation:self.generation,selection:self.selection.as_ref(),
+            inventory:self.inventory.as_ref(),activity,
+            diagnostic:self.diagnostic.as_ref().filter(|d|d.generation==self.generation&&Instant::now()<d.until)
+                .map(|d|d.report)}
+    }
+    /// Refresh is explicit and never polls the locked catalogue while the
+    /// wrapper is active. Errors invalidate earlier availability instead
+    /// of replacing it with an empty list.
+    pub async fn refresh(&mut self,generation:u64)->Result<(),Error>{
+        self.expect_generation(generation)?;
+        if self.active.is_some(){return Err(Error::Busy);}
+        self.advance()?;
+        self.inventory=None;
+        self.inventory=Some(self.panel.inventory().await?);
+        Ok(())
+    }
+    fn available(&self)->Result<&Selection,Error>{
+        let selected=self.selection.as_ref().ok_or(Error::Selection)?;
+        let inventory=self.inventory.as_ref().ok_or(Error::Stale)?;
+        if !inventory.fixed_fence_ready{return Err(Error::MissingFence);}
+        if !inventory.profiles.iter().any(|r|r.account==selected.account.as_str()&&r.paths_available){
+            return Err(Error::Selection);
+        }
+        Ok(selected)
+    }
+    /// No default account, no automatic fallback, and no reuse of an old
+    /// confirmation after a failed or superseded preparation.
+    pub async fn prepare(&mut self,generation:u64,mode:Mode)->Result<(),Error>{
+        self.expect_generation(generation)?;
+        if self.active.is_some(){return Err(Error::Busy);}
+        let target=self.available()?.clone();
+        self.advance()?;
+        let request=self.panel.prepare(target.account.clone(),&target.executable,&target.workspace,mode).await?;
+        if request.account()!=target.account.as_str()||request.executable()!=target.executable||
+            request.workspace()!=target.workspace||request.mode()!=mode{return Err(Error::Stale);}
+        self.pending=Some(Pending{generation:self.generation,request});
+        Ok(())
+    }
+    /// Render this exact review before the human clicks the launch action.
+    pub fn review(&self,generation:u64)->Option<&ConsoleRequest>{
+        self.pending.as_ref().filter(|p|p.generation==generation&&generation==self.generation&&!p.request.expired())
+            .map(|p|&p.request)
+    }
+    pub fn cancel_review(&mut self,generation:u64)->Result<(),Error>{
+        self.expect_generation(generation)?;
+        if self.active.is_some(){return Err(Error::Busy);}
+        self.advance()
+    }
+    /// Consumes the reviewed request once. An error is never retried.
+    /// The caller must pass the trusted deployment's pinned daemon.
+    pub fn launch(&mut self,generation:u64,daemon:&InstalledDaemon)->Result<(),Error>{
+        self.expect_generation(generation)?;
+        if self.active.is_some(){return Err(Error::Busy);}
+        self.available()?;
+        let pending=self.pending.take().ok_or(Error::Stale)?;
+        if pending.generation!=generation||pending.request.expired(){return Err(Error::Stale);}
+        self.advance()?;
+        self.inventory=None;
+        self.observation_failed=false;
+        let process=pending.request.open_console(daemon)?;
+        self.active=Some(Active{generation:self.generation,process});
+        Ok(())
+    }
+    /// Poll the exact retained wrapper even after selection changes.
+    /// An observation error does not drop the owner or enable another
+    /// launch. A diagnostic can only attach to the same selection
+    /// generation, and only for the remaining lifetime of that report.
+    pub fn poll(&mut self)->Result<Completion,Error>{
+        let active=self.active.as_ref().ok_or(Error::Selection)?;
+        let generation=active.generation;
+        let state=match active.process.poll(){
+            Ok(state)=>{self.observation_failed=false;state}
+            Err(e)=>{self.observation_failed=true;return Err(e.into());}
+        };
+        if state==ConsoleState::WaitingForExit{return Ok(Completion::Pending);}
+        self.active=None;self.inventory=None;self.diagnostic=None;
+        if generation!=self.generation{return Ok(Completion::Discarded);}
+        match state{
+            ConsoleState::DiagnosticCompleted{report,remaining}=>{
+                let Some(until)=Instant::now().checked_add(remaining) else{return Ok(Completion::DiagnosticUnavailable);};
+                self.diagnostic=Some(Diagnostic{generation,report,until});
+                Ok(Completion::DiagnosticReady)
+            }
+            ConsoleState::DiagnosticUnavailable=>Ok(Completion::DiagnosticUnavailable),
+            ConsoleState::WrapperExited(code)=>Ok(Completion::WrapperExited(code)),
+            ConsoleState::WaitingForExit=>Ok(Completion::Pending),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod controller_tests{
+    use super::*;
+    fn fixture()->Controller{
+        // Pure state fixture, not a native catalogue or provider execution.
+        Controller::new(Panel{root:PathBuf::from(r"C:\fixture")})
+    }
+    fn report()->Report{
+        Report{login:Login::ReportedClaudeAi,plan:Plan::Max,identity_present:true,expiry_present:true}
+    }
+    #[test]
+    fn selection_invalidates_report_even_when_same_account_is_selected_again(){
+        let mut c=fixture();
+        c.diagnostic=Some(Diagnostic{generation:0,report:report(),until:Instant::now()+std::time::Duration::from_secs(10)});
+        assert_eq!(c.snapshot().diagnostic,Some(report()));
+        c.select(0,None).unwrap();
+        assert_eq!(c.snapshot().diagnostic,None);
+        assert!(matches!(c.select(0,None),Err(Error::Stale)));
+    }
+    #[test]
+    fn expired_projection_cannot_reappear(){
+        let mut c=fixture();
+        c.diagnostic=Some(Diagnostic{generation:0,report:report(),until:Instant::now()});
+        assert_eq!(c.snapshot().diagnostic,None);
+        c.inventory=Some(Inventory{profiles:vec![],fixed_fence_ready:true});
+        assert!(matches!(c.available(),Err(Error::Selection)));
+        assert!(matches!(c.poll(),Err(Error::Selection)));
     }
 }
