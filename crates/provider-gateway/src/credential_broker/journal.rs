@@ -369,6 +369,9 @@ pub struct DurableBroker {
     push_outcome: Option<Outcome>,
     native_terminal: Option<super::native_adapter::Terminal>,
     flight: Option<super::supervised::Flight>,
+    // Remains live after accepting the terminal, until durable closure.
+    // Never persisted or restored as authority after a restart.
+    accepted_deadline: Option<(u64, std::time::Instant)>,
 }
 
 impl DurableBroker {
@@ -413,6 +416,7 @@ impl DurableBroker {
             push_outcome: None,
             native_terminal: None,
             flight: None,
+            accepted_deadline: None,
         })
     }
 
@@ -481,6 +485,7 @@ impl DurableBroker {
             push_outcome: None,
             native_terminal: None,
             flight: None,
+            accepted_deadline: None,
         };
         this.persist().await?;
         Ok(this)
@@ -725,6 +730,7 @@ impl DurableBroker {
         self.push_outcome = None;
         self.native_terminal = None;
         self.flight = None;
+        self.accepted_deadline = None;
         self.persist().await?;
         Ok(dispatch)
     }
@@ -1119,6 +1125,7 @@ impl DurableBroker {
             return Err(JournalError::Broker(Error::Evidence));
         }
         let flight = self.flight.take().ok_or(JournalError::Recovery)?;
+        let deadline = (flight.deadline_ms, flight.stop.deadline());
         let outcome = match (flight.expected, event.terminal) {
             (
                 Expected::Git,
@@ -1159,7 +1166,10 @@ impl DurableBroker {
             _ => None,
         };
         match outcome {
-            Some(outcome) => Ok(outcome),
+            Some(outcome) => {
+                self.accepted_deadline = Some(deadline);
+                Ok(outcome)
+            }
             None => {
                 self.broker.interrupt(now, &d.grant())?;
                 Err(JournalError::Broker(Error::Evidence))
@@ -1177,6 +1187,12 @@ impl DurableBroker {
         self.same_live(&d.grant())?;
         if self.flight.is_some() {
             return Err(JournalError::Busy);
+        }
+        if self.accepted_deadline.is_some_and(|(wall, monotonic)| {
+            now >= wall || std::time::Instant::now() >= monotonic
+        }) {
+            self.broker.interrupt(now, &d.grant())?;
+            return Err(JournalError::Broker(Error::Evidence));
         }
         if matches!(&d.access().operation, Operation::Git(op) if op.action == super::GitAction::Push)
             && self.push_outcome != Some(result.outcome)
@@ -1394,6 +1410,7 @@ impl DurableBroker {
         self.push_outcome = None;
         self.native_terminal = None;
         self.flight = None;
+        self.accepted_deadline = None;
         self.persist().await
     }
 

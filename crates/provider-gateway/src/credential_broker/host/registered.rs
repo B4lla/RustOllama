@@ -219,7 +219,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         let receipt = authority.complete(now, dispatch, evidence, remote_result::Completion {
             outcome, tokens, zero_additional_cost, effects_resolved: true,
         }, live).await?;
-        if let Err(error) = registry.release(&grant, handle) {
+        if let Err(error) = registry.release_completed(&grant, handle) {
             authority.fail_closed();
             return Err(error);
         }
