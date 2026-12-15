@@ -3,7 +3,7 @@
 //! Trust root-installed release digests supplied by the principal; reject
 //! mutable or substituted artifacts, unprivate profiles and fake cgroups.
 use super::{cli_error, installation_hex};
-use ai_provider_gateway::lifecycle::{Digest, process::cgroup};
+use ai_provider_gateway::{Negotiated, codex::wire_v2::startup, lifecycle::{Digest, process::{self,cgroup}}};
 use fs2::FileExt;
 use sha2::{Digest as _, Sha256};
 use std::{ffi::OsString, fs::{self, File, Metadata}, io::{self, Read},
@@ -178,6 +178,41 @@ impl PhysicalBoundary {
         group.matches_local_boundary(&self.group.path,self.group.original.dev(),self.group.original.ino(),
             &self.gate.path,self.gate.digest).map_err(|_|denied())
     }
+    /// Compare the reported CODEX_HOME to the actual locked directory.
+    /// The caller still verifies the provider release independently.
+    pub fn check_initialize(&self, server: &startup::InitializeResponse) -> bool {
+        self.check().is_ok() && server.platform_family()=="unix" && server.platform_os()=="linux"
+            && Path::new(server.codex_home())==self.profile.path.as_path()
+    }
+    /// Read kernel population state from the exact retained cgroup handle.
+    /// Empty is not evidence that escaped descendants or effects are absent.
+    pub fn observe_empty(&self) -> io::Result<bool> {
+        self.group.check()?;
+        let read = |name:&str| -> io::Result<String> {
+            let file=File::from(rx::openat(&self.group.file,name,
+                OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::CLOEXEC|OFlags::NONBLOCK,Mode::empty())?);
+            if rx::fstatfs(&file)?.f_type as i64!=CGROUP2_MAGIC {return Err(denied());}
+            let mut s=String::new();
+            file.take(262145).read_to_string(&mut s)?;
+            if s.len()>262144{return Err(denied());}
+            Ok(s)
+        };
+        let events=read("cgroup.events")?;
+        let mut populated=None;
+        for line in events.lines(){
+            let mut parts=line.split_ascii_whitespace();
+            let name=parts.next().ok_or_else(denied)?;
+            let value=parts.next().ok_or_else(denied)?;
+            if parts.next().is_some(){return Err(denied());}
+            if name=="populated"{
+                if populated.is_some(){return Err(denied());}
+                populated=Some(match value{"0"=>false,"1"=>true,_=>return Err(denied())});
+            }
+        }
+        let procs=read("cgroup.procs")?;
+        self.group.check()?;
+        Ok(!populated.ok_or_else(denied)? && procs.trim().is_empty())
+    }
     /// Construct a group only with separate reviewed delegation and
     /// migration restrictions. Local fstatfs does not prove containment.
     pub fn open_group(&self,fingerprint:Digest,review:cgroup::Review,gate_review:cgroup::GateReview)->io::Result<cgroup::Group>{
@@ -192,13 +227,44 @@ impl PhysicalBoundary {
         Ok(group)
     }
 }
+/// Enforce the local boundary at every bootstrap callback, while still
+/// delegating authenticated account and model entitlement to an independent host.
+pub(super) struct CheckedStartup<'a,H> {
+    pub boundary: &'a PhysicalBoundary,
+    pub inner: &'a mut H,
+}
+impl<H:startup::Host> startup::Host for CheckedStartup<'_,H>{
+    fn verify_initialize(&mut self, server:&startup::InitializeResponse,release:Digest)->bool{
+        self.boundary.check_initialize(server)&&self.inner.verify_initialize(server,release)
+            &&self.boundary.check().is_ok()
+    }
+    fn verify_account(&mut self,account:startup::AccountView<'_>)->Result<startup::AccountVerification,process::Error>{
+        self.boundary.check().map_err(|_|process::Error::Review)?;
+        let result=self.inner.verify_account(account)?;
+        self.boundary.check().map_err(|_|process::Error::Review)?;
+        Ok(result)
+    }
+    fn selected_wire_model(&mut self,expected:&Negotiated)->Result<(String,String),process::Error>{
+        self.boundary.check().map_err(|_|process::Error::Review)?;
+        let result=self.inner.selected_wire_model(expected)?;
+        self.boundary.check().map_err(|_|process::Error::Review)?;
+        Ok(result)
+    }
+    fn verify_model(&mut self,model:startup::ModelView<'_>,expected:&Negotiated)->Result<startup::ModelVerification,process::Error>{
+        self.boundary.check().map_err(|_|process::Error::Review)?;
+        let result=self.inner.verify_model(model,expected)?;
+        self.boundary.check().map_err(|_|process::Error::Review)?;
+        Ok(result)
+    }
+}
 pub(super) fn review_cli(args:&[OsString])->io::Result<bool>{
     let [_,_,exe,binary,gate,gate_hash,profile,config,workspace,group]=args else{return Err(cli_error());};
     let hash=|v:&OsString|v.to_str().and_then(installation_hex).ok_or_else(cli_error);
     let boundary=PhysicalBoundary::open(Path::new(exe),hash(binary)?,Path::new(gate),hash(gate_hash)?,
         Path::new(profile),hash(config)?,Path::new(workspace),Path::new(group)?)?;
     boundary.check()?;
-    println!("local_artifacts_verified=true private_profile_lock=true cgroup_v2_verified=true");
+    let empty=boundary.observe_empty()?;
+    println!("local_artifacts_verified=true private_profile_lock=true cgroup_v2_verified=true cgroup_empty={empty}");
     println!("identity_verified=false entitlement_verified=false containment_verified=false execution_enabled=false");
     Ok(true)
 }
