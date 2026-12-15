@@ -169,8 +169,8 @@ impl Instance {
         if step.operation==Operation::Rollback{
             let r=target.ok_or(Error::Invalid)?;
             if revision(&mut tx,&owner,&step.installation,r.number).await?.as_ref()!=Some(r){return Err(Error::Stale);}
-            let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM extension_revision r JOIN extension_activation a USING(owner_id,installation_id,revision_no) WHERE r.owner_id=? AND r.installation_id=? AND r.revision_no=? AND r.manifest_ref=? AND r.permissions_hash=? AND a.recorded_ms<=?)")
-                .bind(&owner).bind(&step.installation).bind(int(r.number)?).bind(&step.manifest_ref).bind(step.permissions.as_slice()).bind(at)
+            let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM extension_revision r JOIN extension_activation a USING(owner_id,installation_id,revision_no) WHERE r.owner_id=? AND r.installation_id=? AND r.revision_no=? AND r.namespace='artifact' AND r.manifest_ref=? AND r.permissions_hash=? AND r.review_ref=? AND a.recorded_ms<=?)")
+                .bind(&owner).bind(&step.installation).bind(int(r.number)?).bind(&step.manifest_ref).bind(step.permissions.as_slice()).bind(&step.review_ref).bind(at)
                 .fetch_one(&mut *tx).await?;
             if exists!=1{return Err(Error::Stale);}
         }
@@ -256,7 +256,7 @@ async fn read_inventory_record(tx:&mut Transaction<'_,Sqlite>,owner:&str,scope:&
     // disappear from the restoration. Require the exact scope/hash.
     let rows: Vec<RevisionRow> = sqlx::query_as(
         "SELECT r.revision_no,r.version_label,r.manifest_hash,
-         CASE WHEN c.object_id IS NOT NULL AND c.deleted_ms IS NULL AND c.created_ms<=r.reviewed_ms AND b.committed_ms<=c.created_ms AND b.bytes>0 AND b.bytes<=16384 THEN r.manifest_ref ELSE '' END,
+         CASE WHEN r.namespace='artifact' AND c.object_id IS NOT NULL AND c.deleted_ms IS NULL AND c.created_ms<=r.reviewed_ms AND b.committed_ms<=c.created_ms AND b.bytes>0 AND b.bytes<=16384 THEN r.manifest_ref ELSE '' END,
          r.permissions_hash,r.review_ref,r.reviewed_ms,max(a.recorded_ms)
          FROM extension_revision r JOIN extension_activation a USING(owner_id,installation_id,revision_no)
          LEFT JOIN cas_ref c ON c.owner_id=r.owner_id AND c.scope_kind=r.scope_kind AND c.scope_id=r.scope_id
@@ -266,7 +266,7 @@ async fn read_inventory_record(tx:&mut Transaction<'_,Sqlite>,owner:&str,scope:&
          GROUP BY r.revision_no
          ORDER BY (r.revision_no=?) DESC,max(a.version_no) DESC LIMIT 17")
         .bind(owner).bind(installation).bind(kind).bind(sid).bind(int(active.number)?)
-        .fetch_all(&mut *tx).await?;
+        .fetch_all(&mut **tx).await?;
     let mut rows = rows.into_iter();
     let current = reviewed(rows.next().ok_or(Error::Stale)?, now)?;
     if &current.revision != active { return Err(Error::Stale); }

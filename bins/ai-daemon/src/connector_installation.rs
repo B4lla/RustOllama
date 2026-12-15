@@ -75,6 +75,10 @@ impl ManifestStage {
             (Operation::Remove, None, None) if step.manifest_ref.is_empty() => Ok(None),
             (operation @ (Operation::Install | Operation::Update | Operation::Rollback), Some(entry), Some(next)) => {
                 let bytes = catalog::remote_manifest::bytes(entry).map_err(Error::Catalog)?;
+                if matches!(operation,Operation::Install|Operation::Update)
+                    &&step.manifest_ref!=catalog::remote_manifest::reference(entry).map_err(Error::Catalog)?{
+                    return Err(Error::Denied);
+                }
                 if entry.key != next.key || entry.manifest_sha256 != next.manifest
                     || catalog::entry_digest(entry).map_err(Error::Catalog)? != next.digest
                     || step.manifest_ref.is_empty() || step.manifest_ref.len() > 128
@@ -441,7 +445,7 @@ pub async fn commit_f01(
         fingerprint: step.fingerprint,
     };
     let committed = db.commit_remote_installation(uid, scope.owner.as_str(), &preference, &command, now)
-        .await.map_err(|_| Error::JournalUnavailable)?;
+        .await.map_err(|_| Error::ReconciliationRequired)?;
     if committed.head.active != command.target || !committed.accounts_revoked {
         return Err(Error::ReconciliationRequired);
     }
