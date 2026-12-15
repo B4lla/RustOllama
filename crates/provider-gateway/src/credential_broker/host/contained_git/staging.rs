@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod graph;
+
 const REF_LIMIT: u64 = 256;
 const PACKED_LIMIT: u64 = 2 * 1024 * 1024;
 const MAX_PACKED_RECORDS: usize = 32_768;
@@ -140,6 +142,7 @@ fn packed_ref(bytes: &[u8], target: &str, deadline: Instant) -> Result<Option<Ob
         if !name.starts_with("refs/") || name.ends_with('/')
             || name.split('/').any(|p| p.is_empty() || p == "." || p == "..")
             || name.bytes().any(|b| b.is_ascii_whitespace())
+            || name.starts_with("refs/replace/")
             || !seen.insert(name)
         {
             return Err(Error::Recovery);
@@ -304,8 +307,8 @@ pub struct ReadAttestation {
     pub no_pending_external_effects: bool,
 }
 pub trait ReadAttestor {
-    fn attest(&mut self, witness: &RefWitness)
-        -> impl std::future::Future<Output = Result<ReadAttestation, Error>> + '_;
+    fn attest<'a>(&'a mut self, witness: &'a RefWitness, completed: &'a Completed)
+        -> impl std::future::Future<Output = Result<ReadAttestation, Error>> + 'a;
 }
 
 /// Concrete PostconditionVerifier for the local ref/staging portion.
@@ -327,7 +330,7 @@ impl<A: ReadAttestor> PostconditionVerifier for ReadVerifier<A> {
 
     async fn verify(&mut self, completed: &Completed) -> Result<Postcondition, Error> {
         let before = self.staging.observe(completed)?;
-        let proof = self.attestor.attest(&before).await?;
+        let proof = self.attestor.attest(&before, completed).await?;
         if proof.witness != before || !proof.commit_and_graph_verified
             || !proof.credential_copies_cleared || !proof.no_pending_external_effects
         {

@@ -88,6 +88,8 @@ pub struct Completed {
     // Principal-local only. Correlate the actual launch directory with
     // a pre-pinned staging verifier, not just its opaque registry ID.
     staging_root: PathBuf,
+    control: Control,
+    stop: StopSignal,
 }
 impl Completed {
     pub fn identity(&self) -> &Identity { &self.identity }
@@ -113,8 +115,9 @@ pub enum VerifiedResult {
 }
 
 /// Principal-local observer of independently established evidence. The
-/// future must be cancellation-safe and bounded; no new Git execution,
-/// remote mutation, or automatic retry to manufacture a postcondition.
+/// future must be cancellation-safe and bounded; only independently
+/// contained, read-only offline probes are permitted. No remote mutation,
+/// credential use or automatic retry to manufacture a postcondition.
 pub trait PostconditionVerifier {
     /// Optional synchronous preflight against the actual immutable target,
     /// before the physical effect. Existing host verifiers still have to
@@ -167,6 +170,12 @@ fn terminal(completed: &Completed, proof: Postcondition) -> Result<supervised::O
     })
 }
 
+async fn wait_observer_stop(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *stop.borrow() || stop.changed().await.is_err() { return; }
+    }
+}
+
 pub struct ContainedGit<V> {
     target: Option<Target>,
     verifier: V,
@@ -174,13 +183,14 @@ pub struct ContainedGit<V> {
     identity: Option<Identity>,
     completed: Option<Completed>,
     staging_root: Option<PathBuf>,
+    observation_control: Option<Control>,
     consumed: bool,
 }
 
 impl<V: PostconditionVerifier> ContainedGit<V> {
     pub fn new(target: Target, verifier: V) -> Self {
         Self { target: Some(target), verifier, task: None, identity: None,
-            completed: None, staging_root: None, consumed: false }
+            completed: None, staging_root: None, observation_control: None, consumed: false }
     }
 
     /// Check target scope before the grant is redeemed. The generic
@@ -232,12 +242,14 @@ impl<V: PostconditionVerifier> ContainedGit<V> {
         self.verifier.preflight(access, staging, &target.review.cwd)
             .map_err(|_| LaunchError::Unavailable)?;
         let staging_root = target.review.cwd.clone();
+        let observation_control = control.fork();
         let task = ContainedTask::spawn(grant, target.into_review(args), control)
             .map_err(|_| LaunchError::Uncertain)?;
         let handle = task.handle();
         self.identity = Some(Identity { grant: *grant, handle, access: access.clone(), staging });
         self.task = Some(task);
         self.staging_root = Some(staging_root);
+        self.observation_control = Some(observation_control);
         Ok(handle)
     }
 }
@@ -271,7 +283,10 @@ impl<V: PostconditionVerifier> RegisteredCollector for ContainedGit<V> {
             let report = self.task.as_mut().ok_or(Error::Recovery)?
                 .collect(&grant, handle).await.map_err(|_| Error::Recovery)?;
             let staging_root = self.staging_root.clone().ok_or(Error::Recovery)?;
-            self.completed = Some(Completed { identity: identity.clone(), report, staging_root });
+            let control = self.observation_control.take().ok_or(Error::Recovery)?;
+            let stop = self.task.as_ref().ok_or(Error::Recovery)?.stop_signal()?;
+            let control = control.bind_registered(stop.sender.subscribe());
+            self.completed = Some(Completed { identity: identity.clone(), report, staging_root, control, stop });
         }
         let completed = self.completed.as_ref().ok_or(Error::Recovery)?;
         if !clean_success(&completed.report) {
@@ -280,9 +295,20 @@ impl<V: PostconditionVerifier> RegisteredCollector for ContainedGit<V> {
         }
         // Retain the report if the outer collection wait is cancelled.
         // Observer errors/timeouts are terminal failures, not retries.
-        let proof = tokio::time::timeout(Duration::from_secs(1), self.verifier.verify(completed)).await;
+        let mut control = completed.control.fork();
+        let mut stop = completed.stop.sender.subscribe();
+        if *stop.borrow() { self.consumed = true; return Err(Error::Recovery); }
+        let proof = tokio::select! {
+            biased;
+            _ = wait_observer_stop(&mut stop) => Err(Error::Recovery),
+            result = control.observe(tokio::time::timeout(Duration::from_secs(20),
+                self.verifier.verify(completed))) => match result {
+                Ok(Ok(value)) => value,
+                _ => Err(Error::Recovery),
+            },
+        };
         self.consumed = true;
-        terminal(completed, proof.map_err(|_| Error::Recovery)??)
+        terminal(completed, proof?)
     }
     fn stop_signal(&self) -> Result<StopSignal, Error> {
         self.task.as_ref().ok_or(Error::StopFailed)?.stop_signal()

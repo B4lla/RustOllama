@@ -67,13 +67,27 @@ pub struct Control {
     deadline_ms: u64,
     deadline: std::time::Instant,
     receiver: watch::Receiver<bool>,
+    registered: Option<watch::Receiver<bool>>,
 }
 impl Control {
+    /// Additional observation of the original authority, without renewing
+    /// either the absolute or monotonic deadline.
+    pub(super) fn fork(&self) -> Self {
+        Self { deadline_ms: self.deadline_ms, deadline: self.deadline,
+            receiver: self.receiver.clone(), registered: self.registered.clone() }
+    }
+
+    pub(super) fn bind_registered(mut self, stop: watch::Receiver<bool>) -> Self {
+        self.registered = Some(stop);
+        self
+    }
+
     pub fn deadline_ms(&self) -> u64 {
         self.deadline_ms
     }
     pub fn stop_reason(&self) -> Option<StopReason> {
-        if *self.receiver.borrow() || self.receiver.has_changed().is_err() {
+        if *self.receiver.borrow() || self.receiver.has_changed().is_err()
+            || self.registered.as_ref().is_some_and(|r| *r.borrow() || r.has_changed().is_err()) {
             Some(StopReason::Requested)
         } else if std::time::Instant::now() >= self.deadline {
             Some(StopReason::Deadline)
@@ -95,6 +109,12 @@ impl Control {
             tokio::select! {
                 biased;
                 _ = self.receiver.changed() => {},
+                _ = async {
+                    match self.registered.as_mut() {
+                        Some(r) => { let _ = r.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {},
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(self.deadline)) => {},
             }
         }
@@ -147,6 +167,7 @@ impl StopSource {
                 deadline_ms,
                 deadline,
                 receiver,
+                registered: None,
             },
         )
     }
