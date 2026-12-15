@@ -2424,6 +2424,10 @@ impl Journal {
         {
             return Err(Error::Uncertain);
         }
+        #[cfg(target_os = "linux")]
+        if let Some((bound, uid)) = &self.private_binding {
+            self.verify_private_handle(bound, *uid).map_err(|_| Error::Uncertain)?;
+        }
         publish_anchor(store, plan.previous, plan.next)?;
         self.recovery_path = None;
         self.last = None;
@@ -5139,6 +5143,27 @@ mod tests {
         assert!(j.append(5, &ev("new"), c).is_err());
         assert!(j.revoke(5, &k, 1, true, &ev("release")).is_err());
         assert_eq!(j.view(&k).unwrap().unwrap().status, Status::Ready);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_private_path_rejects_alias_and_replacement() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = std::fs::canonicalize(d.path()).unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        let path = dir.join("profiles.log");
+        let alias = dir.join("alias.log");
+        let mut j = Journal::create(&path, [9; 32]).unwrap();
+        j.bind_private_path(&path, uid).unwrap();
+        assert!(j.anchor().is_ok());
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(j.anchor().is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::rename(&path, &alias).unwrap();
+        std::fs::copy(&alias, &path).unwrap();
+        assert!(j.anchor().is_err());
+        assert!(j.append(1, &ev("claim"), enroll(&key("a"), [1; 32])).is_err());
     }
     #[test]
     fn ambiguous_onboarding_never_becomes_ready_by_reconciliation() {
