@@ -182,7 +182,11 @@ fn text(item: &WireItem) -> Option<(Role, &str)> {
         _ => None,
     }
 }
-fn message_id(binding: &ThreadBinding, turn: Digest, item: Digest) -> Result<MessageId, Error> {
+pub(crate) fn message_id(
+    binding: &ThreadBinding,
+    turn: Digest,
+    item: Digest,
+) -> Result<MessageId, Error> {
     let mut h = Sha256::new();
     h.update(b"rust-ai/codex-history-message/v1");
     h.update((binding.id().as_str().len() as u64).to_le_bytes());
