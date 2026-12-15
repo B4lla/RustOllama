@@ -17,6 +17,8 @@ pub enum Error {
     Broker(BrokerHostError),
     Profile(profiles::Error),
     Logout(logout::Error),
+    Enrollment(crate::lifecycle::process::Error),
+    EnrollmentCancelled,
     /// The central revocation is durable; the local profile must be
     /// reconciled. This must not be presented as a completed logout.
     LocalAfterRevocation(profiles::Error),
@@ -223,6 +225,12 @@ impl<B: OsStore> Service<B> {
             return Err(Error::Denied);
         }
         idle(pool, &review.account, now)?;
+        // Native authentication has its own exclusive OS child and profile
+        // claim. Do not overlap it with any live native process or unresolved
+        // retirement, even if the account ID is different.
+        if !pool.views().is_empty() || pool.retired().any(|r| r.reconciliation.is_none()) {
+            return Err(Error::Busy);
+        }
         self.broker.native_reference(&review.account, 1,
             proposed_locator(&review.account, review.profile_root))?;
         Ok(journal.require_published(store)?)
@@ -383,5 +391,135 @@ mod tests {
         assert_ne!(first, proposed_locator(&b, [1; 32]));
         assert_ne!(first, proposed_locator(&other, [1; 32]));
         assert_ne!(first, proposed_locator(&a, [2; 32]));
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub mod enrollment {
+    use super::*;
+    use crate::lifecycle::process::{self, onboarding::{self, JournalLogin, Action}};
+    use tokio::sync::watch;
+
+    #[cfg(target_os = "linux")]
+    pub type Containment = process::cgroup::Group;
+    #[cfg(windows)]
+    pub type Containment = process::job::Group;
+
+    /// Signals contain only a phase, not URLs, native IDs, identity or tokens.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Progress { Initializing, CheckingProfile, WaitingForBrowser, WaitingForLogin,
+        VerifyingAccount, Registering, Ready, RecoveryRequired }
+
+    pub struct Request {
+        pub prepared: onboarding::Prepared,
+        pub containment: Containment,
+        pub timeout_ms: u64,
+    }
+
+    fn cancelled(cancel: &watch::Receiver<bool>) -> bool {
+        *cancel.borrow() || cancel.has_changed().is_err()
+    }
+
+    async fn drive<H: onboarding::Host, S: AnchorStore>(
+        login: &mut JournalLogin<'_, H, S>, clock: &impl Clock, timeout: u64,
+        cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>,
+    ) -> Result<(), Error> {
+        let stamp = || clock.now_ms().unwrap_or(u64::MAX);
+        progress.send_replace(Progress::Initializing);
+        if cancelled(cancel) { return Err(Error::EnrollmentCancelled); }
+        login.initialize(timeout, stamp).await.map_err(Error::Enrollment)?;
+        loop {
+            let now = clock.now_ms()?;
+            if cancelled(cancel) {
+                if matches!(login.phase(), auth::Phase::BrowserReady | auth::Phase::AwaitingLogin) {
+                    // Cancellation RPC is best effort; never interpret an ACK
+                    // as cleanup or permit the cancelled login to register.
+                    let _ = login.send(Action::Cancel, timeout.min(1_000), stamp).await;
+                }
+                return Err(Error::EnrollmentCancelled);
+            }
+            match login.phase() {
+                auth::Phase::Fresh => {
+                    progress.send_replace(Progress::CheckingProfile);
+                    login.send(Action::ReadAccount, timeout, stamp).await.map_err(Error::Enrollment)?;
+                }
+                auth::Phase::Empty => {
+                    progress.send_replace(Progress::WaitingForBrowser);
+                    login.send(Action::StartConfirmed, timeout, stamp).await.map_err(Error::Enrollment)?;
+                }
+                auth::Phase::BrowserReady => {
+                    // Confirmation is part of the authenticated enrollment
+                    // request. The host independently verifies the official
+                    // URL and launches the system browser, never a scraper.
+                    login.open_confirmed_browser(now, true).map_err(Error::Enrollment)?;
+                    progress.send_replace(Progress::WaitingForLogin);
+                }
+                auth::Phase::LoginSucceeded => {
+                    progress.send_replace(Progress::VerifyingAccount);
+                    login.send(Action::ReadAccount, timeout, stamp).await.map_err(Error::Enrollment)?;
+                }
+                auth::Phase::Verified => {
+                    progress.send_replace(Progress::Registering);
+                    if cancelled(cancel) { return Err(Error::EnrollmentCancelled); }
+                    login.finish_registered(timeout, stamp).await.map_err(Error::Enrollment)?;
+                    return Ok(());
+                }
+                auth::Phase::Reconcile | auth::Phase::Cancelling => return Err(Error::Denied),
+                auth::Phase::CheckingEmpty | auth::Phase::Starting | auth::Phase::AwaitingLogin |
+                auth::Phase::CheckingAccount => {
+                    login.poll(timeout.min(250), stamp).await.map_err(Error::Enrollment)?;
+                }
+            }
+        }
+    }
+
+    impl<B: OsStore> Service<B> {
+        /// Whole native login route under the exclusive principal Service
+        /// borrow and F01 lease. A user cancellation signal is independent
+        /// of that borrow, so it remains usable while the browser is open.
+        /// Host still owns the durable external claim, identity and OS proof.
+        pub async fn enroll_codex<H: onboarding::Host, S: AnchorStore>(
+            &mut self, journal: &mut Journal, store: &mut S, pool: &mut Pool,
+            clock: &impl Clock, request: Request, decoder: &wire_v2::Decoder,
+            host: &mut H, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>,
+        ) -> Result<AccountEntry, Error> {
+            if request.timeout_ms == 0 || request.timeout_ms > 30_000 || cancelled(cancel) {
+                return Err(Error::EnrollmentCancelled);
+            }
+            let review = request.prepared.review().clone();
+            self.check_codex_enrollment(journal, store, pool, clock, &review).await?;
+            let stamp = || clock.now_ms().unwrap_or(u64::MAX);
+            #[cfg(target_os = "linux")]
+            let mut login = JournalLogin::launch_with_cgroup(request.prepared, journal, store,
+                decoder, host, request.containment, stamp).map_err(Error::Enrollment)?;
+            #[cfg(windows)]
+            let mut login = JournalLogin::launch_with_job(request.prepared, journal, store,
+                decoder, host, request.containment, stamp).map_err(Error::Enrollment)?;
+            let result = drive(&mut login, clock, request.timeout_ms, cancel, progress).await;
+            if let Err(error) = result {
+                let _ = login.abort(request.timeout_ms).await;
+                progress.send_replace(Progress::RecoveryRequired);
+                return Err(error);
+            }
+            drop(login);
+            let final_check = async {
+                self.verify().await?;
+                journal.require_published(store)?;
+                let view = journal.view(&review.account)?.ok_or(Error::Stale)?;
+                if view.status != Status::Ready || view.held || view.generation != 1
+                    || view.profile != review.profile_root || view.identity.is_none()
+                    || self.broker.account_revoked(&review.account) || !self.available()
+                    || self.dispatch_held() || !self.stop_registry.empty()?
+                {
+                    return Err(Error::Denied);
+                }
+                self.broker.native_reference(&review.account, view.generation,
+                    proposed_locator(&review.account, view.profile))?;
+                Ok(AccountEntry { account: review.account.account, generation: view.generation,
+                    status: view.status, held: false, centrally_revoked: false, selectable: true })
+            }.await;
+            progress.send_replace(if final_check.is_ok() { Progress::Ready } else { Progress::RecoveryRequired });
+            final_check
+        }
     }
 }

@@ -99,6 +99,10 @@ pub trait Host: auth::Host {
         _now: u64) -> Result<EvidenceId, Error> { Err(Error::Review) }
     /// Read back the centrally staged registration after local anchor
     /// publication. Central admission must also require final local Ready.
+    /// Stage the independently verified identity in the durable central
+    /// registry, keeping its launch claim until confirm_registration.
+    fn stage_registration(&mut self, _registration: &Registration, _now: u64)
+        -> Result<EvidenceId, Error> { Err(Error::Review) }
     fn confirm_registration(&mut self, _prepared: &Prepared, _claim: &EvidenceId,
         _staged: &EvidenceId, _anchor: Anchor, _now: u64) -> Result<ActivationReview, Error> {
         Err(Error::Review)
@@ -576,6 +580,19 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
     pub async fn finish(&mut self, timeout_ms: u64, mut clock: impl FnMut() -> u64,
         register: impl FnOnce(&Registration, u64) -> Result<EvidenceId, Error>,
     ) -> Result<(), Error> {
+        self.finish_inner(timeout_ms, &mut clock, |_, r, now| register(r, now)).await
+    }
+
+    /// The same authenticated registry host stages and reads back the
+    /// receipt. Do not require a separate caller-supplied registration closure.
+    pub async fn finish_registered(&mut self, timeout_ms: u64, mut clock: impl FnMut() -> u64)
+        -> Result<(), Error> {
+        self.finish_inner(timeout_ms, &mut clock, |host, r, now| host.stage_registration(r, now)).await
+    }
+
+    async fn finish_inner(&mut self, timeout_ms: u64, mut clock: impl FnMut() -> u64,
+        register: impl FnOnce(&mut H, &Registration, u64) -> Result<EvidenceId, Error>,
+    ) -> Result<(), Error> {
         if self.blocked { return Err(Error::State); }
         let registration = {
             let mut host = JournalAuthority { journal: self.journal, store: self.store,
@@ -596,7 +613,7 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
                 return Err(Error::Review);
             }
             self.process.tree.verify_cleanup_barrier()?;
-            let evidence = register(&registration, now)?;
+            let evidence = register(self.authority, &registration, now)?;
             let staged = self.journal.commit_registration(self.store, registration, &evidence, now)
                 .map_err(|_| Error::Review)?;
             let observed = clock();
