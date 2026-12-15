@@ -16,6 +16,8 @@ pub enum Operation {
     Withdraw = 3,
     ReadUsage = 4,
     ReadResponse = 5,
+    /// Read-only current run discovery for an exact local session.
+    Discover = 6,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
@@ -234,8 +236,12 @@ pub fn validate_request(r: &Request) -> Result<Operation, ControlError> {
         return Err(ControlError::Invalid);
     }
     SessionId::parse(&r.session).map_err(|_| ControlError::Invalid)?;
-    RunId::parse(&r.run).map_err(|_| ControlError::Invalid)?;
     let op = Operation::try_from(r.operation).map_err(|_| ControlError::Unsupported)?;
+    if op == Operation::Discover {
+        if !r.run.is_empty(){return Err(ControlError::Invalid);}
+    } else {
+        RunId::parse(&r.run).map_err(|_| ControlError::Invalid)?;
+    }
     if matches!(op, Operation::Propose | Operation::Withdraw)
         && r.action == Action::SendAttachments as i32
     {
@@ -252,14 +258,14 @@ pub fn validate_request(r: &Request) -> Result<Operation, ControlError> {
         return Err(ControlError::Invalid);
     }
     match op {
-        Operation::Status
+        op @ (Operation::Status | Operation::Discover)
             if r.revision == 0
                 && r.action == 0
                 && r.snapshot == 0
                 && r.index == 0
                 && r.offset == 0 =>
         {
-            Ok(Operation::Status)
+            Ok(op)
         }
         op @ (Operation::Propose | Operation::Withdraw)
             if r.revision > 0
@@ -462,10 +468,14 @@ pub fn validate_exchange(q: &Request, r: &Reply) -> Result<(), ControlError> {
     if r.code == Code::Unavailable as i32 {
         return Ok(());
     }
-    if r.session != q.session || r.run != q.run {
+    if r.session != q.session || (op != Operation::Discover && r.run != q.run) {
         return Err(ControlError::Invalid);
     }
     let ok = match op {
+        // Discovery never admits an effect or carries a page. An exact
+        // status request for the returned run is required before actions.
+        Operation::Discover => r.usage.is_none() && r.response.is_none()
+            && r.allowed.is_empty() && r.pending==0,
         Operation::ReadUsage => {
             r.snapshot == q.snapshot
                 && r.response.is_none()
@@ -821,5 +831,23 @@ mod tests {
         assert_eq!(item.text, "éx");
         assert!(!item.complete);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests{
+    use super::*;
+    #[test]
+    fn discovery_is_session_scoped_and_never_a_control(){
+        let mut q=Request{version:VERSION,sequence:1,operation:Operation::Discover as i32,session:"s".into(),..Default::default()};
+        let mut r=Reply{version:VERSION,sequence:1,code:Code::Ok as i32,session:"s".into(),run:"next".into(),account:"a".into(),account_epoch:1,phase:Phase::Ready as i32,revision:7,snapshot:7,observed_ms:10,expires_ms:20,..Default::default()};
+        assert!(validate_exchange(&q,&r).is_ok());
+        r.allowed.push(Action::SendSavedText as i32);
+        assert!(validate_exchange(&q,&r).is_err());r.allowed.clear();
+        r.session="other".into();assert!(validate_exchange(&q,&r).is_err());r.session="s".into();
+        q.run="old".into();assert!(validate_request(&q).is_err());q.run.clear();
+        q.action=Action::Interrupt as i32;assert!(validate_request(&q).is_err());q.action=0;
+        q.operation=Operation::Propose as i32;q.revision=7;q.action=Action::Interrupt as i32;
+        assert!(validate_request(&q).is_err());
     }
 }

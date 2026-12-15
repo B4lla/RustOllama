@@ -24,9 +24,17 @@ impl Target {
             && self.epoch > 0
             && self.conversation.as_ref().is_none_or(|v|ai_domain::ConversationId::parse(v).is_ok())
     }
+    fn same_scope(&self,r:&wire::Reply)->bool{
+        r.code==wire::Code::Ok as i32&&r.session==self.session&&r.account==self.account
+            &&r.account_epoch==self.epoch&&ai_domain::RunId::parse(&r.run).is_ok()
+    }
     fn matches(&self, r: &wire::Reply) -> bool {
-        r.code == wire::Code::Ok as i32 && r.session == self.session
-            && r.run == self.run && r.account == self.account && r.account_epoch == self.epoch
+        self.same_scope(r)&&r.run==self.run
+    }
+    /// Only conversation-mapped targets follow the same account/session.
+    /// No implicit account change, and no intent follows a new run.
+    fn can_follow(&self,r:&wire::Reply)->bool{
+        self.conversation.is_some()&&self.same_scope(r)
     }
 }
 pub(crate) fn split_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsString>, Vec<Target>)> {
@@ -132,8 +140,21 @@ impl Request {
         };
         Completion { generation, result, intent }
     }
-    async fn read(self) -> Result<Live, ControlError> {
+    async fn read(mut self) -> Result<Live, ControlError> {
         let anchor = Instant::now();
+        // Intent work must address the exact run at button press. Only a
+        // new observation can follow the same authenticated session.
+        if matches!(&self.work,Work::Read)&&self.target.conversation.is_some(){
+            let q=wire::Request{version:wire::VERSION,sequence:1,operation:wire::Operation::Discover as i32,
+                session:self.target.session.clone(),..Default::default()};
+            let discovered=linux::provider_runtime_request(&self.target.dir,q).await?;
+            if !self.target.can_follow(&discovered){return Err(ControlError::Identity);}
+            let _=deadline(anchor,&discovered)?;
+            if discovered.run!=self.target.run{
+                self.target.run=discovered.run;
+                self.index=0;
+            }
+        }
         let q = wire::Request {
             version: wire::VERSION, sequence: 1, operation: wire::Operation::Status as i32,
             session: self.target.session.clone(), run: self.target.run.clone(), ..Default::default()
@@ -204,6 +225,7 @@ impl View {
     pub fn configured(&self) -> bool { !self.targets.is_empty() }
     pub(crate) fn configure(&mut self, targets: Vec<Target>) -> Result<(), ControlError> {
         self.suspend();
+        self.targets.clear();self.active=0;self.index=0;
         if targets.is_empty() || targets.len()>MAX_TARGETS || targets.iter().any(|t|!t.valid())
             || targets.iter().enumerate().any(|(i,t)|targets[..i].iter().any(|a|
                 a.dir==t.dir || (a.session==t.session && a.run==t.run))) {
@@ -289,7 +311,11 @@ impl View {
         if !self.busy||c.generation!=self.generation{return false;}
         self.busy=false;self.inflight_intent=false;
         match c.result {
-            Ok(v) if Instant::now()<v.deadline && self.targets.get(self.active).is_some_and(|t|t.matches(&v.status))=>{
+            Ok(v) if Instant::now()<v.deadline && self.targets.get(self.active).is_some_and(|t|
+                t.matches(&v.status)||!c.intent&&t.can_follow(&v.status))=>{
+                if let Some(t)=self.targets.get_mut(self.active){
+                    if !c.intent&&t.can_follow(&v.status){t.run=v.status.run.clone();}
+                }
                 self.index=v.response_index; self.live=Some(v); self.failed=false;
                 // A later successful intent does not resolve an earlier ambiguous effect.
             }
@@ -346,6 +372,7 @@ impl View {
             format!("{} {}/{}",tr("Configured target","Destino configurado"),self.active+1,self.targets.len())];
         if let Some(chat)=&t.conversation{
             rows.push(format!("{}: {chat}",tr("Configured conversation","Conversación configurada")));
+            rows.push(tr("Follows current run in this session and account; actions remain exact","Sigue la ejecución vigente de esta sesión y cuenta; las acciones siguen siendo exactas"));
             if let Some(r)=receipt.filter(|r|r.matches(t)){
                 rows.push(format!("{}: {} / #{}",tr("Saved user message","Mensaje de usuario guardado"),r.message,r.sequence));
                 if self.attempted.contains(r){rows.push(tr("Already proposed in this UI lifetime; no repeat","Ya propuesto en esta sesión de interfaz; sin repetición"));}
@@ -420,6 +447,27 @@ mod tests{
         assert!(v.effect(Command::SendAttachments,Some(&wrong)).is_none());
         assert!(v.apply(v.generation,Command::SendAttachments,Some(&receipt)));
         assert!(v.effect(Command::SendAttachments,Some(&receipt)).is_none());
+    }
+    #[test]
+    fn follow_only_read_completion_on_same_mapped_account(){
+        let dir=tempfile::tempdir().unwrap_or_else(|e|panic!("{e}"));
+        let target=Target{dir:dir.path().to_owned(),session:"s".into(),run:"old".into(),account:"a".into(),epoch:1,conversation:Some("chat".into())};
+        let mut v=View::default();assert!(v.configure(vec![target.clone()]).is_ok());
+        let reply=wire::Reply{code:wire::Code::Ok as i32,session:"s".into(),run:"next".into(),account:"a".into(),account_epoch:1,..Default::default()};
+        let live=|status|Live{status,deadline:Instant::now()+Duration::from_secs(5),usage:vec![],response:None,response_index:0};
+        let g=v.begin().expect("read").generation();
+        assert!(v.complete(Completion{generation:g,result:Ok(live(reply.clone())),intent:true}));
+        assert_eq!(v.targets[0].run,"old");assert!(v.uncertain_intent);
+        let g=v.begin().expect("read").generation();
+        assert!(v.complete(Completion{generation:g,result:Ok(live(reply.clone())),intent:false}));
+        assert_eq!(v.targets[0].run,"next");
+        let mut other=reply.clone();other.account_epoch=2;other.run="third".into();
+        let g=v.begin().expect("read").generation();
+        assert!(v.complete(Completion{generation:g,result:Ok(live(other)),intent:false}));
+        assert_eq!(v.targets[0].run,"next");
+        let mut unmapped=target;unmapped.conversation=None;
+        assert!(!unmapped.can_follow(&reply));
+        assert!(v.configure(vec![]).is_err());assert!(!v.configured());
     }
     #[test]
     fn exact_target_and_stale_generation(){
