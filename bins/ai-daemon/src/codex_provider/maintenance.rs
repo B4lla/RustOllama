@@ -57,21 +57,22 @@ impl Endpoint {
         decoder: &Decoder,
         nonce: [u8; 32],
         revision: u64,
-        mut clock: impl FnMut() -> u64,
+        clock: impl FnMut() -> u64,
     ) -> Result<Self, Error> {
+        Self::prepare_inner(db,expected,maintenance,run,decoder,nonce,revision,None,clock).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_inner<A:Authority,S:AnchorStore>(
+        db:&Instance,expected:&ExpectedBinding,maintenance:RunId,
+        run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,nonce:[u8;32],revision:u64,
+        deferred:Option<ai_domain::CorrelationId>,mut clock:impl FnMut()->u64,
+    )->Result<Self,Error>{
         if revision == 0 || revision == u64::MAX {
             return Err(Error::Binding);
         }
         let uid = linux::local_uid().map_err(|_| Error::Scope)?;
-        let (plan, preview) = prepare_manual_compact(
-            db,
-            uid,
-            expected,
-            maintenance,
-            run,
-            decoder,
-            nonce,
-            &mut clock,
+        let (plan, preview) = prepare_manual_compact_inner(
+            db,uid,expected,maintenance,run,decoder,nonce,deferred,&mut clock,
         )
         .await?;
         let now = clock();
@@ -152,7 +153,7 @@ impl Endpoint {
             if route != p.route {
                 return Err(Error::Binding);
             }
-            retained_binding(db, self.uid, &p.expected, &route, &p.maintenance, now).await?;
+            retained_binding_inner(db,self.uid,&p.expected,&route,&p.maintenance,now,p.deferred.is_none()).await?;
             let at = clock();
             if at < now || at >= p.expires_ms || run.review_retained_route(at, decoder)? != route {
                 return Err(Error::Binding);
@@ -171,6 +172,57 @@ impl Endpoint {
                 Err(e)
             }
         }
+    }
+    /// Admit a deferred plan only after the owner has reviewed the exact
+    /// intent. The caller seals on failure; no retry of a possibly committed
+    /// transaction. Existing pre-admitted plans remain supported.
+    pub(super) async fn admit_deferred<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,intent:&Intent,run:&mut ActiveRun<'_,A,S>,
+        decoder:&Decoder,mut clock:impl FnMut()->u64,
+    )->Result<Option<u64>,Error>{
+        let now=clock();
+        self.observe(now)?;
+        if self.pending.as_ref()!=Some(intent){return Err(Error::Binding);}
+        let p=self.plan.as_ref().ok_or(Error::Binding)?;
+        let Some(correlation)=p.deferred.as_ref() else{return Ok(None);};
+        let route=run.review_retained_route(now,decoder)?;
+        if route!=p.route{return Err(Error::Binding);}
+        retained_binding_inner(db,self.uid,&p.expected,&route,&p.maintenance,now,false).await?;
+        let scope=db.browser_session_scope(self.uid,&p.expected.session).await?.ok_or(Error::Scope)?;
+        let at=clock();
+        if at<now||at>=p.expires_ms||run.review_retained_route(at,decoder)?!=route{
+            return Err(Error::Binding);
+        }
+        let prior=&p.expected.run;
+        if db.provider_compaction_receipt(self.uid,&p.expected.session,prior).await?.is_some(){
+            db.create_post_compaction_codex_model_run(self.uid,&scope,prior,route.native.as_str(),
+                route.mapping.checkpoint,route.retention.segment.generation,&p.maintenance,
+                correlation,&p.expected.account,p.expected.capability_revision,p.expected.capability_hash,
+                p.expires_ms,||Ok(clock())).await?;
+        }else{
+            db.create_successor_codex_model_run(self.uid,&scope,prior,route.native.as_str(),
+                &p.maintenance,correlation,&p.expected.account,p.expected.capability_revision,
+                p.expected.capability_hash,p.expires_ms,||Ok(clock())).await?;
+        }
+        // No plan may be admitted twice. Preserve the digest reviewed by
+        // the human, and require the now-existing run in subsequent checks.
+        self.plan.as_mut().ok_or(Error::Binding)?.deferred=None;
+        Ok(Some(3))
+    }
+    /// Only unadmitted plans may be discarded without a durable transition.
+    /// No pending client request may be dropped before its own expiry.
+    pub(super) async fn verify_discard<A:Authority,S:AnchorStore>(
+        &self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,now:u64,
+    )->Result<(),Error>{
+        let p=self.plan.as_ref().ok_or(Error::Binding)?;
+        if p.deferred.is_none()||now<self.last_now
+            ||(self.pending.is_some()&&now<p.expires_ms){return Err(Error::Binding);}
+        let route=run.review_retained_route(now,decoder)?;
+        if route!=p.route{return Err(Error::Binding);}
+        retained_binding_inner(db,self.uid,&p.expected,&route,&p.maintenance,now,false).await
+    }
+    pub(super) fn expired_deferred(&self,now:u64)->bool{
+        self.plan.as_ref().is_some_and(|p|p.deferred.is_some()&&now>=p.expires_ms)
     }
     fn request(&mut self, uid: u32, r: &wire::Request, now: u64) -> Result<wire::Reply, Error> {
         if uid != self.uid {
