@@ -211,15 +211,7 @@ impl ProductCredentials {
         let Started::Suspended(broker) = &mut self.state else {
             return Err(Error::Denied);
         };
-        let fenced = match SystemClock.now_ms() {
-            Ok(now) => broker.set_available(now, false, false).await,
-            Err(e) => Err(e),
-        };
-        let delivered = broker.deliver_registered_stops();
-        match (fenced, delivered) {
-            (Ok(_), Ok(())) => Ok(()),
-            (Err(e), _) | (_, Err(e)) => Err(Error::Host(e)),
-        }
+        broker.suspend_registered(&SystemClock).await.map_err(Error::Host)
     }
     /// Privileged cleanup/recovery access for a retained service even when
     /// suspended or holding a dispatch. This is not a launch authorization.
