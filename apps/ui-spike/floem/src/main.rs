@@ -1177,6 +1177,8 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     ).style(move |s| if model.with(Model::diagnostic_visible) {
         s.row_gap(SPACE_SMALL as f64)
     } else { s.hide() });
+    let offline_markdown=dyn_stack(move ||model.with(Model::offline_markdown_blocks).into_iter().enumerate().collect::<Vec<_>>(),
+        |entry|entry.clone(),move |(_,block)|markdown_block(block,ui,None));
     let diagnostic_controls = dyn_stack(
         move || model.with(Model::diagnostic_controls), |spec| *spec,
         move |spec| optional_control(spec, ui),
@@ -1218,6 +1220,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     let content = v_stack_from_iter([
         label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)).into_any(),
         diagnostic.into_any(),
+        offline_markdown.into_any(),
         diagnostic_controls.into_any(),
         git_controls.into_any(),
         git_summary.into_any(),
