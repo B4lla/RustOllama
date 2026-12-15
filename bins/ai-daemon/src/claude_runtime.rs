@@ -533,6 +533,10 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
             let accepted = loop {
                 // Withdrawals, expiration, changed physical state or owner
                 // loss invalidate the challenge before it can have an effect.
+                if source.invalidated(){
+                    if let Err(e)=self.queue.clear(){break 'service Some(e);}
+                    continue 'service;
+                }
                 if self.pending() != Some(&intent) {continue 'service;}
                 tokio::select! {
                     biased;
@@ -549,6 +553,10 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
                         // tick fences changed lifecycle/attempt before serving.
                         if let Err(e)=gate().await{break 'service Some(e);}
                         if let Err(e) = self.tick().await {break 'service Some(e);}
+                        if source.invalidated(){
+                            if let Err(e)=self.queue.clear(){break 'service Some(e);}
+                            continue 'service;
+                        }
                         if let Err(e) = self.serve_one(20).await {break 'service Some(e);}
                     }
                 }
@@ -556,6 +564,10 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
             // Fresh custody check after the local reply and before any effect.
             if let Err(e)=gate().await{break Some(e);}
             if let Err(e) = self.tick().await {break Some(e);}
+            if source.invalidated(){
+                if let Err(e)=self.queue.clear(){break Some(e);}
+                continue;
+            }
             if self.pending() != Some(&intent) {continue;}
             let at = match self.owner.runtime_now() {
                 Ok(v) => v,
