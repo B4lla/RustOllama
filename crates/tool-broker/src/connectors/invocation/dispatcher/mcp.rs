@@ -49,6 +49,23 @@ pub struct Call<'a> {
     checkpoint: &'a mut dyn FnMut() -> bool,
 }
 impl Call<'_> {
+    pub fn with_limits<T>(&mut self,deadline:u64,max_output_bytes:usize,
+        mut additional:impl FnMut()->bool,
+        execute:impl FnOnce(Call<'_>)->Result<T,Error>)->Result<T,Error>{
+        if deadline==0||deadline>self.deadline_ms||max_output_bytes==0
+            ||max_output_bytes>self.max_output_bytes{return Err(Error::Stale);}
+        let mut denied=false;
+        let original=&mut *self.checkpoint;
+        let mut check=||{
+            if denied||!additional()||!original()||!additional(){denied=true;false}else{true}
+        };
+        if !check(){return Err(Error::Stale);}
+        let result=execute(Call{session:self.session,request_id:self.request_id,name:self.name,
+            arguments:self.arguments,deadline_ms:deadline,max_output_bytes,
+            checkpoint:&mut check});
+        if !check(){return Err(Error::Stale);}
+        result
+    }
     pub fn checkpoint(&mut self) -> bool {
         (self.checkpoint)()
     }
