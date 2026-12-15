@@ -1,33 +1,34 @@
-//! Native Windows byte-mode named pipe transport. No default DACL or
-//! remote/TCP fallback. Only a trusted OS provisioner may supply handles;
-//! product activation requires an independent concrete SID/DACL verifier.
+//! Native Windows byte-mode named pipe transport, created with an explicit
+//! protected owner DACL. No arbitrary handle, remote/TCP or default DACL
+//! fallback. Trusted launcher and connection authority are still required.
 use super::{Authority,Error as WorkerError,Host,Principal,Progress,Worker};
 use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained,
-    native::catalog::windows::{acl,pipe_peer,principal::{Principal as NativePrincipal,PeerPin}}};
-use std::{future::Future,io::{self,Read,Write},task::{Context,Poll,Waker}};
-use tokio::net::windows::named_pipe::{NamedPipeServer,PipeEnd,PipeMode};
+    native::catalog::windows::{acl,pipe_peer,principal::{Principal as NativePrincipal,PeerPin},
+        secure_pipe::{PipeName,SecureListener,SecureServer}}};
+use std::{future::Future,io::{self,Read,Write},task::{Context,Poll,Waker},time::{Duration,Instant}};
+const ACCEPT_LIMIT:Duration=Duration::from_secs(30);
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Security,Shape,Io,Busy,Closed,Worker(WorkerError)}
-/// The native implementation must establish protected owner-specific DACL,
-/// local-only first-instance creation, non-inheritable handles, and actual
-/// client SID/session/process identity from the accepted pipe/OS token.
-/// No caller-supplied SID, PID, boolean attestation or wire grant suffices.
+/// The endpoint establishes protected DACL, local first-instance creation,
+/// non-inheritable handles and actual client PID/session/process token.
+/// Security independently binds the trusted launcher and connection-level
+/// token/authority. A caller-supplied SID, PID or wire grant never suffices.
 /// These methods must be bounded and must not expose raw terminal data.
 pub trait Security{
-    fn verify_listener(&mut self,pipe:&NamedPipeServer)->Result<(),Error>;
-    fn admit(&mut self,pipe:&NamedPipeServer)->Result<Principal,Error>;
-    fn revalidate(&mut self,pipe:&NamedPipeServer,principal:&Principal)->Result<(),Error>;
+    fn verify_connection(&mut self,pipe:&SecureServer)->Result<(),Error>;
+    fn admit(&mut self,pipe:&SecureServer)->Result<Principal,Error>;
+    fn revalidate(&mut self,pipe:&SecureServer,principal:&Principal)->Result<(),Error>;
     /// Independently supply the expected trusted launcher process identity.
     /// The endpoint also queries the actual pipe PID and session itself;
     /// a PID from wire input or the Principal is never sufficient.
-    fn client_process(&mut self,_pipe:&NamedPipeServer,_principal:&Principal)->Result<ProcessRef,Error>{
+    fn client_process(&mut self,_pipe:&SecureServer,_principal:&Principal)->Result<ProcessRef,Error>{
         Err(Error::Security)
     }
 }
 /// Actual unbuffered nonblocking pipe adapter, consumed by the shared worker.
 /// There is no constructor accepting raw/unverified handles for general use.
-pub struct Stream{pipe:NamedPipeServer,client:WindowsRetained,token:PeerPin}
+pub struct Stream{pipe:SecureServer,client:WindowsRetained,token:PeerPin}
 impl Read for Stream{
     fn read(&mut self,out:&mut [u8])->io::Result<usize>{
         self.client.require_alive(None).map_err(|_|io::ErrorKind::PermissionDenied)?;
@@ -46,40 +47,33 @@ impl Write for Stream{
     // write means bytes accepted by transport, not consumed by a client.
     fn flush(&mut self)->io::Result<()>{Ok(())}
 }
-fn check_shape(pipe:&NamedPipeServer)->Result<(),Error>{
-    let info=pipe.info().map_err(|_|Error::Io)?;
-    if !matches!(info.end,PipeEnd::Server)||!matches!(info.mode,PipeMode::Byte)||info.max_instances!=1{
-        return Err(Error::Shape);
-    }
-    Ok(())
-}
-/// One server handle at a time. Rearming is explicit and requires a newly
-/// provisioned, independently verified handle; never reconnect an old peer.
+/// At most one accepted application peer. The library needs one spare
+/// listening instance during accept; it is closed before attach. Rearming
+/// creates a fresh random name and never reconnects an old peer.
 pub struct Endpoint<H:Host,A:Authority,B:Security>{
-    worker:Worker<H,A,Stream>,waiting:Option<NamedPipeServer>,security:B,closed:bool,
+    worker:Worker<H,A,Stream>,waiting:Option<(SecureListener,Instant)>,security:B,closed:bool,
     native:Option<NativePrincipal>,
 }
 impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
     pub fn new(worker:Worker<H,A,Stream>,security:B)->Self{
         Self{worker,waiting:None,security,closed:false,native:None}
     }
-    /// Takes ownership only after the actual security/shape check.
-    /// No default ServerOptions::create path is exposed.
-    pub fn arm(&mut self,pipe:NamedPipeServer)->Result<(),Error>{
+    /// Create a new local pipe with its protected descriptor from the
+    /// first native CreateNamedPipe call. Return only the private rendezvous
+    /// name to the trusted launcher, not a handle or bearer credential.
+    pub fn arm(&mut self)->Result<PipeName,Error>{
         if self.closed{return Err(Error::Closed);}
         if self.waiting.is_some()||!self.worker.quiescent(){return Err(Error::Busy);}
         let native=NativePrincipal::current().map_err(|_|Error::Security)?;
         if native.owner()!=super::super::current_binding(&self.worker.control).owner(){
             return Err(Error::Security);
         }
-        check_shape(&pipe)?;
-        acl::check_pipe(&native,&pipe).map_err(|_|Error::Security)?;
-        self.security.verify_listener(&pipe)?;
-        acl::check_pipe(&native,&pipe).map_err(|_|Error::Security)?;
+        let listener=SecureListener::bind(&native).map_err(|_|Error::Security)?;
+        let name=listener.name().clone();
         native.recheck().map_err(|_|Error::Security)?;
         if let Some(old)=&self.native{old.recheck().map_err(|_|Error::Security)?;}
         self.native=Some(native);
-        self.waiting=Some(pipe);Ok(())
+        self.waiting=Some((listener,Instant::now()));Ok(name)
     }
     pub fn quiescent(&self)->bool{self.worker.quiescent()}
     pub fn recover(&mut self)->Result<(),Error>{
@@ -130,22 +124,25 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         }
         let progress=self.worker.tick().map_err(Error::Worker)?;
         if self.closed||self.worker.connected()||!self.worker.quiescent(){return Ok(progress);}
-        let Some(pipe)=self.waiting.as_ref() else{return Ok(progress);};
-        // connect() is cancellation-safe; the outer daemon drives periodic
-        // ticks. Poll once without waiting or holding a mutable worker borrow.
+        let Some((listener,armed))=self.waiting.as_ref() else{return Ok(progress);};
+        if armed.elapsed()>=ACCEPT_LIMIT{self.waiting.take();return Err(Error::Io);}
+        // Poll connect once. The accepted stream and replacement listener
+        // are returned together by interprocess; dispose of the replacement
+        // before any Security callback or application frame is processed.
         let ready={
             let mut cx=Context::from_waker(Waker::noop());
-            let mut future=std::pin::pin!(pipe.connect());
+            let mut future=std::pin::pin!(listener.accept());
             future.as_mut().poll(&mut cx)
         };
-        match ready{
+        let pipe=match ready{
             Poll::Pending=>return Ok(progress),
             Poll::Ready(Err(_))=>{self.waiting.take();return Err(Error::Io);}
-            Poll::Ready(Ok(()))=>{}
-        }
-        let pipe=self.waiting.take().ok_or(Error::Io)?;
-        check_shape(&pipe)?;
-        self.security.verify_listener(&pipe)?;
+            Poll::Ready(Ok(pipe))=>pipe,
+        };
+        drop(self.waiting.take());
+        let native=self.native.as_ref().ok_or(Error::Security)?;
+        acl::check_pipe(native,&pipe).map_err(|_|Error::Security)?;
+        self.security.verify_connection(&pipe)?;
         let principal=self.security.admit(&pipe)?;
         let native=self.native.as_ref().ok_or(Error::Security)?;
         acl::check_pipe(native,&pipe).map_err(|_|Error::Security)?;

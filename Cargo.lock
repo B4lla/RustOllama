@@ -136,6 +136,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "widestring",
  "win32job",
  "windows-permissions",
  "windows-spawn",
@@ -796,8 +797,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d941b405bd2322993887859a8ee6ac9134945a24ec5ec763a8a962fc64dfec2d"
 dependencies = [
  "doctest-file",
+ "futures-core",
  "libc",
  "recvmsg",
+ "tokio",
  "widestring",
  "windows-sys 0.52.0",
 ]

@@ -10,6 +10,8 @@ pub mod principal;
 pub mod acl;
 #[cfg(feature="claude-windows-ipc-lab")]
 pub mod pipe_peer;
+#[cfg(feature="claude-windows-ipc-lab")]
+pub mod secure_pipe;
 use sha2::{Digest,Sha256};
 use std::{ffi::OsString,io::{self,IsTerminal},path::{Path,PathBuf},process::{Command,ExitStatus}};
 

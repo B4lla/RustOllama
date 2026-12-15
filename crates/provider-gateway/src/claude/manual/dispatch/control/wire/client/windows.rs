@@ -3,9 +3,9 @@
 //! This adapter never opens an arbitrary path or inherits an unverified pipe.
 use super::{Client,ConnectionBinding,Operation,Snapshot,MAX_FRAME};
 use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained,
-    native::catalog::windows::{acl,pipe_peer,principal::{Principal as NativePrincipal,PeerPin}}};
+    native::catalog::windows::{acl,pipe_peer,principal::{Principal as NativePrincipal,PeerPin},secure_pipe::{PipeName,INSTANCE_LIMIT}}};
 use std::time::Duration;
-use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{NamedPipeClient,PipeEnd,PipeMode},time::timeout};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{ClientOptions,NamedPipeClient,PipeEnd,PipeMode},time::timeout};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Security,Shape,Peer,Io,Timeout,Protocol(super::Error)}
@@ -21,7 +21,7 @@ impl<B:Security> Session<B>{
     pub fn into_desktop(self)->super::desktop::Desktop<Self>{super::desktop::Desktop::new(self)}
     fn verify(&mut self)->Result<(),Error>{
         let info=self.pipe.info().map_err(|_|Error::Io)?;
-        if !matches!(info.end,PipeEnd::Client)||!matches!(info.mode,PipeMode::Byte)||info.max_instances!=1{
+        if !matches!(info.end,PipeEnd::Client)||!matches!(info.mode,PipeMode::Byte)||info.max_instances!=u32::from(INSTANCE_LIMIT){
             return Err(Error::Shape);
         }
         self.daemon.require_alive(None).map_err(|_|Error::Peer)?;
@@ -34,9 +34,19 @@ impl<B:Security> Session<B>{
         self.native.recheck_peer(&self.token).map_err(|_|Error::Security)?;
         self.daemon.require_alive(None).map_err(|_|Error::Peer)
     }
-    /// Accept only a handle opened by a trusted local launcher. Verify
-    /// before the first byte; no automatic reconnect or provider login.
-    pub fn from_open_pipe(pipe:NamedPipeClient,daemon:ProcessRef,security:B,binding:ConnectionBinding)->Result<Self,Error>{
+    /// Connect exactly once to the rendezvous name supplied by the trusted
+    /// launcher. No arbitrary pipe path, wait/retry, or elevation.
+    pub fn connect(name:&PipeName,daemon:ProcessRef,security:B,binding:ConnectionBinding)->Result<Self,Error>{
+        let native=NativePrincipal::current().map_err(|_|Error::Security)?;
+        if native.owner()!=binding.owner(){return Err(Error::Security);}
+        native.verify_process(&daemon).map_err(|_|Error::Security)?;
+        // SECURITY_IDENTIFICATION, never delegation/impersonation privileges.
+        let pipe=ClientOptions::new().pipe_mode(PipeMode::Byte)
+            .security_qos_flags(0x0001_0000).open(name.as_str()).map_err(|_|Error::Io)?;
+        Self::from_open_pipe(pipe,daemon,security,binding)
+    }
+    /// Private: only the typed local rendezvous path can open a handle.
+    fn from_open_pipe(pipe:NamedPipeClient,daemon:ProcessRef,security:B,binding:ConnectionBinding)->Result<Self,Error>{
         let native=NativePrincipal::current().map_err(|_|Error::Security)?;
         if native.owner()!=binding.owner(){return Err(Error::Security);}
         pipe_peer::verify(&pipe,false,&native,&daemon).map_err(|_|Error::Security)?;
