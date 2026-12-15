@@ -17,7 +17,9 @@ use ai_provider_gateway::{
         },
     },
 };
-use std::{ffi::OsString, fs, io::{self, IsTerminal, Write, Read}, os::unix::fs::DirBuilderExt, path::Path};
+use std::{ffi::OsString, fs, io::{self, IsTerminal, Write, Read}, path::Path};
+#[cfg(test)]
+use std::os::unix::fs::DirBuilderExt;
 
 pub(super) const HELP: &str = "\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-launch-preview <dir> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> --confirm\n  ai-daemon lab-claude-profile-run-external <dir> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256> --confirm-unmanaged\n  ai-daemon lab-claude-profile-external-review <dir>\n  ai-daemon lab-claude-profile-external-release <dir> <review-token> --confirm-no-processes\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin, diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
 
