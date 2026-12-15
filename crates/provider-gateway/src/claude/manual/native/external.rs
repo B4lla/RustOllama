@@ -1,8 +1,11 @@
 //! Linux operator-only preview and direct foreground invocation of the external CLI.
 //! Not the managed native session launcher. No shell execution of preview text,
 //! prompt forwarding, credentials, capture, automatic retry or routing.
+//! The offline CLI and shared product use the same foreground owner.
 use super::{Error,binary_sha256,status::ExternalPaths};
-use std::{path::{Path,PathBuf},process::Command};
+use std::{io::{self,IsTerminal},path::{Path,PathBuf},process::{Child,Command}};
+use super::catalog::{self,Catalog};
+use crate::AccountKey;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Mode{Open,ResumePicker,AuthStatus,AuthLogin,AuthLogout}
@@ -52,7 +55,7 @@ impl Preview{
             mode.suffix());
         Ok(Self{command:cmd,sha256,paths,exe:exe.to_owned(),workspace:workspace.to_owned(),mode})
     }
-    /// Only the offline, explicit operator path may construct this command.
+    /// Only an explicit foreground operator path may construct this command.
     /// No stdin/stdout redirection, shell, prompt, login options or automatic
     /// request. Official auth commands run in the user's own terminal.
     /// Caller retains catalog/instance leases for the direct child.
@@ -76,6 +79,67 @@ impl Preview{
         self.sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")
     }
 }
+/// The exact native catalog lease is retained across review, fence
+/// publication and direct child observation. No new launcher or broker.
+#[derive(Debug)]
+pub enum RunError{
+    Catalog(catalog::Error),
+    Native(Error),
+    NotTerminal,
+    /// Fence publication may have taken effect even if it reported failure.
+    Fence(catalog::Error),
+    Spawn(io::Error),
+    Wait(io::Error),
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DirectExit{
+    pub mode:Mode,
+    pub code:Option<i32>,
+}
+impl DirectExit{
+    pub fn completed(&self)->bool{self.mode.completed(self.code)}
+}
+pub struct PreparedRun{
+    catalog:Catalog,
+    account:AccountKey,
+    preview:Preview,
+}
+impl PreparedRun{
+    pub fn new(catalog:Catalog,account:AccountKey,executable:&Path,workspace:&Path,mode:Mode)
+        ->Result<Self,RunError>{
+        let preview=catalog.external_launch_preview(&account,executable,workspace,mode)
+            .map_err(RunError::Catalog)?;
+        Ok(Self{catalog,account,preview})
+    }
+    pub fn sha256_hex(&self)->String{self.preview.sha256_hex()}
+    pub fn mode(&self)->Mode{self.preview.mode}
+    pub fn start(mut self,confirmed_hash:&str)->Result<ForegroundRun,RunError>{
+        if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
+            return Err(RunError::NotTerminal);
+        }
+        let mut command=self.preview.foreground_command(confirmed_hash).map_err(RunError::Native)?;
+        self.catalog.begin_external_run(&self.account).map_err(RunError::Fence)?;
+        let child=command.spawn().map_err(RunError::Spawn)?;
+        Ok(ForegroundRun{_catalog:self.catalog,child,mode:self.preview.mode})
+    }
+}
+/// Dropping this value does not prove child or descendant release. The
+/// durable external fence remains even after wait, error or cancellation.
+pub struct ForegroundRun{
+    _catalog:Catalog,
+    child:Child,
+    mode:Mode,
+}
+impl ForegroundRun{
+    pub fn try_wait(&mut self)->Result<Option<DirectExit>,RunError>{
+        self.child.try_wait().map(|status|status.map(|s|DirectExit{mode:self.mode,code:s.code()}))
+            .map_err(RunError::Wait)
+    }
+    pub fn wait(mut self)->Result<DirectExit,RunError>{
+        self.child.wait().map(|s|DirectExit{mode:self.mode,code:s.code()}).map_err(RunError::Wait)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests{
