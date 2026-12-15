@@ -463,7 +463,8 @@ fn discovery_preserves_duplicate_schema_keys_for_strict_review(){
 #[test]
 fn remote_projection_requires_two_exact_reviews_and_authoritative_receipt(){
     use sha2::{Digest,Sha256};
-    let scope=scope();let entry=entry();
+    let scope=scope();let mut draft=entry();draft.manifest_sha256=[0;32];
+    let entry=m::remote_manifest::seal(draft).unwrap();
     let raw=m::encode(vec![entry.clone()]).unwrap();let digest=Sha256::digest(&raw).into();
     let mut catalog=m::Catalog::new(scope.clone(),[2;32]).unwrap();
     let mut manager=c::ConnectorManager::new(scope.clone(),[3;32]).unwrap();
@@ -578,4 +579,45 @@ fn saved_manual_endpoint_requires_exact_fresh_operator_review(){
     assert_eq!(cat.cache_bytes(&s,r).unwrap(),raw);
     assert!(cat.prepare(&s,r,m::Operation::Install,&e.key,[5;32],7).is_ok());
     assert!(cat.preview_saved_custom(&s,r,&draft,[6;32],100,true).is_err());
+}
+
+#[test]
+fn restored_history_rolls_back_without_registry_cache_only_after_durable_receipt(){
+    let s=scope();
+    let mut draft=entry();draft.manifest_sha256=[0;32];
+    let old=m::remote_manifest::seal(draft.clone()).unwrap();
+    draft.key.version="2".into();
+    let active=m::remote_manifest::seal(draft).unwrap();
+    let installed=|e:&m::Entry|m::Installed{key:e.key.clone(),digest:m::entry_digest(e).unwrap(),manifest:e.manifest_sha256};
+    let prior=j::Version{revision:1,installed:installed(&old)};
+    let head=j::Head{installation:active.key.id.clone(),revision:2,activation:2,
+        active:Some(j::Version{revision:2,installed:installed(&active)}),retired:false};
+    let mut cat=m::Catalog::new(s.clone(),[1;32]).unwrap();
+    let mut manager=c::ConnectorManager::new(s.clone(),[2;32]).unwrap();
+    let revision=cat.restore_remote_installations(&s,0,&mut manager,vec![m::RemoteInstallation{
+        head:head.clone(),entry:active.clone(),history:vec![(prior.installed.clone(),old.clone())]}],10,true).unwrap();
+    assert_eq!(cat.rollback_candidates(&s,&old.key.id).unwrap(),vec![prior.installed.clone()]);
+    assert_eq!(cat.expires_ms(),0);
+    assert!(cat.prepare_fresh(&s,revision,m::Operation::Update,&old.key,11).is_err());
+    let change=cat.prepare_journal_rollback_fresh(&s,revision,&old.key,12).unwrap();
+    let policy=ask(change.request());
+    let approval=change.approve(&policy,12,100,true).unwrap();
+    assert_eq!(cat.apply(&s,change,approval,&mut manager,&policy,13,true),Err(m::Error::Denied));
+    let change=cat.prepare_journal_rollback_fresh(&s,revision,&old.key,14).unwrap();
+    let plan=j::Plan::prepare(&s,&change,Some(head.clone()),Some(prior.clone()),"manifest",[3;32],"review",false).unwrap();
+    let policy=ask(change.request());let approval=policy.approve(change.request(),14,100).unwrap();
+    let auth=cat.authorize_remote(&s,change,&manager,&policy,approval,15,100).unwrap();
+    let request=j::journal_request(&s,&plan).unwrap();
+    let policy=ask(&request);let approval=policy.approve(&request,15,100).unwrap();
+    plan.authorize_commit(&s,&policy,approval,16).unwrap();
+    let step=plan.step().fingerprint;
+    let receipt=plan.confirm(&s,j::Committed{step,head:j::Head{installation:head.installation,revision:2,
+        activation:3,active:Some(prior),retired:false},evidence:[4;32],accounts_revoked:true},true).unwrap();
+    let revision=cat.project_remote(&s,auth,&mut manager,receipt,17).unwrap();
+    assert_eq!(cat.installed(&s).unwrap(),vec![installed(&old)]);
+    assert_eq!(cat.rollback_candidates(&s,&old.key.id).unwrap(),vec![installed(&active)]);
+    assert_eq!(cat.expires_ms(),0);
+    let page=cat.page(&s,revision,&m::Filter::default(),None,10,18).unwrap();
+    assert!(page.cards.iter().all(|c|c.trust==m::Trust::Unverified));
+    assert_eq!(manager.health(&c::AccountKey{connector:old.key.id,account:"account".into()},19).unwrap(),c::Health::Installed);
 }

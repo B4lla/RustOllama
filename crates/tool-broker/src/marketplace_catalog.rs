@@ -94,6 +94,7 @@ pub struct Catalog{
     // Verified durable manifests only. Not registry cards, cache bytes,
     // publisher trust or authorization to connect.
     journal_entries:BTreeMap<Key,Entry>,
+    journal_blocked:BTreeSet<Key>,
 }
 fn digest(b:&[u8])->Hash{Sha256::digest(b).into()}
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
@@ -141,7 +142,7 @@ pub fn encode(entries:Vec<Entry>)->Result<Vec<u8>,Error>{
 impl Catalog{
     pub fn new(scope:Scope,epoch:Hash)->Result<Self,Error>{
         if scope.conversation.is_none()||epoch==[0;32]{return Err(Error::Invalid);}
-        Ok(Self{scope,epoch,revision:0,observed:0,expires:0,entries:BTreeMap::new(),installed:BTreeMap::new(),history:BTreeMap::new(),journal_entries:BTreeMap::new()})
+        Ok(Self{scope,epoch,revision:0,observed:0,expires:0,entries:BTreeMap::new(),installed:BTreeMap::new(),history:BTreeMap::new(),journal_entries:BTreeMap::new(),journal_blocked:BTreeSet::new()})
     }
     pub fn revision(&self)->u64{self.revision}
     pub fn expires_ms(&self)->u64{self.expires}
@@ -233,11 +234,16 @@ impl Catalog{
         snapshot.check(scope,now).map_err(|_|Error::Stale)?;
         if manager.scope()!=scope||reviewed.len()>MAX_ENTRIES{return Err(Error::Denied);}
         let mut next_entries=self.entries.clone();let mut affected=BTreeSet::new();
+        let mut journal_blocked=self.journal_blocked.clone();
         // An observed registry version must be re-reviewed if it is
         // changed, withdrawn, unknown, or no longer a simple endpoint.
         // Conservatively withdraw old review of every observed version.
         for record in snapshot.records(scope).map_err(|_|Error::Denied)?{
             let key=Key{id:record.connector_id(),version:record.key.version.clone()};
+            // A live observed record requires a new exact review even if
+            // the journal still has the old bytes. Bound the blocklist to
+            // currently retained journal entries.
+            if self.journal_entries.contains_key(&key){journal_blocked.insert(key.clone());}
             if next_entries.get(&key).is_some_and(|(e,_,_)|e.source==Origin::Registry){
                 next_entries.remove(&key);
                 if self.installed.get(&key.id).is_some_and(|i|i.key==key){affected.insert(key.id.clone());}
@@ -249,6 +255,9 @@ impl Catalog{
             if review.snapshot!=snapshot.digest()||review.evidence==[0;32]||entry_digest(&review.entry)?!=review.digest
                 ||!seen.insert(review.entry.key.clone())||next_entries.contains_key(&review.entry.key){return Err(Error::Stale);}
             let key=review.entry.key.clone();
+            if self.journal_entries.get(&key).is_some_and(|e|entry_digest(e).ok()==Some(review.digest)){
+                journal_blocked.remove(&key);
+            }
             next_entries.insert(key,(review.entry,review.digest,Trust::PublisherReviewed));
         }
         if next_entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
@@ -256,7 +265,7 @@ impl Catalog{
         // Never extend a pre-existing catalog TTL based on a partial search.
         let expires=if self.entries.is_empty(){snapshot.expires()}else{self.expires.min(snapshot.expires())};
         manager.invalidate_connectors(&affected).map_err(|_|Error::Manager)?;
-        self.entries=next_entries;self.expires=expires;self.revision=next;self.observed=now;Ok(next)
+        self.entries=next_entries;self.journal_blocked=journal_blocked;self.expires=expires;self.revision=next;self.observed=now;Ok(next)
     }
     pub fn installed(&self,scope:&Scope)->Result<Vec<Installed>,Error>{
         if scope!=&self.scope{return Err(Error::Denied);}Ok(self.installed.values().cloned().collect())
@@ -313,10 +322,11 @@ impl Catalog{
         if scope!=&self.scope{return Err(Error::Denied);}
         if !self.installed.contains_key(id){return Err(Error::Missing);}
         Ok(self.history.get(id).into_iter().flatten().filter(|old|
-            self.journal_entries.get(&old.key).is_some_and(|e|e.manifest_sha256==old.manifest
+            !self.journal_blocked.contains(&old.key)&&self.journal_entries.get(&old.key).is_some_and(|e|e.manifest_sha256==old.manifest
                 &&entry_digest(e).ok()==Some(old.digest))).cloned().collect())
     }
     fn journal_target(&self,key:&Key)->Result<(Entry,Installed),Error>{
+        if self.journal_blocked.contains(key){return Err(Error::Denied);}
         let old=self.history.get(&key.id).and_then(|h|h.iter().find(|old|old.key==*key)).ok_or(Error::Missing)?;
         let e=self.journal_entries.get(key).ok_or(Error::Missing)?;
         if e.channel!=Channel::RemoteHttp||e.manifest_sha256!=old.manifest||entry_digest(e)?!=old.digest{
@@ -495,6 +505,7 @@ impl Catalog{
         self.journal_entries.retain(|key,e|key.id!=id||
             active.into_iter().chain(history.into_iter().flatten()).any(|i|i.key==*key
                 &&i.manifest==e.manifest_sha256&&entry_digest(e).ok()==Some(i.digest)));
+        self.journal_blocked.retain(|key|self.journal_entries.contains_key(key));
     }
 
     fn apply_projection(&mut self,scope:&Scope,change:Change,manager:&mut ConnectorManager,now:u64,
