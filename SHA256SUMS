@@ -667,7 +667,7 @@ e1e0002bcd58d479ec8f904772a57d23fe48d8c7ad1d52bf81fe6fa2487a025a  docs/evidence/
 75b2a4d2ec913cf6ac78367ce520229757bb5bc504b7562da6788efc4a340283  docs/evidence/f14-claude-ipc-wire/external-launch-preview.md
 3765dbe3415f9282ef4c4ec260b147b9bb75237c9526f59db19d17df57b8757b  docs/evidence/f14-claude-ipc-wire/external-foreground-run.md
 fce13b4880abad387337b330350f15617bab24cb7e3c3f1c52c550e3940af23a  docs/evidence/f14-claude-ipc-wire/external-run-fence.md
-26ede28219301fb1dbcf0e1393f226558b2a65aba822343d83f93dd2d2e5961f  crates/provider-gateway/src/claude/manual/native/catalog/windows.rs
+d4b1cf02b0db71aacbe00160833bce30c1cd456eb0eaff2177b66ef814117fce  crates/provider-gateway/src/claude/manual/native/catalog/windows.rs
 017bb8163cc6612b155b9ad5e584e8bce3d78deda2c5a2d007a93df8a988b22c  docs/evidence/f14-claude-ipc-wire/windows-external-profile.md
 3756d32d309f20df8e5f9118075c97d29c3c5707ef23d1b5c4f40d7ef67c4554  docs/evidence/f14-claude-ipc-wire/cancellation-safe-owner-close.md
 b825d83700334b46c3331fbfabe3327afde0df7e2e86207c5699c1d271aa8fc2  crates/provider-gateway/src/claude/manual/native/catalog/windows/principal.rs
@@ -689,7 +689,7 @@ ed68a04497b47c24f4b74c29ea3ef80d49ac45f839c7fc55f517a517c67f1d82  docs/evidence/
 04383abb4c547d3ae400c3218ebc4aec993fa4730b8dce2188fdefee5cb27f05  docs/evidence/f14-claude-ipc-wire/windows-foreground-auth-actions.md
 b80ba811f641fe6e80b61cebd770f9cbb7d1172a709b41aba928f6170553f446  crates/provider-gateway/src/claude/manual/native/catalog/windows/local_access.rs
 3dcd73a78eb23378a19f81e6a0d37ee75a930e5a77d34e3ad4d3e8959c7076f2  docs/evidence/f14-claude-ipc-wire/windows-local-access.md
-c097df9597fe0e38795d6ab948391073888bc1011ed30faeb7ac815bbdd1a398  bins/ai-daemon/src/claude_windows_profiles.rs
+8ff3c8bfb8aa047814b9cb0f8d3a946ce463b2c3e8e8ad1a36f8e251336ba360  bins/ai-daemon/src/claude_windows_profiles.rs
 d925eee32f289bf31ca96d2de7d379cae8ce2af7501e5864fe93405339e88e8a  docs/evidence/f14-claude-ipc-wire/windows-offline-profile-cli.md
 d500c6e4dfdf5989b6cdc306228c72ec6772f23331b00bc5a0ef92903b650903  crates/provider-gateway/src/claude/manual/native/catalog/fixed_fence.rs
 7c942c194b396eb36e38200c067e3291082ece59b1711d0e05ad8b382bc4093e  docs/evidence/f14-claude-ipc-wire/windows-fixed-external-fence.md
@@ -697,5 +697,6 @@ ba5b5d5b4a9fef6cd613d863141a463b4f7512fd5df93e02733e71c75535ab2a  docs/evidence/
 ae190699b255449c1881292caa44dcaa6868797fa9ceb796fe19db343bbb06c1  docs/evidence/f14-claude-ipc-wire/windows-restart-recovery.md
 6b7afcf62761994314dfd247aec6bdfda685df905fdbbc5ec3fdcf0470ee9be1  docs/evidence/f14-claude-ipc-wire/windows-powershell-runtime.md
 fd9117a48963535208ca2eef9ea28771f8037bba597412496d6bce5c10efa7da  crates/provider-gateway/src/claude/manual/native/catalog/windows/desktop.rs
-fed2325c39ee17d61c9a5f831281e5b474c034835ab4b0905da3ddbf19a4b199  bins/ai-daemon/src/claude_windows_desktop.rs
+b719ce36364e02a1104ce9b1ce965e7f8b0aed45ce0385114fee2f6d370585d3  bins/ai-daemon/src/claude_windows_desktop.rs
 3bdddc3e365db4847759757d359cf9fcc93db8a1dd0a9537838d45025b4f4c37  docs/evidence/f14-claude-ipc-wire/windows-desktop-handoff.md
+7207b8c44df5f3dbdb0ec422fa0af4d114cd4626be771efd53cfa5a746710e90  docs/evidence/f14-claude-ipc-wire/windows-profile-readiness.md

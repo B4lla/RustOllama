@@ -121,8 +121,29 @@ fn private<A:Access>(access:&mut A,p:&Profile,owner:&OwnerId)->Result<(),Error>{
         #[cfg(feature="claude-windows-acl-lab")]
         acl::check_private_directory(owner,path)?;
     }
+    // The catalog must not advertise a profile that would immediately
+    // fail the reviewed Windows launcher because AppData is incomplete.
+    private_appdata(access,p,owner)?;
     p.check()?;
     Ok(())
+}
+fn private_appdata<A:Access>(access:&mut A,p:&Profile,owner:&OwnerId)
+    ->Result<(PathBuf,PathBuf),Error>{
+    let appdata=canonical(&p.home.join("AppData"),false)?;
+    let roaming=canonical(&appdata.join("Roaming"),false)?;
+    let local=canonical(&appdata.join("Local"),false)?;
+    if !within(&appdata,&p.home)||!within(&roaming,&appdata)||!within(&local,&appdata)||
+        overlap(&roaming,&local)||overlap(&appdata,&p.config)||overlap(&appdata,&p.temp){
+        return Err(Error::Path);
+    }
+    for path in [&appdata,&roaming,&local]{
+        #[cfg(feature="claude-windows-acl-lab")]
+        acl::check_private_directory(owner,path)?;
+        access.private_directory(path,owner)?;
+        #[cfg(feature="claude-windows-acl-lab")]
+        acl::check_private_directory(owner,path)?;
+    }
+    Ok((roaming,local))
 }
 fn token(review:&Review)->Result<String,Error>{
     // Length-prefixed values avoid delimiter ambiguity. Exact environment
@@ -310,17 +331,7 @@ impl<A:Access> WindowsCatalog<A>{
             }
         }
         self.access.installation(&exe,&system_root,git_bash.as_deref())?;
-        let roaming=canonical(&p.home.join("AppData").join("Roaming"),false)?;
-        let local=canonical(&p.home.join("AppData").join("Local"),false)?;
-        if !within(&roaming,&p.home)||!within(&local,&p.home)||overlap(&roaming,&local)||
-            [&roaming,&local].iter().any(|a|overlap(a,&p.config)||overlap(a,&p.temp)){
-            return Err(Error::Path);
-        }
-        for path in [&roaming,&local]{
-            #[cfg(feature="claude-windows-acl-lab")]
-            acl::check_private_directory(&self.catalog.owner,path)?;
-            self.access.private_directory(path,&self.catalog.owner)?;
-        }
+        let (roaming,local)=private_appdata(&mut self.access,&p,&self.catalog.owner)?;
         let (powershell_dir,_)=windows_powershell(&system_root)?;
         let path=std::env::join_paths([&system32,&system_root,&powershell_dir]).map_err(|_|Error::Path)?;
         let mut env=vec![
@@ -376,12 +387,6 @@ impl<A:Access> WindowsCatalog<A>{
         // without using the now deliberately fenced Catalog::ready().
         let profile=self.catalog.profiles.select(&review.account)?.clone();
         private(&mut self.access,&profile,&self.catalog.owner)?;
-        for suffix in [["AppData","Roaming"],["AppData","Local"]]{
-            let path=canonical(&profile.home.join(suffix[0]).join(suffix[1]),false)?;
-            #[cfg(feature="claude-windows-acl-lab")]
-            acl::check_private_directory(&self.catalog.owner,&path)?;
-            self.access.private_directory(&path,&self.catalog.owner)?;
-        }
         let (system_root,_,_,git_bash)=runtime_paths(&review.runtime)?;
         self.access.installation(&review.exe,&system_root,git_bash.as_deref())?;
         if canonical(&review.workspace,false)?!=review.workspace||

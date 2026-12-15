@@ -94,6 +94,7 @@ fn apply(root:&Path,access:LocalAccess,op:Operation,raw:Option<&[u8]>)->Result<(
     let mut catalog=WindowsCatalog::open(root,access).map_err(error)?;
     match op{
         Operation::List=>{
+            println!("fixed_fence_ready={}",catalog.fixed_fence_ready().map_err(error)?);
             for item in catalog.status().map_err(error)?{
                 println!("account={} paths_available={} authorization=unverified",
                     item.account.account.as_str(),item.paths_available);

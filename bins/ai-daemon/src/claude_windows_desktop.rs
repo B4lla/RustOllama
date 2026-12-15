@@ -8,6 +8,7 @@ use ai_provider_gateway::{AccountId,claude::manual::native::catalog::{
 pub use ai_provider_gateway::claude::manual::native::catalog::windows::{
     Mode,desktop::{ConsoleRequest,ConsoleProcess,ConsoleState,InstalledDaemon,REVIEW_TTL},
 };
+pub use ai_provider_gateway::claude::manual::native::status::{Report,Login,Plan,MAX_REPORT_BYTES};
 use std::{path::{Path,PathBuf,Component,Prefix},os::windows::fs::MetadataExt};
 #[derive(Debug)]
 pub enum Error{Path,Store(StoreError),Catalog(CatalogError),MissingFence}
@@ -56,6 +57,13 @@ impl Panel{
             }).collect();
             Ok(Inventory{profiles,fixed_fence_ready:catalog.fixed_fence_ready()?})
         }).await
+    }
+    /// Explicit local import of an official diagnostic, not terminal
+    /// scraping or a credential query. Caller owns the raw buffer and
+    /// should discard it immediately; the projection holds no identity.
+    pub async fn diagnostic(&self,account:AccountId,raw:&[u8],exit:i32)->Result<Report,Error>{
+        if raw.is_empty()||raw.len()>MAX_REPORT_BYTES{return Err(CatalogError::Corrupt.into());}
+        self.with_catalog(|catalog|Ok(catalog.auth_report(account,raw,exit)?)).await
     }
     /// Returns only a reviewed, expiring, single-use console handoff.
     /// The catalogue and DB leases are released before the desktop may
