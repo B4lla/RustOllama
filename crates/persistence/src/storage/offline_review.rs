@@ -3,19 +3,25 @@
 use super::{DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_version, validate_db_files, verify_schema};
 use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectRecord,ResolvedPreference,
     Result,SettingKey,StoreError,WorkspaceRecord,MAX_MESSAGE_BYTES};
-use ai_domain::{ConversationId,WorkspaceId};
+use ai_domain::{ConversationId,WorkspaceId,ProjectId};
 use std::path::Path;
 #[derive(Clone)]
 pub enum OfflineRequest {
     Chat{chat:ConversationId,after:u64},
     Library{workspace:WorkspaceId},
     Preferences{scope:PreferenceScope},
+    ConversationCatalog{after:Option<ConversationId>},
+    WorkspaceCatalog{after:Option<WorkspaceId>},
+    ProjectCatalog{workspace:WorkspaceId,after:Option<ProjectId>},
 }
 // No Debug: messages may contain private content.
 pub enum OfflineSnapshot {
     Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,messages:Vec<HistoryMessage>},
     Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
+    ConversationCatalog{after:Option<ConversationId>,records:Vec<ConversationSummary>},
+    WorkspaceCatalog{after:Option<WorkspaceId>,records:Vec<WorkspaceRecord>},
+    ProjectCatalog{workspace:WorkspaceId,after:Option<ProjectId>,records:Vec<ProjectRecord>},
 }
 /// Kernel UID, existing exclusive cooperative lease, no caller-supplied UID
 /// or writable Instance returned. This is not app authentication.
@@ -53,6 +59,22 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 if projects.iter().any(|p|p.workspace!=workspace){return Err(StoreError::Integrity);}
                 Ok(OfflineSnapshot::Library{workspace,workspaces,projects})
             }
+            OfflineRequest::ConversationCatalog{after}=>{
+                let records=db.list_conversations(uid,after.as_ref(),16).await?;
+                Ok(OfflineSnapshot::ConversationCatalog{after,records})
+            }
+            OfflineRequest::WorkspaceCatalog{after}=>{
+                let records=db.list_workspaces(uid,after.as_ref(),16).await?;
+                Ok(OfflineSnapshot::WorkspaceCatalog{after,records})
+            }
+            OfflineRequest::ProjectCatalog{workspace,after}=>{
+                let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner l JOIN owner_workspace w ON w.owner_id=l.owner_id WHERE l.singleton=1 AND l.linux_uid=?1 AND w.workspace_id=?2 AND w.retired=0)")
+                    .bind(i64::from(uid)).bind(workspace.as_str()).fetch_one(&db.pool).await?;
+                if exists!=1{return Err(StoreError::CatalogUnavailable);}
+                let records=db.list_projects(uid,&workspace,after.as_ref(),16).await?;
+                if records.iter().any(|p|p.workspace!=workspace){return Err(StoreError::Integrity);}
+                Ok(OfflineSnapshot::ProjectCatalog{workspace,after,records})
+            }
             OfflineRequest::Preferences{scope}=>{
                 let theme=db.resolve_owner_preference(uid,&scope,SettingKey::Theme).await?;
                 let language=db.resolve_owner_preference(uid,&scope,SettingKey::Language).await?;
@@ -66,7 +88,7 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
 #[cfg(test)]
 mod tests{
     use super::*;
-    use ai_domain::{OwnerId,MessageId,ProjectId};
+    use ai_domain::{OwnerId,MessageId};
     use crate::{MessageRole,Setting,Theme};
     use std::{fs,os::unix::fs::PermissionsExt};
     fn private()->Result<tempfile::TempDir>{
@@ -86,6 +108,34 @@ mod tests{
         assert!(matches!(review_existing(dir.path(),OfflineRequest::Library{workspace:workspace()?}).await,Err(StoreError::Busy)));
         db.close().await;
         assert!(matches!(review_existing(dir.path(),OfflineRequest::Library{workspace:workspace()?}).await,Err(StoreError::OwnerBinding)));Ok(())
+    }
+    #[tokio::test]
+    async fn independent_catalog_pages_and_workspace_scope()->Result<()>{
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        let w=workspace()?;db.bind_local_owner(uid,&owner).await?;db.create_workspace(uid,&w).await?;
+        for i in 0..17{
+            let chat=ConversationId::parse(&format!("chat-{i:02}")).map_err(|_|StoreError::Integrity)?;
+            db.create_conversation(uid,&chat,1).await?;
+        }
+        let p=ProjectId::parse("project").map_err(|_|StoreError::Integrity)?;
+        db.create_project(uid,&p,&w).await?;db.close().await;
+        let OfflineSnapshot::ConversationCatalog{records,..}=review_existing(dir.path(),OfflineRequest::ConversationCatalog{after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),16);
+        let cursor=records.last().ok_or(StoreError::Integrity)?.id.clone();
+        let OfflineSnapshot::ConversationCatalog{records,..}=review_existing(dir.path(),OfflineRequest::ConversationCatalog{after:Some(cursor)}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),1);assert_eq!(records[0].id.as_str(),"chat-16");
+        let OfflineSnapshot::WorkspaceCatalog{records,..}=review_existing(dir.path(),OfflineRequest::WorkspaceCatalog{after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),1);
+        let OfflineSnapshot::ProjectCatalog{records,..}=review_existing(dir.path(),OfflineRequest::ProjectCatalog{workspace:w,after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),1);assert_eq!(records[0].id,p);
+        let missing=WorkspaceId::parse("missing").map_err(|_|StoreError::Integrity)?;
+        assert!(matches!(review_existing(dir.path(),OfflineRequest::ProjectCatalog{workspace:missing,after:None}).await,Err(StoreError::CatalogUnavailable)));
+        Ok(())
     }
     #[tokio::test]
     async fn real_history_catalog_and_preferences()->Result<()>{
