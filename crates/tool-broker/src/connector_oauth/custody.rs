@@ -205,6 +205,14 @@ impl Book {
         Ok(())
     }
     #[cfg(feature="mcp-broker-custody")]
+    pub fn broker_login_ready(&mut self,manager:&ConnectorManager,b:&Binding,now:u64)->Result<View,Error>{
+        self.observe(now)?;self.installed(manager,b)?;
+        let SlotState::Ready(t)=&self.slot(b)?.state else{return Err(Error::Stale);};
+        if t.generation!=0||t.refresh.is_some(){return Err(Error::Denied);}
+        t.bearer(b,&t.metadata.resource,now)?;
+        self.view(b,now)
+    }
+    #[cfg(feature="mcp-broker-custody")]
     pub fn take_broker_login(&mut self,manager:&mut ConnectorManager,b:&Binding,
         now:u64,host_authorized:bool)->Result<Token,Error>{
         self.observe(now)?;self.installed(manager,b)?;

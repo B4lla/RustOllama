@@ -823,7 +823,11 @@ where
     installed(manager, binding, entry)?;
     // A built-in ID must not impersonate a different endpoint/config.
     if super::marketplace_catalog::initial::profile(&entry.key.id).is_some() {
-        super::marketplace_catalog::initial::matches(entry).map_err(|_| Error::Stale)?;
+        // Exact version-specific checks; do not reinterpret a legacy hash.
+        match entry.key.version.as_str(){
+            "config-v2"=>super::marketplace_catalog::initial::matches_canonical(entry),
+            _=>super::marketplace_catalog::initial::matches(entry),
+        }.map_err(|_| Error::Stale)?;
     }
     let now = clock(host, deadline)?;
     if deadline

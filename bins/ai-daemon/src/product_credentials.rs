@@ -1836,3 +1836,6 @@ impl ProductCredentials{
 
 #[cfg(feature="linux-mcp-oauth")]
 pub mod connector_selection;
+
+#[cfg(feature="linux-mcp-oauth")]
+pub mod connector_login;

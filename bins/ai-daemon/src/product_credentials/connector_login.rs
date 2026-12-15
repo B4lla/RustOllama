@@ -1,0 +1,204 @@
+//! Foreground product login/discovery, before transfer of the bearer into F18.
+//! The caller owns an authenticated local Host, private browser handoff,
+//! exclusive manager/Book and real cancellation. No automatic retry.
+use super::{ProductCredentials,connector_oauth_adoption};
+use ai_domain::SessionId;
+use ai_persistence::{CasNamespace,CasObject,CasPhysicalLimits,ConnectorAccountKey,
+    ConnectorEnvironment,Instance,PreferenceScope,PolicyDecision,ToolAction};
+use ai_provider_gateway::{AccountId,AccountKey,ProviderId,credential_broker::{
+    host::{Clock,SystemClock,Service},mcp_adapter::route::Slot as RouteSlot},
+    credential_vault::{OsStore,Purpose,Slot}};
+use ai_tool_broker::{Action,Approval,Policy,Request,connector_oauth::{Binding,custody::Book,
+    broker_record::{Record,Stage}},connector_session::{self,Host,DiscoverySelection},
+    connectors::{self,ConnectorManager,Manifest,Transport,invocation::dispatcher::mcp::{
+        ReviewedCatalog,ReviewedToolSpec,Session,discovery::Discovery}},
+    marketplace_catalog::{self,Entry},mcp_discovery::Target,web_policy::RemotePolicy};
+use sha2::{Digest,Sha256};
+use std::future::Future;
+
+#[derive(Debug)]
+pub enum Error {Denied,Expired,Reconcile,Store(ai_persistence::StoreError),
+    Protocol(connector_session::Error),Product(super::Error),Adoption(connector_oauth_adoption::Error)}
+type Result<T>=std::result::Result<T,Error>;
+pub struct Login<'a>{
+    pub installation_scope:&'a PreferenceScope,pub session:&'a SessionId,
+    pub binding:&'a Binding,pub environment:ConnectorEnvironment,
+    pub target_hash:[u8;32],pub issuer:&'a str,pub client_id:&'a str,pub scopes:Vec<String>,
+    pub deadline:u64,
+}
+fn now(floor:u64,deadline:u64)->Result<u64>{
+    let at=SystemClock.now_ms().map_err(|_|Error::Denied)?;
+    if at<floor||at>=deadline{return Err(Error::Expired);}Ok(at)
+}
+fn fresh()->Result<[u8;32]>{
+    let mut value=[0;32];getrandom::fill(&mut value).map_err(|_|Error::Denied)?;
+    if value==[0;32]{return Err(Error::Denied);}Ok(value)
+}
+fn account(b:&Binding)->Result<AccountKey>{
+    if !matches!(b.connector.as_str(),"vercel"|"neon"|"stripe"){return Err(Error::Denied);}
+    Ok(AccountKey{owner:b.scope.owner.clone(),provider:ProviderId::parse(&b.connector).map_err(|_|Error::Denied)?,
+        account:AccountId::parse(&b.account).map_err(|_|Error::Denied)?})
+}
+fn environment(e:ConnectorEnvironment)->connectors::Environment{
+    match e{ConnectorEnvironment::Development=>connectors::Environment::Development,
+        ConnectorEnvironment::Test=>connectors::Environment::Test,ConnectorEnvironment::Production=>connectors::Environment::Production}
+}
+impl Login<'_>{
+    pub fn request(&self)->Request{
+        let b=self.binding;let mut h=Sha256::new();h.update(b"rustollama.product.mcp.login.v1");
+        fn field(h:&mut Sha256,s:&str){h.update((s.len() as u64).to_be_bytes());h.update(s.as_bytes());}
+        match self.installation_scope{
+            PreferenceScope::Global=>h.update([0]),
+            PreferenceScope::Workspace(id)=>{h.update([1]);field(&mut h,id.as_str());},
+            PreferenceScope::Project(id)=>{h.update([2]);field(&mut h,id.as_str());},
+            PreferenceScope::Session(id)=>{h.update([3]);field(&mut h,id.as_str());},
+        }
+        for s in [b.scope.owner.as_str(),b.scope.workspace.as_str(),b.scope.project.as_ref().map_or("",|p|p.as_str()),
+            b.scope.conversation.as_ref().map_or("",|c|c.as_str()),self.session.as_str(),b.connector.as_str(),b.account.as_str(),
+            self.issuer,self.client_id]{field(&mut h,s);}
+        h.update((self.scopes.len() as u64).to_be_bytes());for s in &self.scopes{field(&mut h,s);}
+        h.update(b.manifest);h.update(b.account_epoch.to_be_bytes());h.update(b.policy_revision.to_be_bytes());
+        h.update(self.target_hash);h.update(self.deadline.to_be_bytes());
+        h.update([match self.environment{ConnectorEnvironment::Development=>1,ConnectorEnvironment::Test=>2,ConnectorEnvironment::Production=>3}]);
+        Request{scope:b.scope.clone(),action:Action::Credential,fingerprint:h.finalize().into()}
+    }
+}
+async fn context<B:OsStore>(db:&Instance,uid:u32,broker:&mut Service<B>,l:&Login<'_>,at:u64)->Result<(Entry,[[u8;32];2])>{
+    let b=l.binding;
+    if b.scope.project.is_none()||b.scope.conversation.is_none()||b.policy_revision==0||l.target_hash==[0;32]
+        ||!matches!(l.installation_scope,PreferenceScope::Workspace(_)|PreferenceScope::Project(_)){
+        return Err(Error::Denied);
+    }
+    db.verify_live_tool_scope(uid,&b.scope).await.map_err(Error::Store)?;
+    db.brokered_connector_login_ready(uid,l.installation_scope,l.session,&b.scope,&b.connector,&b.account,
+        b.account_epoch,b.manifest,at).await.map_err(Error::Store)?;
+    if !db.connector_dispatch_clear(uid,&b.scope).await.map_err(Error::Store)?{return Err(Error::Denied);}
+    let a=account(b)?;
+    let inv=broker.account_inventory(at,&a,0).await.map_err(|_|Error::Denied)?;
+    if !inv.available||inv.revoked||broker.dispatch_held()||!inv.slots.is_empty(){return Err(Error::Denied);}
+    let r=db.remote_installation_record(uid,b.scope.owner.as_str(),l.installation_scope,&b.connector,at)
+        .await.map_err(|_|Error::Denied)?.ok_or(Error::Denied)?;
+    if r.active.revision.manifest_hash!=b.manifest{return Err(Error::Denied);}
+    let bytes=db.read_cas_bytes(uid,l.installation_scope,&CasObject{namespace:CasNamespace::Artifact,
+        id:r.active.manifest_ref},b.manifest,16384).await.map_err(Error::Store)?;
+    let entry=marketplace_catalog::remote_manifest::decode(&bytes,b.manifest).map_err(|_|Error::Denied)?;
+    marketplace_catalog::initial::matches_canonical(&entry).map_err(|_|Error::Denied)?;
+    if entry.key.id!=b.connector{return Err(Error::Denied);}
+    let mut policies=[[0;32];2];
+    for (i,action) in [ToolAction::Credential,ToolAction::Network].into_iter().enumerate(){
+        let p=db.evaluate_tool_policy(uid,l.session,action,l.target_hash,at).await.map_err(Error::Store)?;
+        if p.decision==PolicyDecision::Deny||p.workspace_revision.is_none(){return Err(Error::Denied);}
+        policies[i]=p.hash;
+    }
+    Ok((entry,policies))
+}
+/// Latch the same local wall/monotonic deadline across consent, DNS, browser
+/// and exchange. Host.current must independently check peer/actor policy.
+struct Fenced<'a,H>{host:&'a mut H,last:u64,deadline:u64,until:tokio::time::Instant,blocked:bool}
+impl<H:Host> Host for Fenced<'_,H>{
+    fn current(&mut self)->Option<u64>{
+        if self.blocked||tokio::time::Instant::now()>=self.until{self.blocked=true;return None;}
+        let sampled=self.host.current().and_then(|host|SystemClock.now_ms().ok().filter(|at|
+            *at>=self.last&&*at>=host&&*at-host<=1000&&*at<self.deadline));
+        match sampled{Some(at)=>{self.last=at;Some(at)},None=>{self.blocked=true;None}}
+    }
+    fn approve(&mut self,r:&Request,description:&str,deadline:u64)->std::result::Result<Approval,connector_session::Error>{
+        self.current().ok_or(connector_session::Error::Expired)?;
+        let deadline=deadline.min(self.deadline);
+        let a=self.host.approve(r,description,deadline)?;
+        self.current().ok_or(connector_session::Error::Expired)?;
+        if a.expires_ms()>deadline{return Err(connector_session::Error::Denied);}Ok(a)
+    }
+    fn open_authorization(&mut self,url:&str)->std::result::Result<(),connector_session::Error>{
+        self.current().ok_or(connector_session::Error::Expired)?;
+        self.host.open_authorization(url)?;
+        self.current().ok_or(connector_session::Error::Expired)?;Ok(())
+    }
+}
+/// Completed login, discovery and F01 publication, not yet executable.
+pub struct Connected{
+    pub key:ConnectorAccountKey,pub catalog_key:ai_persistence::CatalogKey,
+    pub record:Record,pub target:Target,pub discovery:Discovery,pub catalog:ReviewedCatalog,
+}
+impl ProductCredentials{
+    /// The host reviews exact tool specs (including output disclosure)
+    /// after actual tools/list, then separate vault and publication reviews.
+    /// No credentials or raw response are returned to a model.
+    pub async fn login_and_discover_connector<H,C,F,R>(&mut self,l:Login<'_>,
+        manager:&mut ConnectorManager,book:&mut Book,remote:&RemotePolicy,policy:&Policy,
+        approval:Approval,host:&mut H,mut cancel:F,review_tools:R,limits:CasPhysicalLimits,
+    )->Result<Connected>
+    where H:Host,C:Future<Output=()>,F:FnMut()->C,
+        R:FnOnce(&Target,&Discovery,u64)->Result<Vec<ReviewedToolSpec>>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
+        let b=l.binding;let first=now(1,l.deadline)?;
+        if l.deadline-first>300_000||l.deadline>approval.expires_ms()||manager.scope()!=&b.scope
+            ||l.scopes.len()>64||l.scopes.iter().any(|s|s=="offline_access"){return Err(Error::Denied);}
+        let (entry,policies)={
+            let (db,broker)=self.ready_parts().map_err(Error::Product)?;
+            context(db.as_ref(),uid,broker,&l,first).await?
+        };
+        let request=l.request();
+        ai_tool_broker::installation_journal::require_review(&request,policy,approval,now(first,l.deadline)?)
+            .map_err(|_|Error::Denied)?;
+        book.preflight_login(manager,b,now(first,l.deadline)?,true).map_err(|_|Error::Denied)?;
+        let mut host=Fenced{host,last:first,deadline:l.deadline,
+            until:tokio::time::Instant::now()+std::time::Duration::from_millis(l.deadline-first),blocked:false};
+        let result=async{
+            let metadata=connector_session::discover_oauth_metadata(manager,b,&entry,
+                DiscoverySelection{issuer:l.issuer,client_id:l.client_id,scopes:l.scopes.clone()},
+                remote,policy,l.deadline,&mut host,true,&mut cancel).await.map_err(Error::Protocol)?;
+            let view=connector_session::connect(manager,book,&entry,b,metadata,remote,policy,l.deadline,
+                &mut host,true,&mut cancel).await.map_err(Error::Protocol)?;
+            let at=host.current().ok_or(Error::Expired)?;
+            let live=book.broker_login_ready(manager,b,at).map_err(|_|Error::Denied)?;
+            if live!=view{return Err(Error::Reconcile);}
+            let target=Target{scope:b.scope.clone(),binding:connectors::Binding{
+                key:connectors::AccountKey{connector:b.connector.clone(),account:b.account.clone()},
+                manifest_sha256:b.manifest,target_sha256:l.target_hash,environment:environment(l.environment),
+                policy_revision:b.policy_revision},account_epoch:b.account_epoch,
+                endpoint:entry.endpoint.clone().ok_or(Error::Denied)?,
+                authorization:view.authorization.ok_or(Error::Denied)?,
+                manifest:Manifest{connector:b.connector.clone(),version:entry.key.version.clone(),
+                    manifest_sha256:b.manifest,transport:Transport::RemoteHttp}};
+            let snapshot=connector_session::discover(manager,book,b,&target,remote,policy,l.deadline,
+                &mut host,true,&mut cancel).await.map_err(Error::Protocol)?;
+            let discovery=Discovery::Stateless(snapshot);
+            let at=host.current().ok_or(Error::Expired)?;
+            let specs=review_tools(&target,&discovery,at)?;
+            let at=host.current().ok_or(Error::Expired)?;
+            let catalog=discovery.review(Session{binding:target.binding.clone(),incarnation:fresh()?,
+                protocol_revision:discovery.version().to_owned()},&target,specs,at).map_err(|_|Error::Denied)?;
+            {
+                let (db,broker)=self.ready_parts().map_err(Error::Product)?;
+                if context(db.as_ref(),uid,broker,&l,at).await?!=(entry.clone(),policies){return Err(Error::Reconcile);}
+            }
+            let at=host.current().ok_or(Error::Expired)?;
+            let expires=view.expires_ms.ok_or(Error::Denied)?;
+            let slot=Slot{locator:fresh()?,generation:1,account:account(b)?,purpose:Purpose::Connector,expires_ms:expires};
+            let deadline=l.deadline.min(expires).min(discovery.snapshot().expires_ms()).min(at.saturating_add(60_000));
+            let adoption=connector_oauth_adoption::review(l.installation_scope,l.session,b,&view,&slot,l.environment,deadline)
+                .map_err(Error::Adoption)?;
+            let approval=host.approve(&adoption,"Store this reviewed OAuth account in the local credential vault",deadline)
+                .map_err(Error::Protocol)?;
+            let (key,record)=self.adopt_connector_oauth(l.installation_scope,l.session,b,manager,book,slot,
+                l.environment,policy,approval,deadline,limits).await.map_err(Error::Adoption)?;
+            let at=host.current().ok_or(Error::Reconcile)?;
+            let deadline=deadline.min(at.saturating_add(60_000));
+            let request=super::connector_discovery_review(l.installation_scope,l.session,&key,&record,l.environment,
+                0,&discovery,&catalog,deadline);
+            let approval=host.approve(&request,"Publish reviewed tool schemas with every exposure Off",deadline)
+                .map_err(Error::Protocol)?;
+            let catalog_key=self.seal_connector_discovery(l.installation_scope,l.session,&key,&record,l.environment,0,
+                &target,&discovery,&catalog,policy,approval,deadline,limits).await.map_err(Error::Product)?;
+            Ok(Connected{key,catalog_key,record,target,discovery,catalog})
+        }.await;
+        if result.is_err(){
+            // Never reopen a browser or repeat a token exchange after uncertainty.
+            // If still in Book, wipe the token and retire the epoch.
+            let _=book.abandon_broker_login(manager,b);
+            let _=manager.disconnect(&connectors::AccountKey{connector:b.connector.clone(),account:b.account.clone()});
+        }
+        result
+    }
+}
