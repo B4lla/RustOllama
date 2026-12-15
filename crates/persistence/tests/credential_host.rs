@@ -138,3 +138,30 @@ async fn unbound_or_wrong_linux_principal_never_attaches() {
         db.close().await;
     }
 }
+
+struct FailedClock;
+impl host::Clock for FailedClock {
+    fn now_ms(&self) -> Result<u64, host::Error> {
+        Err(host::Error::Clock)
+    }
+}
+
+#[tokio::test]
+async fn shutdown_clock_failure_closes_live_admission_under_original_lease() {
+    let dir = private_dir();
+    let db = Instance::initialize(dir.path()).await.unwrap();
+    db.bind_local_owner(uid(), &OwnerId::parse("credential-owner").unwrap())
+        .await.unwrap();
+    let (db, config) = db.attach_credential_host([42; 32], Arc::new(Anchor::default()))
+        .await.unwrap();
+    let startup::Started::Suspended(mut service) = config
+        .provision(&Clock(1), true, || Ok(NoSecrets)).await.unwrap()
+    else { panic!("unexpected recovery"); };
+    service.set_available(2, true, true).await.unwrap();
+    assert!(service.available());
+    assert!(matches!(service.suspend_registered(&FailedClock).await, Err(host::Error::Clock)));
+    assert!(!service.available());
+    assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::Busy)));
+    drop(service);
+    Arc::try_unwrap(db).ok().unwrap().close().await;
+}
