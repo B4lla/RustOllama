@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+mcp-stdio-lab = []
+
 [dependencies]
 ai-domain = { path = "../domain" }
 sha2.workspace = true

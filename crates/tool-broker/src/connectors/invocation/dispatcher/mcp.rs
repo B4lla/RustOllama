@@ -6,6 +6,8 @@ pub use output::{FieldKind, FieldRule};
 mod output;
 pub mod router;
 pub mod service;
+#[cfg(feature = "mcp-stdio-lab")]
+pub mod stdio;
 use crate::{connectors::Binding, toolset::ToolKey};
 use crate::connectors::invocation::{MAX_OUTPUT_BYTES, Outcome};
 use ai_domain::EvidenceId;
@@ -186,6 +188,7 @@ pub struct ReviewedToolSpec {
 /// manifest. Input schema bytes are shared with F10 without normalization.
 pub struct ReviewedCatalog {
     session: Session,
+    transport_kind: crate::connectors::Transport,
     descriptors: Vec<crate::toolset::ToolDescriptor>,
     inputs: BTreeMap<ToolKey, String>,
     tools: Vec<Tool>,
@@ -230,9 +233,10 @@ impl ReviewedCatalog {
             tools.push(Tool { key, schema_sha256: digest, output_schema: spec.output_schema,
                 consumer_fields: spec.consumer_fields });
         }
-        Ok(Self { session, descriptors, inputs, tools })
+        Ok(Self { session, transport_kind: manifest.transport, descriptors, inputs, tools })
     }
     pub fn session(&self) -> &Session { &self.session }
+    pub fn transport_kind(&self) -> crate::connectors::Transport { self.transport_kind }
     pub fn descriptors(&self) -> &[crate::toolset::ToolDescriptor] { &self.descriptors }
     /// Host must still filter grants and use a registry handle to expose bytes.
     pub fn input_schema(&self, key: &ToolKey) -> Option<&str> {
