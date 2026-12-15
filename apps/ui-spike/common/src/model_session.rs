@@ -32,6 +32,7 @@ impl Model {
         self.session_status = if self.studio.any_dirty() { Text::StudioCheckpointBlocked }
             else if self.composer.has_draft() { Text::ComposeSessionBlocked }
             else if self.workspace_view.dirty_state().1 || self.workspace_view.mutation_in_flight() { Text::WorkspaceSessionBlocked }
+            else if self.service_review.database_write_in_flight()||self.git_capture.mutation_in_flight(){Text::SessionBusy}
             else if self.tabs().iter().any(|tab| tab.dirty) { Text::SessionDirty }
             else if self.display.loading || self.display.error.is_some()
                 || self.split_page.as_ref().is_some_and(|p| p.loading || p.error.is_some()) { Text::SessionBusy }
