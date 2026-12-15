@@ -30,18 +30,16 @@ impl Review{
 /// separate from curated/Registry providers. Unknown publisher/license are
 /// explicit labels, not asserted provenance. Version changes are explicit.
 pub fn draft_entry(d:&Draft)->Result<Entry,Error>{
-    if d.id.len()>96||!part(&d.id)||!part(&d.version)||!super::url(&d.endpoint)
+    if d.id.len()>96||!part(&d.id)||d.id.contains('.')||!part(&d.version)||!super::url(&d.endpoint)
         ||!d.endpoint.strip_prefix("https://").is_some_and(|s|s.contains('/')){
         return Err(Error::Invalid);
     }
     let id=format!("custom-{}",d.id);
-    let mut h=Sha256::new();h.update(b"f17-custom-remote-manifest-v1");
-    for s in [&id,&d.version,&d.endpoint]{field(&mut h,s.as_bytes());}
     let entry=Entry{key:Key{id,version:d.version.clone()},publisher:"Unknown (manual endpoint)".into(),
         license:"Unknown".into(),source:Origin::Imported,homepage:None,endpoint:Some(d.endpoint.clone()),
         channel:Channel::RemoteHttp,risk:Risk::Unknown,protocol:"mcp".into(),artifact_sha256:None,
-        manifest_sha256:h.finalize().into(),capabilities:Vec::new()};
-    entry_digest(&entry)?;Ok(entry)
+        manifest_sha256:[0;32],capabilities:Vec::new()};
+    super::remote_manifest::seal(entry)
 }
 impl Catalog{
     /// Separate Ask review for configuring the exact endpoint. This is

@@ -198,6 +198,16 @@ impl Snapshot{
         }
         Ok(entries)
     }
+    /// Build the exact durable manifest before the operator reviews it.
+    /// A candidate is inert and conveys no publisher trust.
+    pub fn remote_candidate(&self,scope:&Scope,key:&Key,endpoint:&str,publisher:&str,license:&str,now:u64)->Result<catalog::Entry,Error>{
+        self.check(scope,now)?;
+        let d=self.records.get(key).ok_or(Error::Invalid)?;
+        if d.status!=Status::Active||d.remote.as_deref()!=Some(endpoint){return Err(Error::Denied);}
+        catalog::remote_manifest::seal(catalog::Entry{key:catalog::Key{id:d.connector_id(),version:key.version.clone()},publisher:publisher.into(),
+            license:license.into(),source:catalog::Origin::Registry,homepage:None,endpoint:Some(endpoint.into()),channel:catalog::Channel::RemoteHttp,
+            risk:catalog::Risk::Unknown,protocol:"mcp".into(),artifact_sha256:None,manifest_sha256:[0;32],capabilities:Vec::new()}).map_err(Error::Catalog)
+    }
     /// A listing does not prove endpoint ownership, license or safe tools.
     /// Host must separately verify publisher/endpoint and supply license,
     /// reviewed exact manifest and evidence. No automatic trust promotion.
@@ -206,9 +216,8 @@ impl Snapshot{
         let d=self.records.get(key).ok_or(Error::Invalid)?;
         if d.status!=Status::Active||d.digest!=review.discovery||d.remote.as_deref()!=Some(review.endpoint)
             ||!review.confirmed||review.evidence==[0;32]||review.manifest==[0;32]{return Err(Error::Denied);}
-        let entry=catalog::Entry{key:catalog::Key{id:d.connector_id(),version:key.version.clone()},publisher:review.publisher.into(),
-            license:review.license.into(),source:catalog::Origin::Registry,homepage:None,endpoint:Some(review.endpoint.into()),channel:catalog::Channel::RemoteHttp,
-            risk:catalog::Risk::Unknown,protocol:"mcp".into(),artifact_sha256:None,manifest_sha256:review.manifest,capabilities:Vec::new()};
+        let entry=self.remote_candidate(scope,key,review.endpoint,review.publisher,review.license,now)?;
+        if entry.manifest_sha256!=review.manifest{return Err(Error::Denied);}
         let digest=catalog::entry_digest(&entry).map_err(Error::Catalog)?;
         Ok(ReviewedRemote{snapshot:self.digest,entry,digest,evidence:review.evidence})
     }

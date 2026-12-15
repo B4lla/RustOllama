@@ -100,6 +100,11 @@ pub async fn change_remote(
     if change.entry().is_some_and(|e| e.channel != catalog::Channel::RemoteHttp) {
         return Err(Error::Denied);
     }
+    // Durable remote installs require an actual content-addressed manifest.
+    // Legacy logical digests must be explicitly re-reviewed, never rewritten.
+    if let Some(entry) = change.entry() {
+        catalog::remote_manifest::bytes(entry).map_err(Error::Catalog)?;
+    }
     let prepared = authority.prepare(scope, &change).await?;
     let now = time.now(authority, scope, effective.revision)?;
     let plan = Plan::prepare(scope, &change, prepared.head, prepared.rollback,
@@ -321,4 +326,64 @@ pub async fn read_remote_f01(
         if snapshot != current { return Err(Error::ReconciliationRequired); }
         Ok(result)
     }).await.map_err(|_| Error::Expired)?
+}
+
+
+/// Narrow bridge to the authenticated host's physical CAS reader and review
+/// journal. The CAS reader must enforce owner/UID/scope, exact artifact ref,
+/// and a bounded read. No paths or credentials come from the connector.
+#[allow(async_fn_in_trait)]
+pub trait ManifestHost {
+    fn current(&mut self, scope: &Scope, settings_revision: u64) -> Option<u64>;
+    async fn read_artifact(
+        &mut self, scope: &Scope, uid: u32, manifest_ref: &str,
+        hash: [u8; 32], max_bytes: usize,
+    ) -> Result<Vec<u8>, Error>;
+    /// Check the exact durable review against identity, digest, manifest,
+    /// permission digest, revision and time. No cached publisher claim.
+    async fn verify_review(
+        &mut self, scope: &Scope, installation: &str,
+        record: &ai_persistence::remote_installation::ReviewedRevision,
+        entry_digest: [u8; 32],
+    ) -> Result<(), Error>;
+}
+
+pub struct VerifiedInventory<'a, H> {
+    uid: u32,
+    host: &'a mut H,
+}
+
+impl<H: ManifestHost> InventoryAuthority for VerifiedInventory<'_, H> {
+    fn current(&mut self, scope: &Scope, settings_revision: u64) -> Option<u64> {
+        self.host.current(scope, settings_revision)
+    }
+    async fn verified_entry(
+        &mut self, scope: &Scope, installation: &str,
+        record: &ai_persistence::remote_installation::ReviewedRevision,
+    ) -> Result<catalog::Entry, Error> {
+        let raw = self.host.read_artifact(scope, self.uid, &record.manifest_ref,
+            record.revision.manifest_hash, catalog::remote_manifest::MAX_BYTES).await?;
+        let entry = catalog::remote_manifest::decode(&raw, record.revision.manifest_hash)
+            .map_err(Error::Catalog)?;
+        let installed = installed_from_entry(installation, record, &entry)?;
+        self.host.verify_review(scope, installation, record, installed.digest).await?;
+        Ok(entry)
+    }
+}
+
+/// Direct recovery consumer for the daemon, using the F01 transaction
+/// adapter and canonical manifest verifier rather than the cache. The
+/// authenticated host must hold the installation fence until projection.
+pub async fn restore_f01(
+    db: &ai_persistence::Instance, uid: u32, catalog: &mut Catalog,
+    manager: &mut ConnectorManager, scope: &Scope, expected: u64,
+    effective: &Effective, deadline: u64, host: &mut impl ManifestHost,
+) -> Result<u64, Error> {
+    if manager.scope() != scope { return Err(Error::Denied); }
+    let mut verifier = VerifiedInventory { uid, host };
+    let records = read_remote_f01(db, uid, scope, effective.revision, deadline, &mut verifier).await?;
+    let now = verifier.current(scope, effective.revision)
+        .filter(|n| *n > 0 && *n < deadline).ok_or(Error::Expired)?;
+    catalog.restore_remote_installations(scope, expected, manager, records, now, true)
+        .map_err(Error::Catalog)
 }

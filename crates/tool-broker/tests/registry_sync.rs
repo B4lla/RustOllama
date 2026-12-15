@@ -42,7 +42,9 @@ fn explicit_promotion_then_deprecation_withdraws_catalog_version(){
     let s=scope();let mut x=session(&s);let p=x.next_request(&s,2).unwrap();
     x.accept(&s,p,&page(vec![row("com.example/weather","1","active","https://example.com/mcp")],None),3,true).unwrap();
     let snapshot=x.finish(&s,4,100).unwrap();let d=snapshot.records(&s).unwrap().next().unwrap();
-    let review=snapshot.review_remote(&s,&d.key,r::RemoteReview{discovery:d.digest,endpoint:"https://example.com/mcp",publisher:"Fixture",license:"Apache-2.0",manifest:[2;32],evidence:[3;32],confirmed:true},5).unwrap();
+    let candidate=snapshot.remote_candidate(&s,&d.key,"https://example.com/mcp","Fixture","Apache-2.0",5).unwrap();
+    assert!(snapshot.review_remote(&s,&d.key,r::RemoteReview{discovery:d.digest,endpoint:"https://example.com/mcp",publisher:"Fixture",license:"Apache-2.0",manifest:[2;32],evidence:[3;32],confirmed:true},5).is_err());
+    let review=snapshot.review_remote(&s,&d.key,r::RemoteReview{discovery:d.digest,endpoint:"https://example.com/mcp",publisher:"Fixture",license:"Apache-2.0",manifest:candidate.manifest_sha256,evidence:[3;32],confirmed:true},5).unwrap();
     let mut c=m::Catalog::new(s.clone(),[4;32]).unwrap();let mut manager=ConnectorManager::new(s.clone(),[5;32]).unwrap();
     let rev=c.reconcile_registry(&s,0,&snapshot,vec![review],&mut manager,5).unwrap();
     let p=c.page(&s,rev,&Default::default(),None,10,6).unwrap();assert_eq!(p.cards.len(),1);assert_eq!(p.cards[0].trust,m::Trust::PublisherReviewed);

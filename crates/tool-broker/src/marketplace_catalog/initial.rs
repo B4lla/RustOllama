@@ -1,8 +1,7 @@
 //! Documented provider setup hints, separate from publisher evidence.
 //! No authentication, license inference, grants, client registration or
 //! provider availability claim. Never convert these hints into live trust.
-use super::{Entry,Key,Origin,Channel,Risk,Hash,Error,entry_digest,field};
-use sha2::{Digest,Sha256};
+use super::{Entry,Key,Origin,Channel,Risk,Hash,Error,entry_digest};
 use serde::Serialize;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
@@ -43,14 +42,11 @@ pub fn profile(id:&str)->Option<&'static Profile>{PROFILES.iter().find(|p|p.id==
 /// The profile's blocker cannot be cleared by creating this draft.
 pub fn draft(id:&str)->Result<Entry,Error>{
     let p=profile(id).ok_or(Error::Missing)?;
-    let mut h=Sha256::new();h.update(b"f17-initial-provider-config-v1");
-    for s in [p.id,p.name,p.endpoint,p.documentation,p.setup,p.native_setup_blocker.unwrap_or("")]{field(&mut h,s.as_bytes());}
-    h.update([u8::from(p.durable_broker_route)]);
-    let entry=Entry{key:Key{id:p.id.into(),version:"config-v1".into()},publisher:p.name.into(),
+    let entry=Entry{key:Key{id:p.id.into(),version:"config-v2".into()},publisher:p.name.into(),
         license:"Unknown".into(),source:Origin::Curated,homepage:Some(p.documentation.into()),
         endpoint:Some(p.endpoint.into()),channel:Channel::RemoteHttp,risk:Risk::Unknown,
-        protocol:"mcp".into(),artifact_sha256:None,manifest_sha256:h.finalize().into(),capabilities:Vec::new()};
-    entry_digest(&entry)?;Ok(entry)
+        protocol:"mcp".into(),artifact_sha256:None,manifest_sha256:[0;32],capabilities:Vec::new()};
+    super::remote_manifest::seal(entry)
 }
 /// Check that a reviewed installed entry has the exact seed resource and
 /// configuration digest, before handing it to provider-specific setup.
