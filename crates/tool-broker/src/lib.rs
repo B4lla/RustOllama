@@ -1,5 +1,6 @@
 //! F05 lab: pure authorization decisions. Not an authenticated service or OS sandbox.
 pub mod toolset;
+pub mod schema;
 pub mod connectors;
 pub mod marketplace_catalog;
 pub mod registry_sync;
