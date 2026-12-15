@@ -508,7 +508,7 @@ impl<B: OsStore> Runtime<B> {
         self.principal().await?;
         if selection.scope.owner!=self.owner||segment.thread.binding().selection().scope!=selection.scope
             ||segment.thread.binding().selection().account!=selection.snapshot.key
-            ||self.book.view(&selection.scope).is_none_or(|v|v.current!=*segment||v.awaiting_context||v.awaiting_checkpoint)
+            ||self.book.view(&selection.scope).is_none_or(|v|!v.current.same_checkpoint(segment)||v.awaiting_context||v.awaiting_checkpoint)
             ||!self.db.provider_chat_admissible(self.local.storage(),&self.owner,session,
                 &selection.scope.conversation,&selection.scope.workspace,selection.scope.project.as_ref(),
                 &selection.run).await?{
@@ -630,7 +630,9 @@ impl<B: OsStore> Runtime<B> {
             return Err(Error::RecoveryRequired);
         }
         let staged=match self.book.view(&selection.scope) {
-            Some(view) if view.current == intent.request.segment && !view.awaiting_context && !view.awaiting_checkpoint => None,
+            Some(view) if !view.awaiting_context && !view.awaiting_checkpoint
+                && (view.current==intent.request.segment
+                    ||(checkpoint.is_some()&&view.current.same_checkpoint(&intent.request.segment))) => None,
             Some(_) => return Err(Error::RecoveryRequired),
             None => {
                 if checkpoint.is_some(){return Err(Error::RecoveryRequired);}

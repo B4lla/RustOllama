@@ -20,6 +20,17 @@ pub struct Segment{
     pub thread:ThreadBinding,pub workspace_revision:Digest,pub policy_revision:Digest,
     pub history:Digest,pub generation:u64,
 }
+impl Segment {
+    /// Compare logical checkpoint identity without the expiring binding.
+    /// This does not authorize renewal or a model/account/policy change.
+    pub fn same_checkpoint(&self,next:&Self)->bool{
+        self.thread.id()==next.thread.id()&&self.thread.origin()==next.thread.origin()
+            &&self.thread.binding().selection()==next.thread.binding().selection()
+            &&self.thread.binding().billing()==next.thread.binding().billing()
+            &&self.workspace_revision==next.workspace_revision&&self.policy_revision==next.policy_revision
+            &&self.history==next.history&&self.generation==next.generation
+    }
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Kind{Switch,Fork,Move}
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -234,6 +245,38 @@ impl Book{
         Self { epoch: self.epoch, now: self.now, chats: self.chats.clone(),
             segments: self.segments.clone(), pending: self.pending.clone(), native: self.native.clone(),
             runs: self.runs.clone(), evidence: self.evidence.clone(), completed: self.completed.clone() }
+    }
+    /// Refresh the expiring binding of an already checkpointed Codex chat
+    /// on the staged Book and Pool only. The caller first checks the
+    /// independently anchored checkpoint; normal admission then consumes
+    /// the distinct fresh resume evidence and verifies the new binding.
+    /// Never change an active worker or erase retired effect history.
+    pub(crate) fn refresh_checkpoint_binding(&mut self,p:&mut Pool,now:u64,
+        next:&Segment,native:&NativeRef,account:&AccountSnapshot,negotiated:&Negotiated)->Result<(),Error>{
+        self.clock(p,now)?;
+        let scope=Self::scope(next);
+        let id=next.thread.id().as_str();
+        let old=self.chats.get(&key(scope)).ok_or(Error::Stale)?.current.clone();
+        if !old.same_checkpoint(next)||next.thread.binding().billing()!=Billing::Subscription
+            ||next.thread.binding().selection().account.provider.as_str()!="codex"
+            ||next.thread.binding().capabilities().resume!=Support::Supported
+            ||!Self::quiet(p,scope)||self.pending.contains_key(id)||self.runs.contains_key(id)
+            ||self.native.get(id)!=Some(native)||native.history!=next.history
+            ||self.segments.get(id)!=Some(&old)
+            ||p.threads.get(id).is_some_and(|prior|prior!=&old.thread)
+            ||p.workers.values().any(|w|w.thread.id()==next.thread.id()
+                ||w.thread.binding().selection().account==next.thread.binding().selection().account)
+            ||p.retired.values().any(|r|r.reconciliation.is_none()
+                &&(r.thread.id()==next.thread.id()||r.account==next.thread.binding().selection().account)){
+            return Err(Error::Denied);
+        }
+        next.thread.binding().revalidate(account,negotiated,now).map_err(|_|Error::Stale)?;
+        // Keep the old retired workers and run IDs untouched. Only the
+        // latest logical binding changes; historical worker evidence remains.
+        if p.threads.contains_key(id){p.threads.insert(id.into(),next.thread.clone());}
+        self.segments.insert(id.into(),next.clone());
+        self.chats.get_mut(&key(scope)).ok_or(Error::Stale)?.current=next.clone();
+        Ok(())
     }
     /// Admission uses the existing Pool and requires explicit exact native
     /// ownership/checkpoint review before reopening a known native thread.

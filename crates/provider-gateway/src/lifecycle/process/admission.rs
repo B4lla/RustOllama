@@ -128,7 +128,7 @@ fn reserve_inner(pool: &mut Pool, book: &mut Book, journal: &mut Journal,
     permit: Option<crate::credential_broker::native_adapter::CodexPermit>,
 ) -> Result<Reservation, Failure> {
     pool.advance(now).map_err(Error::from)?;
-    journal.require_published(store)?;
+    let published=journal.require_published(store)?;
     let binding = segment.thread.binding();
     if access.surface != Surface::CodexAppServer || &access.binding != binding
         || binding.selection().account != selection.snapshot.key
@@ -145,6 +145,23 @@ fn reserve_inner(pool: &mut Pool, book: &mut Book, journal: &mut Journal,
     let previous = resume.as_ref().map(|r| r.native.checkpoint);
     let mut next_pool = pool.stage();
     let mut next_book = book.stage();
+    // Fresh negotiation expiry is not a change of conversation. Rebind
+    // only a matching durable checkpoint, and publish staged state only
+    // after the normal independent authority and journal acquisition.
+    if next_book.view(&selection.scope).is_some_and(|v|v.current!=segment){
+        let reviewed=resume.as_ref().ok_or(Error::Review)?;
+        let saved=journal.checkpoint_view(published,&selection.snapshot.key,segment.thread.id())?
+            .ok_or(Error::Review)?;
+        if reviewed.segment!=segment||saved.native!=reviewed.native.native
+            ||saved.checkpoint!=reviewed.native.checkpoint||saved.history!=segment.history
+            ||saved.workspace_revision!=segment.workspace_revision||saved.policy_revision!=segment.policy_revision
+            ||saved.segment_generation!=segment.generation||saved.profile_generation!=selection.generation
+            ||saved.profile!=selection.profile||saved.identity!=selection.identity||saved.release!=selection.release{
+            return Err(Error::Review.into());
+        }
+        next_book.refresh_checkpoint_binding(&mut next_pool,now,&segment,&reviewed.native,
+            &selection.snapshot,&negotiated).map_err(Error::from)?;
+    }
     let admission = next_book.admit(&mut next_pool, now, &segment, selection.run.clone(),
         access.clone(), &selection.snapshot, &negotiated, resume, true).map_err(Error::from)?;
     let Admission::Start(start) = admission else { return Err(Failure::ReuseRequired); };

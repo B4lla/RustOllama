@@ -111,6 +111,9 @@ pub struct ProfileReview{
     pub zero_additional_api_cost:bool,
 }
 pub struct Selection{
+    /// Fresh binding for this exact logical segment. Use this in Request,
+    /// not the expired segment returned by a preceding turn.
+    pub segment:ai_provider_gateway::lifecycle::sessions::Segment,
     pub selection:ai_provider_gateway::codex::profile_journal::SelectionReview,
     pub access:ai_provider_gateway::lifecycle::AccessReview,
     pub negotiated:ai_provider_gateway::Negotiated,
@@ -123,7 +126,13 @@ pub(crate) fn selection(review:ProfileReview,view:&ai_provider_gateway::codex::p
     ->Result<Selection,Error>{
     use ai_provider_gateway::{AccountState,codex::profile_journal::{SelectionReview,Status},
         lifecycle::{AccessReview,Surface}};
-    let binding=segment.thread.binding();
+    let mut refreshed=segment.clone();
+    let binding=ai_provider_gateway::Binding::admit(segment.thread.binding().selection().clone(),
+        &review.snapshot,&review.negotiated,now).map_err(|_|Error::Review)?;
+    refreshed.thread=ai_provider_gateway::ThreadBinding::new(segment.thread.id().clone(),binding,
+        segment.thread.origin().clone()).map_err(|_|Error::Review)?;
+    if !segment.same_checkpoint(&refreshed){return Err(Error::Review);}
+    let binding=refreshed.thread.binding();
     let expires=review.expires_ms.min(review.snapshot.valid_until_ms).min(review.negotiated.valid_until_ms);
     if view.status!=Status::Ready||view.held||view.generation==0
         ||view.identity!=Some(review.identity)||view.profile!=review.profile
@@ -145,5 +154,5 @@ pub(crate) fn selection(review:ProfileReview,view:&ai_provider_gateway::codex::p
     let access=AccessReview{binding:binding.clone(),surface:Surface::CodexAppServer,release:view.release,
         profile_root:view.profile,native_identity:review.identity,policy_revision:view.policy,
         evidence:review.access_evidence,reviewed_at_ms:review.observed_ms,expires_at_ms:expires,distribution_authorized:true};
-    Ok(Selection{selection,access,negotiated:review.negotiated})
+    Ok(Selection{segment:refreshed,selection,access,negotiated:review.negotiated})
 }
