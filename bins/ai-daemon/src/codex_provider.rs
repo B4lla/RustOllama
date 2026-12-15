@@ -1234,13 +1234,32 @@ async fn retained_binding_inner(
     db:&Instance,uid:u32,expected:&ExpectedBinding,route:&RetainedRoute,
     maintenance:&RunId,now:u64,admitted:bool,
 )->Result<(),Error>{
+    let scope=retained_owner_binding(db,uid,expected,route,now).await?;
+    if maintenance==&expected.run
+        ||route.retention.segment.thread.binding().capabilities().compaction!=ai_domain::Support::Supported{
+        return Err(Error::Binding);
+    }
+    let link=db.run_session(uid,maintenance).await?;
+    if admitted{
+        let link=link.ok_or(Error::Scope)?;
+        if link.session!=expected.session||link.conversation!=scope.conversation
+            ||link.project.as_ref().is_none_or(|p|p.workspace!=scope.workspace||p.project!=scope.project){
+            return Err(Error::Scope);
+        }
+    }else if link.is_some(){return Err(Error::Binding);}
+    Ok(())
+}
+/// Shared canonical check for the exact retained native owner, independent
+/// of whether compaction is supported or an offer is present.
+async fn retained_owner_binding(
+    db:&Instance,uid:u32,expected:&ExpectedBinding,route:&RetainedRoute,now:u64,
+)->Result<ai_persistence::BrowserSessionScope,Error>{
     let scope = db
         .browser_session_scope(uid, &expected.session)
         .await?
         .ok_or(Error::Scope)?;
     let selection = route.retention.segment.thread.binding().selection();
     if route.retention.previous.run != expected.run
-        || maintenance == &expected.run
         || selection.scope.owner != scope.owner
         || selection.scope.workspace != scope.workspace
         || selection.scope.project.as_ref() != Some(&scope.project)
@@ -1253,31 +1272,13 @@ async fn retained_binding_inner(
         || route.mapping.profile != expected.profile_root
         || route.negotiated.revision != expected.negotiation
         || route.account.billing != pg::Billing::Subscription
-        || route
-            .retention
-            .segment
-            .thread
-            .binding()
-            .capabilities()
-            .compaction
-            != ai_domain::Support::Supported
     {
         return Err(Error::Binding);
     }
-    if !admitted && db.run_session(uid,maintenance).await?.is_some(){
-        return Err(Error::Binding);
-    }
-    for id in std::iter::once(&expected.run).chain(admitted.then_some(maintenance)) {
-        let link = db.run_session(uid, id).await?.ok_or(Error::Scope)?;
-        if link.session != expected.session
-            || link.conversation != scope.conversation
-            || link
-                .project
-                .as_ref()
-                .is_none_or(|p| p.workspace != scope.workspace || p.project != scope.project)
-        {
-            return Err(Error::Scope);
-        }
+    let link=db.run_session(uid,&expected.run).await?.ok_or(Error::Scope)?;
+    if link.session!=expected.session||link.conversation!=scope.conversation
+        ||link.project.as_ref().is_none_or(|p|p.workspace!=scope.workspace||p.project!=scope.project){
+        return Err(Error::Scope);
     }
     let saved = db
         .inspect_provider_session(uid, &expected.session, now)
@@ -1317,7 +1318,7 @@ async fn retained_binding_inner(
     ) {
         return Err(Error::Binding);
     }
-    Ok(())
+    Ok(scope)
 }
 /// Prepare a confirmed maintenance operation for an already registered
 /// separate F01 run. No context occupancy is inferred from cumulative tokens.
