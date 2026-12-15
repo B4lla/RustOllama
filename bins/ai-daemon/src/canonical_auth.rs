@@ -215,6 +215,30 @@ async fn match_codex(
     .await?
     .ok_or(Error::Mismatch)
 }
+/// Verify the exact selected native generation against the latest live F01
+/// epoch. Historical, replaced or non-subscription records cannot be used.
+pub async fn review_codex_epoch(
+    db: &Instance,
+    journal: &Journal,
+    store: &mut impl AnchorStore,
+    selection: &SelectionReview,
+    epoch: &ProviderAccountKey,
+    now: u64,
+) -> Result<()> {
+    let v = codex_review(journal, store, selection, now)?;
+    let key = &selection.snapshot.key;
+    let uid = scope(db, key, &selection.scope).await?;
+    let record = match_codex(db, uid, key, epoch, &v, v.generation).await?;
+    if record.revoked_ms.is_some()
+        || record.bound_ms > now
+        || record.billing != ai_persistence::BillingKind::Subscription
+        || !db.is_latest_provider_epoch(uid, epoch).await?
+    {
+        return Err(Error::Mismatch);
+    }
+    Ok(())
+}
+
 /// Restore the existing checkpoint through the native journal's exact
 /// restore gate. No new native process, thread, account or grant is created.
 pub async fn reconnect_codex(
@@ -233,10 +257,8 @@ pub async fn reconnect_codex(
     let v = codex_review(journal, store, selection, now)?;
     let key = &selection.snapshot.key;
     let uid = scope(db, key, &selection.scope).await?;
-    let account = match_codex(db, uid, key, review.account, &v, v.generation).await?;
-    if account.revoked_ms.is_some()
-        || account.bound_ms > now
-        || review.profile != &selection.snapshot
+    review_codex_epoch(db, journal, store, selection, review.account, now).await?;
+    if review.profile != &selection.snapshot
         || &segment.thread != review.thread
         || checkpoint.generation != v.generation
     {
