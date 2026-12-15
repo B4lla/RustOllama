@@ -385,8 +385,26 @@ impl<'a> HostedRuntime<'a> {
         policy:&ai_tool_broker::Policy,
         resolve_destination:impl FnOnce(&TextRoute)->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
         check_acl:impl FnMut(&TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)->Result<(bool,bool),ai_context_engine::attachment_export::codex::Error>,
-        terminal:&mut crate::provider_auth_launcher::Terminal,mut clock:impl FnMut()->u64,
+        terminal:&mut crate::provider_auth_launcher::Terminal,clock:impl FnMut()->u64,
     )->Result<AttachmentTick,HostError>{
+        self.drive_attachments_terminal_guarded(db,run,decoder,registry,current,policy,
+            resolve_destination,check_acl,terminal,clock,async ||Ok(())).await
+    }
+    /// Product callers keep their credential broker live throughout the
+    /// human review, including the final observation before native I/O.
+    #[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_attachments_terminal_guarded<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&mut Decoder,
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        current:&[ai_context_engine::attachment_export::codex::Attachment<'_,'_>],
+        policy:&ai_tool_broker::Policy,
+        resolve_destination:impl FnOnce(&TextRoute)->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        check_acl:impl FnMut(&TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)->Result<(bool,bool),ai_context_engine::attachment_export::codex::Error>,
+        terminal:&mut crate::provider_auth_launcher::Terminal,mut clock:impl FnMut()->u64,
+        mut gate:impl std::ops::AsyncFnMut()->Result<(),HostError>,
+    )->Result<AttachmentTick,HostError>{
+        if let Err(e)=gate().await{self.seal();return Err(e);}
         let mut tick=AttachmentTick{handled:false,evidence:Vec::new(),ticket:None};
         self.observe_attachments(db,run,decoder,&mut tick,&mut clock).await?;
         let Some(intent)=self.attachments().and_then(|e|e.pending().cloned()) else{return Ok(tick);};
@@ -403,14 +421,19 @@ impl<'a> HostedRuntime<'a> {
             tokio::select!{
                 biased;
                 result=&mut challenge=>break result.unwrap_or(false),
-                _=timer.tick()=>self.observe_attachments(db,run,decoder,&mut tick,&mut clock).await?,
+                _=timer.tick()=>{
+                    if let Err(e)=gate().await{self.seal();return Err(e);}
+                    self.observe_attachments(db,run,decoder,&mut tick,&mut clock).await?;
+                },
             }
         };
         if !approved||clock()>=intent.expires_ms()||self.attachments().and_then(|e|e.pending())!=Some(&intent){
             if let Some(e)=self.attachments(){e.discard_pending(&intent)?;}
             return Ok(tick);
         }
+        if let Err(e)=gate().await{self.seal();return Err(e);}
         self.observe_attachments(db,run,decoder,&mut tick,&mut clock).await?;
+        if let Err(e)=gate().await{self.seal();return Err(e);}
         if self.attachments().and_then(|e|e.pending())!=Some(&intent){return Ok(tick);}
         let (_,fresh)=self.attachments().ok_or(Error::Binding)?.local_review(&intent,clock())?;
         if fresh!=digest{return Err(Error::Binding.into());}
