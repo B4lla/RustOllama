@@ -15,12 +15,13 @@ use ai_provider_gateway::claude::manual::{
 };
 use std::future::Future;
 
-pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary create <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary forget-unregistered <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary preview <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <run|run-serve> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review-release\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
+pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary create <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary forget-unregistered <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <revoke-local|reconcile-local-revoke> <account> 1\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary preview <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <run|run-serve> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review-release\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
 
 pub(super) enum NativeCli<'a>{
     List,
     Create(&'a str),
     ForgetUnregistered(&'a str),
+    RevokeLocal{account:&'a str,epoch:u64,reconcile:bool},
     Preview{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,mode:external::Mode},
     Run{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,
         mode:external::Mode,hash:&'a str,serve:bool},
@@ -42,6 +43,13 @@ impl<'a> NativeCli<'a>{
                 ai_domain::JobId::parse(id).ok()?;
                 if !valid_profile_component(id){return None;}
                 if op=="create"{Some(Self::Create(id))}else{Some(Self::ForgetUnregistered(id))}
+            }
+            [op,id,epoch] if op=="revoke-local"||op=="reconcile-local-revoke"=>{
+                let account=id.to_str()?;
+                ai_provider_gateway::AccountId::parse(account).ok()?;
+                ai_domain::JobId::parse(account).ok()?;
+                if epoch!="1"{return None;}
+                Some(Self::RevokeLocal{account,epoch:1,reconcile:op=="reconcile-local-revoke"})
             }
             [op] if op=="review"=>Some(Self::Review),
             [op] if op=="review-release"=>Some(Self::ReviewRelease),
@@ -115,6 +123,11 @@ pub(super) async fn run_native_cli(mut owner:ProductCredentials,action:NativeCli
         NativeCli::ForgetUnregistered(account)=>{
             owner.forget_unregistered_claude_profile(account,terminal).await.map_err(|_|denied())?;
             println!("profile_removed=true native_files_deleted=false provider_logout=false");
+        }
+        NativeCli::RevokeLocal{account,epoch,reconcile}=>{
+            let key=ProviderAccountKey{id:account.into(),epoch};
+            owner.revoke_suspended_claude(&key,terminal,reconcile).await.map_err(|_|denied())?;
+            println!("local_revoked=true broker_suspended=true provider_logout=false reconciled={reconcile}");
         }
         NativeCli::Preview{account,executable,workspace,mode}=>{
             let hash=owner.preview_external_claude(account,executable,workspace,mode).await.map_err(|_|denied())?;
@@ -719,10 +732,21 @@ impl SharedProductCredentials{
     /// token inspection, logout or arbitrary account selection.
     pub async fn revoke_idle_claude(&self,account:&ProviderAccountKey,terminal:&mut Terminal)
         ->Result<(),IdleAccountFailure>{
+        self.revoke_reviewed_claude(account,terminal,false,false).await
+    }
+    /// Offline local revocation or reconciliation of a previously fenced
+    /// canonical account. The broker remains suspended throughout.
+    pub async fn revoke_suspended_claude(&mut self,account:&ProviderAccountKey,terminal:&mut Terminal,reconcile:bool)
+        ->Result<(),IdleAccountFailure>{
+        self.external_idle().await.map_err(|_|IdleAccountFailure::review())?;
+        self.revoke_reviewed_claude(account,terminal,true,reconcile).await
+    }
+    async fn revoke_reviewed_claude(&self,account:&ProviderAccountKey,terminal:&mut Terminal,suspended:bool,reconcile:bool)
+        ->Result<(),IdleAccountFailure>{
         use ai_provider_gateway::claude::manual::{journal::Journal,native::catalog::Catalog};
         use crate::claude_accounts::{self as accounts,RevokeReview};
         let before=||IdleAccountFailure::review();
-        if account.epoch!=1{return Err(before());}
+        if account.epoch!=1||(!suspended&&reconcile){return Err(before());}
         let uid=ai_ipc::linux::local_uid().map_err(|_|before())?;
         let owner=self.instance.local_owner_id(uid).await.map_err(|e|
             IdleAccountFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
@@ -732,15 +756,16 @@ impl SharedProductCredentials{
         let saved=self.instance.provider_account(uid,account).await.map_err(|e|
             IdleAccountFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
         if saved.provider!=ai_persistence::ProviderKind::Claude
-            ||saved.billing!=ai_persistence::BillingKind::Subscription||saved.revoked_ms.is_some()
+            ||saved.billing!=ai_persistence::BillingKind::Subscription||saved.revoked_ms.is_some()!=reconcile
             ||!catalog.accounts().map_err(|e|IdleAccountFailure::new(accounts::Error::Catalog(e)))?
                 .iter().any(|a|a.account.as_str()==account.id&&a.provider.as_str()=="claude"){
             return Err(before());
         }
         let observed_ms=accounts::storage_now().map_err(IdleAccountFailure::new)?;
         let expires_ms=observed_ms.checked_add(30_000).ok_or_else(before)?;
-        let description=format!("Revoke local authorization for idle Claude account {} epoch {}. This is not provider logout.",
-            account.id.escape_default(),account.epoch);
+        let action=if reconcile{"Finish existing local revocation for"}else{"Revoke local authorization for"};
+        let description=format!("{} idle Claude account {} epoch {}. This is not provider logout. No new account or native process is started.",
+            action,account.id.escape_default(),account.epoch);
         if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await.map_err(|_|before())?{
             return Err(before());
         }
@@ -751,9 +776,22 @@ impl SharedProductCredentials{
         self.maintain_once().await.map_err(|e|IdleAccountFailure{error:accounts::Error::Review,product_fault:Some(e),suspension_fault:None})?;
         let mut broker=tokio::time::timeout(std::time::Duration::from_millis(250),self.credentials.lock())
             .await.map_err(|_|before())?;
-        let result=accounts::revoke_idle(&self.instance,uid,&catalog,&mut *broker,&review,
-            ||accounts::storage_now().unwrap_or(u64::MAX)).await;
+        if suspended&&(std::sync::Arc::strong_count(&self.credentials)!=1||broker.available()||broker.dispatch_held()){
+            return Err(before());
+        }
+        let result=if suspended{
+            accounts::revoke_suspended(&self.instance,uid,&catalog,&mut *broker,&review,
+                ||accounts::storage_now().unwrap_or(u64::MAX),reconcile).await
+        }else{
+            accounts::revoke_idle(&self.instance,uid,&catalog,&mut *broker,&review,
+                ||accounts::storage_now().unwrap_or(u64::MAX)).await
+        };
+        let maintained=broker.maintain_once(&super::SystemClock,0).await;
         drop(broker);
+        let result=match(result,maintained){
+            (Ok(()),Err(_))=>Err(accounts::Error::ReconciliationRequired),
+            (result,_)=>result,
+        };
         match result{
             Ok(())=>Ok(()),
             Err(error)=>{
@@ -949,6 +987,11 @@ mod tests{
         assert!(NativeCli::parse(&["review-release".into(),"auto".into()]).is_none());
         assert!(matches!(NativeCli::parse(&["create".into(),"new-profile".into()]),Some(NativeCli::Create("new-profile"))));
         assert!(NativeCli::parse(&["create".into(),"../bad".into()]).is_none());
+        for (op,reconcile) in [("revoke-local",false),("reconcile-local-revoke",true)]{
+            let args=[op.into(),"native-one".into(),"1".into()];
+            assert!(matches!(NativeCli::parse(&args),Some(NativeCli::RevokeLocal{epoch:1,reconcile:r,..}) if r==reconcile));
+            assert!(NativeCli::parse(&[op.into(),"native-one".into(),"2".into()]).is_none());
+        }
         let diagnose:Vec<OsString>=["diagnose","account","/bin/claude","/workspace",hash.as_str()]
             .into_iter().map(OsString::from).collect();
         assert!(matches!(NativeCli::parse(&diagnose),Some(NativeCli::Diagnose{publish:false,..})));
