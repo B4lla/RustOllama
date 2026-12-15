@@ -1528,18 +1528,20 @@ impl McpArm {
         mut call:ai_tool_broker::connectors::invocation::dispatcher::mcp::Call<'_>,
         sdk:&mut impl ai_tool_broker::connectors::invocation::dispatcher::mcp::SdkSession)
         ->Result<ai_tool_broker::connectors::invocation::dispatcher::mcp::Reply,Error>{
-        use ai_tool_broker::connectors::invocation::dispatcher::mcp::Error as McpError;
+        use ai_tool_broker::connectors::invocation::dispatcher::mcp::{Error as McpError,ReplyKind};
         let id=call.request_id;let incarnation=call.session.incarnation;
         let deadline=call.deadline_ms.min(self.deadline_ms());
+        let cap=usize::try_from(d.access().limits.max_result_bytes).unwrap_or(usize::MAX)
+            .min(call.max_output_bytes);
         let observer=self.control.stop_observation();
-        let result=call.with_fence(deadline,||!observer.stopped(),|mut exact|{
+        let result=call.with_limits(deadline,cap,||!observer.stopped(),|mut exact|{
             self.begin_call(now,d,op,&mut exact).map_err(|_|McpError::Stale)?;
             if sdk.live().ok().as_ref()!=Some(exact.session){return Err(McpError::Stale);}
             sdk.call_once(exact)
         });
         match result{
             Ok(reply) if !observer.stopped()&&reply.request_id==id&&reply.incarnation==incarnation
-                &&reply.effects_resolved=>Ok(reply),
+                &&reply.effects_resolved&&matches!(&reply.kind,ReplyKind::Result{output,..} if output.len()<=cap)=>Ok(reply),
             _=>{self.stop.request();sdk.quarantine(id);Err(Error::Recovery)}
         }
     }

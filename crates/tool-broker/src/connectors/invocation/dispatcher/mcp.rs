@@ -53,9 +53,17 @@ impl Call<'_> {
     pub fn checkpoint(&mut self) -> bool { (self.checkpoint)() }
     /// A transport wrapper may only tighten the deadline and add a sticky
     /// stop predicate. The original dispatcher checkpoint is never replaced.
-    pub fn with_fence<T>(&mut self, deadline: u64, mut additional: impl FnMut()->bool,
+    pub fn with_fence<T>(&mut self, deadline: u64, additional: impl FnMut()->bool,
         execute: impl FnOnce(Call<'_>)->Result<T,Error>)->Result<T,Error>{
-        if deadline==0||deadline>self.deadline_ms{return Err(Error::Stale);}
+        self.with_limits(deadline,self.max_output_bytes,additional,execute)
+    }
+    /// A more restrictive upstream grant may lower both deadline and output
+    /// size before the SDK starts. Neither limit can be widened.
+    pub fn with_limits<T>(&mut self,deadline:u64,max_output_bytes:usize,
+        mut additional:impl FnMut()->bool,
+        execute:impl FnOnce(Call<'_>)->Result<T,Error>)->Result<T,Error>{
+        if deadline==0||deadline>self.deadline_ms||max_output_bytes==0
+            ||max_output_bytes>self.max_output_bytes{return Err(Error::Stale);}
         let mut denied=false;
         let original=&mut *self.checkpoint;
         let mut check=||{
@@ -63,7 +71,7 @@ impl Call<'_> {
         };
         if !check(){return Err(Error::Stale);}
         let result=execute(Call{session:self.session,request_id:self.request_id,name:self.name,
-            arguments:self.arguments,deadline_ms:deadline,max_output_bytes:self.max_output_bytes,
+            arguments:self.arguments,deadline_ms:deadline,max_output_bytes,
             checkpoint:&mut check});
         if !check(){return Err(Error::Stale);}
         result
@@ -283,9 +291,12 @@ mod fence_tests {
         let mut call=Call{session:&session,request_id:[4;32],name:"list",arguments:"{}",
             deadline_ms:100,max_output_bytes:1024,checkpoint:&mut checkpoint};
         assert_eq!(call.with_fence(101,||true,|_|Ok(())),Err(Error::Stale));
+        assert_eq!(call.with_limits(90,1025,||true,|_|Ok(())),Err(Error::Stale));
+        assert_eq!(call.with_limits(90,0,||true,|_|Ok(())),Err(Error::Stale));
         assert_eq!(original.get(),0);
-        let r=call.with_fence(90,||allowed.get(),|mut inner|{
-            assert_eq!(inner.deadline_ms,90);assert!(inner.checkpoint());
+        let r=call.with_limits(90,128,||allowed.get(),|mut inner|{
+            assert_eq!(inner.deadline_ms,90);assert_eq!(inner.max_output_bytes,128);
+            assert!(inner.checkpoint());
             allowed.set(false);assert!(!inner.checkpoint());
             allowed.set(true);assert!(!inner.checkpoint());Ok(())
         });

@@ -358,3 +358,29 @@ async fn provider_session_receipt_recovers_without_rebinding() -> TestResult {
     Instance::check(dir.path()).await?;
     Ok(())
 }
+
+
+#[tokio::test]
+async fn connector_cleanup_requires_revoked_reference_without_live_alias() -> TestResult {
+    let (_dir,mut db)=fixture().await?;
+    let scope=PreferenceScope::Workspace(WorkspaceId::parse("w")?);
+    let other=PreferenceScope::Workspace(WorkspaceId::parse("other")?);
+    let owner=OwnerId::parse("alice")?;
+    install(&mut db,&scope,"inst_cleanup",ExtensionKind::Mcp).await?;
+    install(&mut db,&other,"alias_cleanup",ExtensionKind::Mcp).await?;
+    let key=db.record_connector_account(UID,&scope,"inst_cleanup","acc",0,
+        ConnectorEnvironment::Test,"vault-ref-cleanup",108).await?;
+    let alias=db.record_connector_account(UID,&other,"alias_cleanup","other_acc",0,
+        ConnectorEnvironment::Test,"vault-ref-cleanup",109).await?;
+    assert!(db.connector_cleanup_ready(UID,&scope,&key,&owner,"vault-ref-cleanup",110).await.is_err());
+    db.revoke_connector_account_exact(UID,&scope,&key,&owner,"vault-ref-cleanup",111).await?;
+    // The F01 history of this particular account is revoked, but a second
+    // installation still refers to the same locator.
+    assert!(db.connector_cleanup_ready(UID,&scope,&key,&owner,"vault-ref-cleanup",112).await.is_err());
+    db.revoke_connector_account_exact(UID,&other,&alias,&owner,"vault-ref-cleanup",113).await?;
+    assert!(db.connector_cleanup_ready(UID,&scope,&key,&owner,"wrong-ref",114).await.is_err());
+    assert!(db.connector_cleanup_ready(UID,&other,&key,&owner,"vault-ref-cleanup",114).await.is_err());
+    assert!(db.connector_cleanup_ready(UID,&scope,&key,&owner,"vault-ref-cleanup",110).await.is_err());
+    db.connector_cleanup_ready(UID,&scope,&key,&owner,"vault-ref-cleanup",114).await?;
+    db.close().await;Ok(())
+}

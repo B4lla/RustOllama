@@ -176,3 +176,8 @@ Runtime::revoke_oauth_mcp_account consume confirmación principal-wide, contrast
 ### Limpieza física local conectada a F01 y F18
 
 Runtime::plan_oauth_mcp_cleanup/cleanup_oauth_mcp_account reutilizan AccountCleanup de F18 (plan lineal, revisiones exactas, borrado del OS vault por el consumidor existente) tras comprobar la revocación histórica F01, UID/scope/locator exactos y ausencia de referencias activas y llamadas pending/dispatch_intent/unknown. Se consulta connector_call_binding histórico, no la vista current que oculta cuentas revocadas. Las declaraciones antiguas sin binding bloquean conservadoramente. La segunda confirmación caduca a 60 s de reloj local y monotónico; no se amplía a otras generaciones, propósitos o slots. F18 exige registro de parada vacío incluso si el hold ya se cerró. No se afirma borrado ejecutado ni revocación OAuth del proveedor; varias credenciales de una cuenta requieren revisión principal-wide separada. No hay DDL nuevo, ejecución de pruebas ni compilación.
+
+
+### Límites del grant antes de invocar el SDK
+
+Call::with_limits encadena el checkpoint original y estrecha plazo y bytes máximos de salida; McpArm::invoke aplica el mínimo entre límite F10 y grant F18 antes de llamar al SDK y rechaza respuestas Uncertain o superiores al límite (stop/cuarentena). Se amplía la regresión del fence y se escribe regresión F01 de limpieza con alias de locator vivo, scope/reference incorrectos y reloj anterior a revocación. No se ejecutan pruebas, compilaciones ni validadores.
