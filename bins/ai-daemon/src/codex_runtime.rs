@@ -108,6 +108,7 @@ pub enum Error {
     Startup(startup::Error), Broker(host::Error), Lifecycle(lifecycle::Error),
     Sessions(lifecycle::Error), RecoveryRequired,
     Accounts(codex_accounts::Error), Driver(crate::codex_driver::Error),
+    Intent(crate::codex_intent::Error),
     #[cfg(target_os="linux")]
     LinuxAccounts(crate::codex_accounts::Error),
 }
@@ -455,6 +456,35 @@ impl<B: OsStore> Runtime<B> {
         Ok(())
     }
 
+    /// Construct the exact broker request locally. The UI never chooses a
+    /// credential locator, session digest, nonce, or serialized broker grant.
+    /// Independently reviewed live evidence remains mandatory.
+    pub async fn prepare_intent(&mut self,session:&SessionId,
+        input:crate::codex_intent::Input,authority:&mut impl crate::codex_intent::Authority,
+        clock:&impl Clock)->Result<codex_runner::Intent,Error>{
+        self.principal().await?;
+        let selection=&input.request.selection;
+        if selection.scope.owner!=self.owner||selection.snapshot.key.owner!=self.owner
+            ||!self.db.provider_chat_admissible(self.local.storage(),&self.owner,session,
+                &selection.scope.conversation,&selection.scope.workspace,selection.scope.project.as_ref(),
+                &selection.run).await? {return Err(Error::Principal);}
+        let now=clock.now_ms()?;
+        self.registry.review_selection(&self.journal,&mut self.profile_anchor,selection,now)
+            .map_err(Error::Registry)?;
+        let anchor=self.journal.require_published(&mut self.profile_anchor)?;
+        let credential=self.service.lock().await.select_codex_profile(&self.journal,&mut self.profile_anchor,
+            clock,selection).await.map_err(Error::Accounts)?;
+        let intent=crate::codex_intent::build(input,credential,authority,clock)
+            .await.map_err(Error::Intent)?;
+        self.principal().await?;
+        if self.journal.require_published(&mut self.profile_anchor)?!=anchor{
+            return Err(Error::RecoveryRequired);
+        }
+        self.registry.review_selection(&self.journal,&mut self.profile_anchor,&intent.request.selection,clock.now_ms()?)
+            .map_err(Error::Registry)?;
+        Ok(intent)
+    }
+
     /// A real foreground local chat turn on this exact Runtime. Only a
     /// trusted host may construct Intent; caller supplies independent OS
     /// supervision. Persist user input + queued event before dispatch.
@@ -473,6 +503,10 @@ impl<B: OsStore> Runtime<B> {
             || intent.request.segment.thread.binding().selection().scope != selection.scope {
             return Err(Error::Principal);
         }
+        intent.validate().map_err(|e|Error::Driver(crate::codex_driver::Error::Driver(e)))?;
+        if !self.db.provider_chat_admissible(self.local.storage(),&self.owner,session,
+            &selection.scope.conversation,&selection.scope.workspace,selection.scope.project.as_ref(),
+            &selection.run).await? {return Err(Error::Principal);}
         let now = clock.now_ms()?;
         self.registry.review_selection(&self.journal, &mut self.profile_anchor, selection, now)
             .map_err(Error::Registry)?;

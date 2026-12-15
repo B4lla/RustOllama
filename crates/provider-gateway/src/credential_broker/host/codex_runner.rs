@@ -41,10 +41,31 @@ pub struct Completed {
     pub report: turn_driver::Report,
     pub receipt: remote_result::PendingReceipt,
 }
+impl Intent {
+    /// Structural preflight only. Never grants authority or starts a process.
+    pub fn validate(&self)->Result<(),Error>{check(self)}
+}
 fn check(intent: &Intent) -> Result<(), Error> {
     let Operation::Native(native) = &intent.access.operation else { return Err(Error::Review); };
     let digest: Hash = Sha256::digest(intent.text.as_bytes()).into();
-    if !intent.confirmed || intent.text.is_empty() || intent.live.access != intent.access
+    let request=&intent.request;
+    let selection=&request.selection;
+    let binding=request.segment.thread.binding();
+    if !intent.confirmed || intent.text.trim().is_empty() || intent.text.len()>65_536
+        || intent.text.contains('\0') || intent.live.access != intent.access
+        || intent.access.job.run!=selection.run || intent.access.job.scope!=selection.scope
+        || intent.access.credential.account!=selection.snapshot.key
+        || intent.access.credential.generation!=selection.generation
+        || intent.access.policy_revision!=selection.policy
+        || request.segment.policy_revision!=selection.policy
+        || binding.selection().scope!=selection.scope || binding.selection().account!=selection.snapshot.key
+        || &request.access.binding!=binding || request.access.profile_root!=selection.profile
+        || request.access.native_identity!=selection.identity || request.access.release!=selection.release
+        || request.access.policy_revision!=selection.policy || request.access.evidence==selection.evidence
+        || intent.host.credential_locator!=intent.access.credential.id
+        || intent.host.credential_generation!=selection.generation || intent.host.policy_revision!=selection.policy
+        || intent.live.provider.as_ref().is_none_or(|p|p.profile!=selection.snapshot||p.negotiated!=request.negotiated)
+        || intent.grant_evidence==selection.evidence || intent.completion_evidence==selection.evidence
         || native.thread != intent.request.segment.thread || native.request_sha256 != digest
         || intent.host.request_sha256 != digest || intent.host.thread != native.thread
         || intent.host.surface != native_adapter::Surface::CodexAppServer

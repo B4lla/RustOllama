@@ -10,3 +10,6 @@ pub mod codex_runtime;
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod codex_progress;
+
+#[cfg(any(target_os = "linux", windows))]
+pub mod codex_intent;

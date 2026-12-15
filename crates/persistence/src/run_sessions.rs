@@ -86,3 +86,32 @@ impl Instance {
         }).transpose()
     }
 }
+
+impl Instance {
+    /// Preflight an authenticated conversation before allocating a provider
+    /// job, creating a queued prompt or registering an in-memory thread.
+    pub async fn provider_chat_admissible(&self, principal:ProviderPrincipal<'_>,
+        owner:&OwnerId,session:&SessionId,conversation:&ConversationId,
+        workspace:&WorkspaceId,project:Option<&ProjectId>,run:&RunId)->Result<bool>{
+        let mut tx=self.pool.begin().await?;
+        if !principal.matches(&mut *tx,owner).await?{return Ok(false);}
+        let row:Option<(Option<String>,Option<String>)>=sqlx::query_as(
+            "SELECT cp.project_id,p.workspace_id FROM conversation_session s
+             JOIN conversation c USING(owner_id,conversation_id)
+             LEFT JOIN conversation_project cp ON cp.owner_id=c.owner_id AND cp.conversation_id=c.conversation_id
+             LEFT JOIN owner_project p ON p.owner_id=cp.owner_id AND p.project_id=cp.project_id
+             LEFT JOIN owner_workspace w ON w.owner_id=p.owner_id AND w.workspace_id=p.workspace_id
+             WHERE s.owner_id=?1 AND s.session_id=?2 AND s.conversation_id=?3
+             AND s.closed_ms IS NULL AND c.deleted_ms IS NULL
+             AND (cp.project_id IS NULL OR (p.retired=0 AND w.retired=0))
+             AND NOT EXISTS(SELECT 1 FROM run WHERE owner_id=?1 AND run_id=?4)")
+            .bind(owner.as_str()).bind(session.as_str()).bind(conversation.as_str()).bind(run.as_str())
+            .fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(match row{
+            Some((None,None))=>project.is_none(),
+            Some((Some(p),Some(w)))=>project.is_some_and(|id|id.as_str()==p)&&workspace.as_str()==w,
+            _=>false,
+        })
+    }
+}
