@@ -8,6 +8,8 @@ use super::super::{binary_sha256,status};
 pub mod principal;
 #[cfg(feature="claude-windows-acl-lab")]
 pub mod acl;
+#[cfg(feature="claude-windows-local-access-lab")]
+pub mod local_access;
 #[cfg(feature="claude-windows-ipc-lab")]
 pub mod pipe_peer;
 #[cfg(feature="claude-windows-ipc-lab")]

@@ -1,0 +1,185 @@
+//! Native Windows trust and offline maintenance. No shell, admin escalation,
+//! automatic consent or provider execution. Administrative volume flushing
+//! is deliberately separate from a normal-user provider session.
+use super::{Access,Error,ExternalReview,OwnerId,Review,acl,canonical,principal::Principal};
+use crate::claude::manual::native::binary_sha256;
+use std::{fs::{File,OpenOptions},os::windows::fs::{MetadataExt,OpenOptionsExt},
+    path::{Component,Path,PathBuf,Prefix}};
+use verifysign::{CodeSignVerifier,Name,Revocation,VerifyPolicy};
+use winsafe::{self as w,co};
+
+const ANTHROPIC:&str="Anthropic, PBC";
+const MICROSOFT:&str="Microsoft Corporation";
+fn claude_publisher(name:&Name)->bool{
+    name.common_name.as_deref()==Some(ANTHROPIC)&&name.organization.as_deref()==Some(ANTHROPIC)
+}
+fn microsoft_publisher(name:&Name)->bool{
+    name.organization.as_deref()==Some(MICROSOFT)&&
+        matches!(name.common_name.as_deref(),Some("Microsoft Windows"|"Microsoft Corporation"|"Microsoft Windows Publisher"))
+}
+/// Hold the existing regular file against write/delete during hashing and
+/// OS trust verification. This is a disk-file pin, not a loaded-image proof.
+pub struct VerifiedBinary{
+    path:PathBuf,hash:[u8;32],_file:File,
+}
+impl VerifiedBinary{
+    fn verify(path:&Path,accept:fn(&Name)->bool)->Result<Self,Error>{
+        let path=canonical(path,true)?;
+        let mut options=OpenOptions::new();
+        // FILE_SHARE_READ only; fail closed if an updater already owns
+        // write/delete access. No reparse target or inherited path lookup.
+        let file=options.read(true).share_mode(1).custom_flags(0x0020_0000)
+            .open(&path).map_err(|_|Error::Path)?;
+        let meta=file.metadata().map_err(|_|Error::Io)?;
+        if !meta.is_file()||meta.file_attributes()&0x400!=0{return Err(Error::Path);}
+        let before=binary_sha256(&path)?;
+        // Cache-only chain revocation check. Missing cached evidence is
+        // failure; do not silently downgrade policy or allow network calls.
+        let verifier=CodeSignVerifier::new(VerifyPolicy::new()
+            .revocation(Revocation::Chain).allow_network(false)).map_err(|_|Error::Identity)?;
+        let context=verifier.verify_file(&path).map_err(|_|Error::Identity)?;
+        if !accept(&context.subject_name()){return Err(Error::Identity);}
+        if binary_sha256(&path)?!=before{return Err(Error::Uncertain);}
+        Ok(Self{path,hash:before,_file:file})
+    }
+    pub fn claude(path:&Path)->Result<Self,Error>{Self::verify(path,claude_publisher)}
+    pub fn sha256(&self)->[u8;32]{self.hash}
+    pub fn path(&self)->&Path{&self.path}
+    fn recheck(&self)->Result<(),Error>{
+        if binary_sha256(&self.path)?!=self.hash{return Err(Error::Uncertain);}
+        Ok(())
+    }
+}
+/// OS system directory, not %WINDIR%, PATH, registry input or a caller flag.
+pub fn system_root()->Result<PathBuf,Error>{
+    let system=std::fs::canonicalize(w::GetSystemDirectory().map_err(|_|Error::Identity)?)
+        .map_err(|_|Error::Path)?;
+    if !system.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.eq_ignore_ascii_case("System32")){
+        return Err(Error::Path);
+    }
+    let root=system.parent().ok_or(Error::Path)?;
+    canonical(root,false).map_err(Into::into)
+}
+fn drive_letter(path:&Path)->Result<u8,Error>{
+    match path.components().next(){
+        Some(Component::Prefix(p))=>match p.kind(){
+            Prefix::Disk(d)|Prefix::VerbatimDisk(d)=>Ok(d.to_ascii_uppercase()),
+            _=>Err(Error::Path),
+        },
+        _=>Err(Error::Path),
+    }
+}
+fn volume_identity(root:&Path)->Result<(u8,u32),Error>{
+    canonical(root,false)?;
+    let letter=drive_letter(root)?;
+    let plain=format!("{}:\\",char::from(letter));
+    let verbatim=format!(r"\\?\{}",plain);
+    let name=w::GetVolumePathName(root.to_str().ok_or(Error::Path)?).map_err(|_|Error::Io)?;
+    // Refuse nested volume mount points, network drives and ambiguous
+    // volume aliases. No arbitrary device path is accepted from a caller.
+    if !name.eq_ignore_ascii_case(&plain)&&!name.eq_ignore_ascii_case(&verbatim){
+        return Err(Error::Path);
+    }
+    if w::GetDriveType(Some(&plain))!=co::DRIVE::FIXED{return Err(Error::Path);}
+    let mut serial=0;let mut fs=String::new();
+    w::GetVolumeInformation(Some(&plain),None,Some(&mut serial),None,None,Some(&mut fs))
+        .map_err(|_|Error::Io)?;
+    if serial==0||fs!="NTFS"{return Err(Error::Path);}
+    Ok((letter,serial))
+}
+/// Documented FlushFileBuffers on a volume handle (std File::sync_all).
+/// Open requires administrative access on Windows. The handle never
+/// performs writes; this path is only for explicit offline maintenance.
+struct VolumeBarrier{root:PathBuf,identity:(u8,u32),volume:File}
+impl VolumeBarrier{
+    fn open(root:&Path)->Result<Self,Error>{
+        let root=canonical(root,false)?;
+        let identity=volume_identity(&root)?;
+        let device=format!(r"\\.\{}:",char::from(identity.0));
+        let volume=OpenOptions::new().read(true).write(true).share_mode(3)
+            .open(device).map_err(|_|Error::Uncertain)?;
+        let this=Self{root,identity,volume};
+        this.flush(&this.root)?;
+        Ok(this)
+    }
+    fn flush(&self,root:&Path)->Result<(),Error>{
+        if root!=self.root||volume_identity(root)?!=self.identity{return Err(Error::Uncertain);}
+        self.volume.sync_all().map_err(|_|Error::Uncertain)?;
+        if volume_identity(root)?!=self.identity{return Err(Error::Uncertain);}
+        Ok(())
+    }
+}
+/// Explicit modes: ordinary local inspection and offline privileged
+/// maintenance. Neither can approve a provider launch or fence release.
+/// This avoids accidentally running Claude Code with an elevated token.
+pub struct LocalAccess{
+    principal:Principal,root:PathBuf,volume:Option<VolumeBarrier>,
+    claude:Option<VerifiedBinary>,cmd:Option<VerifiedBinary>,
+}
+impl LocalAccess{
+    pub fn inspect(root:&Path)->Result<Self,Error>{
+        let root=canonical(root,false)?;
+        let principal=Principal::current()?;
+        acl::check_store(&principal,&root)?;
+        Ok(Self{principal,root,volume:None,claude:None,cmd:None})
+    }
+    pub fn maintenance(root:&Path)->Result<Self,Error>{
+        let mut access=Self::inspect(root)?;
+        access.volume=Some(VolumeBarrier::open(&access.root)?);
+        access.principal.recheck()?;
+        Ok(access)
+    }
+    pub fn owner_id(&self)->&OwnerId{self.principal.owner()}
+}
+impl Access for LocalAccess{
+    fn owner(&mut self)->Result<OwnerId,Error>{
+        self.principal.recheck()?;Ok(self.principal.owner().clone())
+    }
+    fn store(&mut self,root:&Path,owner:&OwnerId)->Result<(),Error>{
+        if root!=self.root||owner!=self.principal.owner(){return Err(Error::Identity);}
+        self.principal.recheck()?;acl::check_store(&self.principal,root)
+    }
+    fn private_directory(&mut self,path:&Path,owner:&OwnerId)->Result<(),Error>{
+        if owner!=self.principal.owner(){return Err(Error::Identity);}
+        self.principal.recheck()?;acl::check_private_directory(owner,path)
+    }
+    fn installation(&mut self,exe:&Path,root:&Path,git_bash:Option<&Path>)->Result<(),Error>{
+        self.principal.recheck()?;
+        // An arbitrary Bash executable is not part of this verified
+        // installation policy. Do not silently run an unsigned helper.
+        if git_bash.is_some()||system_root()?!=root{return Err(Error::Identity);}
+        let cmd=canonical(&root.join("System32").join("cmd.exe"),true)?;
+        if self.claude.as_ref().is_some_and(|p|p.path()!=exe)||
+            self.cmd.as_ref().is_some_and(|p|p.path()!=cmd.as_path()){return Err(Error::Identity);}
+        if self.claude.is_none(){self.claude=Some(VerifiedBinary::claude(exe)?);}
+        if self.cmd.is_none(){self.cmd=Some(VerifiedBinary::verify(&cmd,microsoft_publisher)?);}
+        self.claude.as_ref().ok_or(Error::Identity)?.recheck()?;
+        self.cmd.as_ref().ok_or(Error::Identity)?.recheck()?;
+        self.principal.recheck()
+    }
+    fn flush_store(&mut self,root:&Path)->Result<(),Error>{
+        let owner=self.principal.owner().clone();
+        self.store(root,&owner)?;
+        self.volume.as_ref().ok_or(Error::Uncertain)?.flush(root)?;
+        self.store(root,&owner)
+    }
+    fn confirm_run(&mut self,_:&Review)->Result<(),Error>{Err(Error::Identity)}
+    fn confirm_release(&mut self,_:&ExternalReview)->Result<(),Error>{Err(Error::Identity)}
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn exact_publisher_not_substring(){
+        let mut name=Name{common_name:Some(ANTHROPIC.into()),organization:Some(ANTHROPIC.into()),..Name::default()};
+        assert!(claude_publisher(&name));
+        name.common_name=Some("Anthropic, PBC fake".into());assert!(!claude_publisher(&name));
+        name.common_name=Some(ANTHROPIC.into());name.organization=None;assert!(!claude_publisher(&name));
+    }
+    #[test]
+    fn only_drive_paths_can_select_volume(){
+        assert_eq!(drive_letter(Path::new(r"C:\private")),Ok(b'C'));
+        assert!(drive_letter(Path::new(r"\\server\share")).is_err());
+        assert!(drive_letter(Path::new(r"\\.\PhysicalDrive0")).is_err());
+    }
+}
