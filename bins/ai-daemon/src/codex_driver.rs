@@ -100,6 +100,19 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
     if queued.sequence() != 1 || queued.state() != RunState::Queued {
         return Err(Error::Review);
     }
+    // Capture the exact post-queue prefix and correlate it with the
+    // bytes actually about to be sent. This snapshot is reused at final
+    // publication, rather than trusting a fresh changed transcript.
+    let prefix=db.provider_transcript(principal,&owner,&conversation).await?;
+    let prompt=wire_v2::history::message_fingerprint(false,&intent.text).map_err(|_|Error::Review)?;
+    let (last,prior)=prefix.fingerprints.split_last().ok_or(Error::Review)?;
+    if *last!=prompt{return Err(Error::Review);}
+    if matches!(intent.request.segment.thread.origin(),ai_provider_gateway::ThreadOrigin::New){
+        if intent.request.existing_link.is_none()&&!prior.is_empty(){return Err(Error::Review);}
+        if let Some(expected)=driver.prior_transcript(){
+            if expected!=prior{return Err(Error::Review);}
+        }
+    }
     let now = clock.now_ms().map_err(Error::Clock)?;
     registry.review_selection(journal, store, selection, now).map_err(Error::Registry)?;
     let preparing = next_event(&queued, RunState::Preparing, now)?;
@@ -119,7 +132,7 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
             body: text.clone(), created_ms: now,
         }))
         .collect::<Result<Vec<_>, Error>>()?;
-    db.complete_provider_run_for(principal, session, &conversation, &event, &messages)
+    db.complete_provider_run_checked(principal,session,&conversation,&event,&messages,&prefix)
         .await.map_err(Error::Publication)?;
     Ok(completed)
 }

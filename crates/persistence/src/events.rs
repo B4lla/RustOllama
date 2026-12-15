@@ -51,6 +51,7 @@ struct ProviderCompletion<'a> {
     session: &'a SessionId,
     conversation: &'a ConversationId,
     messages: &'a [ImportMessage],
+    expected:Option<&'a crate::ProviderTranscript>,
 }
 
 impl Instance {
@@ -137,6 +138,18 @@ impl Instance {
     pub async fn complete_provider_run_for(&mut self, principal: ProviderPrincipal<'_>, session: &SessionId,
         conversation: &ConversationId, event: &RunEvent, messages: &[ImportMessage],
     ) -> Result<()> {
+        self.complete_provider_run_inner(principal,session,conversation,event,messages,None).await
+    }
+    /// Publish only against the exact post-queue transcript. Any intervening
+    /// edit or append leaves the run Preparing for explicit reconciliation.
+    pub async fn complete_provider_run_checked(&mut self,principal:ProviderPrincipal<'_>,session:&SessionId,
+        conversation:&ConversationId,event:&RunEvent,messages:&[ImportMessage],
+        expected:&crate::ProviderTranscript)->Result<()>{
+        self.complete_provider_run_inner(principal,session,conversation,event,messages,Some(expected)).await
+    }
+    async fn complete_provider_run_inner(&mut self,principal:ProviderPrincipal<'_>,session:&SessionId,
+        conversation:&ConversationId,event:&RunEvent,messages:&[ImportMessage],
+        expected:Option<&crate::ProviderTranscript>)->Result<()>{
         if event.origin() != Origin::ExternalProvider
             || !matches!(event.state(), RunState::Completed | RunState::Failed | RunState::Cancelled)
             || messages.len() > 64 {
@@ -155,7 +168,7 @@ impl Instance {
             }
         }
         self.append_event_inner(event, None, Some(ProviderCompletion {
-            principal, session, conversation, messages,
+            principal, session, conversation, messages,expected,
         }), None).await
     }
     async fn append_event_inner(&self, event: &RunEvent, binding: Option<(ProviderPrincipal<'_>, &SessionId)>,
@@ -191,6 +204,20 @@ impl Instance {
                 .bind(c.conversation.as_str()).bind(seq.checked_sub(1).ok_or(StoreError::InvalidEvent)?)
                 .fetch_one(&mut *tx).await?;
             if eligible != 1 { return Err(StoreError::RunBinding); }
+            if let Some(expected)=c.expected{
+                let current=crate::history::provider_transcript_in(&mut *tx,owner,c.conversation.as_str()).await?;
+                if current.tail!=expected.tail||current.fingerprints!=expected.fingerprints{
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                // The exact run prompt must still be the final user
+                // message before appending the provider response.
+                let id=prompt_id(event.run())?;
+                let tail:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation_message
+                    WHERE owner_id=?1 AND conversation_id=?2 AND message_id=?3 AND seq=?4 AND role='user')")
+                    .bind(owner).bind(c.conversation.as_str()).bind(id.as_str()).bind(integer(expected.tail)?)
+                    .fetch_one(&mut *tx).await?;
+                if tail!=1{return Err(StoreError::HistoryUnavailable);}
+            }
         }
         match existing {
             None => {
