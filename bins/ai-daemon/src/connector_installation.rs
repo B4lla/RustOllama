@@ -3,7 +3,7 @@
 //! creates a second database, executes packages, or silently reconnects.
 use crate::operational_policy::Effective;
 use ai_tool_broker::{
-    Action, Approval, Decision, Request, Scope,
+    Approval, Decision, Request, Scope,
     connector_oauth::custody::Book,
     connectors::ConnectorManager,
     installation_journal::{self as journal, Committed, Head, Plan, Version},
@@ -167,6 +167,8 @@ pub async fn commit_f01(
     plan: &Plan, now: u64,
 ) -> Result<Committed, Error> {
     use ai_persistence::{PreferenceScope, remote_installation as store};
+    journal::journal_request(scope, plan).map_err(Error::Journal)?;
+    if scope.conversation.is_none(){return Err(Error::Denied);}
     let preference = match &scope.project {
         Some(id) => PreferenceScope::Project(id.clone()),
         None => PreferenceScope::Workspace(scope.workspace.clone()),
