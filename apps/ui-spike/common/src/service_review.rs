@@ -226,7 +226,7 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryIpcPrevious,HistoryIpcRefresh,HistoryIpcAfterLast,HistoryIpcOpenMatch,HistoryIpcMessagePrevious,HistoryIpcMessageNext,HistoryIpcBodyPrevious,HistoryIpcBodyNext,HistoryIpcMessageClose,HistoryIpcReadReceipt,HistoryIpcGrants,HistoryIpcAdoptGrants,HistoryChatPrevious,HistoryChatNext,HistoryChatSelect(u8),HistoryDraftCheckpoint(crate::ComposerToken,crate::HistoryTitleToken,bool),HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::HistoryTitleToken),HistoryAdminRename(crate::HistoryTitleToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthBind,AuthRelease,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext,ProviderPrevious,ProviderNext,CredentialsNextPage,CredentialsPreviousPage,CredentialsRefresh,CredentialsStatus,CredentialsOpenCodex,CredentialsOpenClaude}
+pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryIpcPrevious,HistoryIpcRefresh,HistoryIpcAfterLast,HistoryIpcOpenMatch,HistoryIpcMessagePrevious,HistoryIpcMessageNext,HistoryIpcBodyPrevious,HistoryIpcBodyNext,HistoryIpcMessageClose,HistoryIpcReadReceipt,HistoryIpcGrants,HistoryIpcAdoptGrants,HistoryChatPrevious,HistoryChatNext,HistoryChatSelect(u8),HistoryDraftCheckpoint(crate::ComposerToken,crate::HistoryTitleToken,bool),HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::HistoryTitleToken),HistoryAdminRename(crate::HistoryTitleToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthBind,AuthRelease,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext,ProviderPrevious,ProviderNext,CredentialsNextPage,CredentialsPreviousPage,CredentialsRefresh,CredentialsStatus,CredentialsCurrent,CredentialsExact,CredentialsPublished,CredentialsOpenCodex,CredentialsOpenClaude}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -289,12 +289,14 @@ impl View{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         {
             if !self.credentials_panel(p)||self.pending.is_some(){return false;}
-            if c==Command::CredentialsStatus{return true;}
+            if matches!(c,Command::CredentialsStatus|Command::CredentialsCurrent){return true;}
+            if c==Command::CredentialsPublished{return self.published_lookup().is_some();}
             let Some((Panel::Providers,Ok(Review::Credentials(r))))=&self.result else{return false;};
             match c{
                 Command::CredentialsNextPage=>r.next_page().is_some(),
                 Command::CredentialsPreviousPage=>r.previous_page().is_some(),
                 Command::CredentialsRefresh=>true,
+                Command::CredentialsExact=>self.provider_selected.and_then(|i|r.exact_selected(i)).is_some(),
                 _=>false,
             }
         }
@@ -1039,6 +1041,13 @@ impl View{
         {None}
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn published_lookup(&self)->Option<ai_ipc::product_credentials::Request>{
+        let auth=self.provider_auth_ipc.as_ref()?;
+        if auth.directory()!=self.credentials.as_deref()?{return None;}
+        let (account,epoch)=self.provider_auth_view.published_account()?;
+        crate::product_credentials_view::exact(account,epoch)
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     fn published_inventory_line(&self,l:Locale)->Option<String>{
         let auth=self.provider_auth_ipc.as_ref()?;
         let dir=self.credentials.as_deref()?;
@@ -1046,9 +1055,11 @@ impl View{
         let same=auth.directory()==dir;
         if !same{return Some(tr(l,"Published account and inventory use different configured endpoints; no correlation.","Cuenta publicada e inventario usan destinos configurados distintos; sin correlación.").into());}
         let observed=self.pending.is_none()&&matches!(&self.result,Some((Panel::Providers,Ok(Review::Credentials(page)))) if page.contains_published(account,epoch));
+        let exact=self.pending.is_none()&&matches!(&self.result,Some((Panel::Providers,Ok(Review::Credentials(page)))) if page.exact_publication(account,epoch));
         Some(format!("{} / {} · {}",account,epoch,if observed{
             tr(l,"Published account found on observed inventory page; login not verified","Cuenta publicada encontrada en página observada del inventario; login sin verificar")
-        }else{tr(l,"Published account not yet observed on current inventory page; read/refresh inventory","Cuenta publicada aún no observada en la página actual; consulta/actualiza el inventario")}))
+        }else if exact{tr(l,"Exact inventory lookup did not return a matching nonrevoked subscription record","La consulta exacta no devolvió un registro de suscripción no revocado coincidente")}
+        else{tr(l,"Published account not yet observed; query published account or refresh inventory","Cuenta publicada aún no observada; consulta la cuenta publicada o actualiza el inventario")}))
     }
     fn provider_auth_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
@@ -1159,7 +1170,7 @@ impl View{
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
             Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m)))) if self.installed(&m.connector)!=Some(m)),
             Command::CredentialsOpenCodex|Command::CredentialsOpenClaude=>self.credential_navigation_available(p,c),
-            Command::CredentialsNextPage|Command::CredentialsPreviousPage|Command::CredentialsRefresh|Command::CredentialsStatus=>self.credentials_available(p,c),
+            Command::CredentialsNextPage|Command::CredentialsPreviousPage|Command::CredentialsRefresh|Command::CredentialsStatus|Command::CredentialsCurrent|Command::CredentialsExact|Command::CredentialsPublished=>self.credentials_available(p,c),
             Command::ProviderPrevious=>p==Panel::Providers&&self.pending.is_none()&&self.provider_selected.is_some_and(|i|i>0&&i<self.provider_count()),
             Command::ProviderNext=>p==Panel::Providers&&self.pending.is_none()&&self.provider_count()>0&&self.provider_selected.is_none_or(|i|i.checked_add(1).is_some_and(|n|n<self.provider_count())),
             Command::Select(slot)=>p==Panel::Studio&&seed(slot).is_some()&&self.selected!=Some(slot),
@@ -1200,6 +1211,9 @@ impl View{
         if self.credentials_panel(p){
             controls.extend([
                 ("credential-status",Text::CredentialStatus,Command::CredentialsStatus,false),
+                ("credential-current",Text::CredentialCurrent,Command::CredentialsCurrent,false),
+                ("credential-exact",Text::CredentialExact,Command::CredentialsExact,false),
+                ("credential-published",Text::CredentialPublished,Command::CredentialsPublished,false),
                 ("credential-refresh",Text::CredentialRefresh,Command::CredentialsRefresh,false),
                 ("credential-previous-page",Text::CredentialPreviousPage,Command::CredentialsPreviousPage,false),
                 ("credential-next-page",Text::CredentialNextPage,Command::CredentialsNextPage,false),
@@ -1495,11 +1509,17 @@ impl View{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         {
             if c==Command::CredentialsStatus{return self.credentials_send(crate::product_credentials_view::status(),Vec::new());}
+            if c==Command::CredentialsCurrent{return self.credentials_send(crate::product_credentials_view::current(),Vec::new());}
+            if c==Command::CredentialsPublished{
+                let Some(request)=self.published_lookup()else{return Some(Notice::Failed);};
+                return self.credentials_send(request,Vec::new());
+            }
             let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result else{return Some(Notice::Failed);};
             let query=match c{
                 Command::CredentialsNextPage=>page.next_page(),
                 Command::CredentialsPreviousPage=>page.previous_page(),
                 Command::CredentialsRefresh=>Some(page.refresh()),
+                Command::CredentialsExact=>self.provider_selected.and_then(|i|page.exact_selected(i)),
                 _=>None,
             };
             let Some((request,previous))=query else{return Some(Notice::Failed);};
@@ -1589,7 +1609,7 @@ impl View{
             Command::ScheduleSelectNext=>{self.schedule_selected=Some(self.schedule_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::Poll=>self.poll(p),
             Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.provider_selected=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;None},
-            Command::CredentialsNextPage|Command::CredentialsPreviousPage|Command::CredentialsRefresh|Command::CredentialsStatus=>self.credentials_page(c),
+            Command::CredentialsNextPage|Command::CredentialsPreviousPage|Command::CredentialsRefresh|Command::CredentialsStatus|Command::CredentialsCurrent|Command::CredentialsExact|Command::CredentialsPublished=>self.credentials_page(c),
             Command::ProviderPrevious=>{self.provider_selected=self.provider_selected.and_then(|i|i.checked_sub(1));None},
             Command::ProviderNext=>{self.provider_selected=Some(self.provider_selected.map_or(0,|i|i+1));None},
             Command::Select(slot)=>{self.selected=Some(slot);None},

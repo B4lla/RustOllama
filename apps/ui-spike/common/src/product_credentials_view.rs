@@ -15,6 +15,14 @@ pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Opti
 pub(crate) fn first()->Request{
     Request{version:wire::VERSION,sequence:1,operation:Operation::Accounts as i32,..Default::default()}
 }
+pub(crate) fn current()->Request{
+    Request{operation:Operation::CurrentAccounts as i32,..first()}
+}
+pub(crate) fn exact(account:&str,epoch:u64)->Option<Request>{
+    let request=Request{operation:Operation::Account as i32,after_id:account.into(),after_epoch:epoch,..first()};
+    wire::validate_request(&request).ok()?;Some(request)
+}
+fn paged(op:i32)->bool{matches!(Operation::try_from(op),Ok(Operation::Accounts|Operation::CurrentAccounts))}
 pub(crate) fn status()->Request{
     Request{operation:Operation::Status as i32,..first()}
 }
@@ -26,25 +34,37 @@ impl Snapshot{
     pub(crate) fn new(request:Request,reply:Reply,previous:Vec<Request>)->Option<Self>{
         wire::validate_reply(&request,&reply).ok()?;
         if previous.len()>MAX_PREVIOUS||reply.state==State::Unavailable as i32{return None;}
-        if previous.iter().any(|q|!matches!(wire::validate_request(q),Ok(Operation::Accounts))){return None;}
+        if previous.iter().any(|q|wire::validate_request(q).is_err()||!paged(q.operation)){return None;}
+        if paged(request.operation)&&previous.iter().any(|q|q.operation!=request.operation){return None;}
         if request.operation==Operation::Status as i32&&!previous.is_empty(){return None;}
+        if request.operation==Operation::Account as i32&&previous.iter().any(|q|q.operation!=previous[0].operation){return None;}
         Some(Self{request,reply,previous})
     }
     pub(crate) fn count(&self)->usize{self.reply.accounts.len()}
     pub(crate) fn contains_published(&self,account:&str,epoch:u64)->bool{
-        self.request.operation==Operation::Accounts as i32&&self.reply.accounts.iter().any(|r|
+        self.request.operation!=Operation::Status as i32&&self.reply.accounts.iter().any(|r|
             r.id==account&&r.epoch==epoch&&r.provider=="codex"&&r.billing=="subscription"&&r.revoked_ms.is_none())
     }
     pub(crate) fn navigation_row(&self,index:usize)->Option<&wire::Account>{
-        if self.request.operation!=Operation::Accounts as i32||self.reply.state!=State::Ready as i32{return None;}
+        if self.request.operation==Operation::Status as i32||self.reply.state!=State::Ready as i32{return None;}
         self.reply.accounts.get(index).filter(|r|r.revoked_ms.is_none()&&r.billing=="subscription")
     }
     pub(crate) fn refresh(&self)->(Request,Vec<Request>){(self.request.clone(),self.previous.clone())}
     pub(crate) fn next_page(&self)->Option<(Request,Vec<Request>)>{
-        if self.request.operation!=Operation::Accounts as i32||self.previous.len()>=MAX_PREVIOUS{return None;}
-        let request=next(&self.reply)?;
+        if !paged(self.request.operation)||self.previous.len()>=MAX_PREVIOUS{return None;}
+        let request=next_for(&self.request,&self.reply)?;
         let mut previous=self.previous.clone();previous.push(self.request.clone());
         Some((request,previous))
+    }
+    pub(crate) fn exact_selected(&self,index:usize)->Option<(Request,Vec<Request>)>{
+        if !paged(self.request.operation)||self.previous.len()>=MAX_PREVIOUS{return None;}
+        let row=self.reply.accounts.get(index)?;
+        let request=exact(&row.id,row.epoch)?;
+        let mut previous=self.previous.clone();previous.push(self.request.clone());
+        Some((request,previous))
+    }
+    pub(crate) fn exact_publication(&self,account:&str,epoch:u64)->bool{
+        self.request.operation==Operation::Account as i32&&self.request.after_id==account&&self.request.after_epoch==epoch
     }
     pub(crate) fn previous_page(&self)->Option<(Request,Vec<Request>)>{
         let mut previous=self.previous.clone();let request=previous.pop()?;Some((request,previous))
@@ -57,23 +77,30 @@ impl Snapshot{
                 tr(l,"No account activation, provider login or dispatch permission.","Sin activación, login de proveedor ni permiso de ejecución.").into()];
         }
         let mut rows=lines(&self.reply,selected,l);
-        rows.insert(1,format!("{}: {}",tr(l,"Page","Página"),self.previous.len()+1));
+        if self.request.operation==Operation::Account as i32{
+            rows.insert(1,format!("{}: {} / {}",tr(l,"Exact account lookup","Consulta exacta de cuenta"),self.request.after_id,self.request.after_epoch));
+            if self.reply.accounts.is_empty(){rows.insert(2,tr(l,"No matching account record returned","No se ha devuelto un registro de cuenta coincidente").into());}
+            return rows;
+        }
+        let mode=if self.request.operation==Operation::CurrentAccounts as i32{tr(l,"Latest epoch per account","Última época por cuenta")}else{tr(l,"Historical account records","Registros históricos de cuentas")};
+        rows.insert(1,format!("{mode} · {}: {}",tr(l,"Page","Página"),self.previous.len()+1));
         if self.previous.len()==MAX_PREVIOUS&&self.reply.more{
             rows.push(tr(l,"Navigation limit reached; restart at the first page.","Límite de navegación alcanzado; vuelve a la primera página.").into());
         }
         rows
     }
 }
+#[cfg(test)]
 pub(crate) fn next(page:&Reply)->Option<Request>{
-    if page.version!=wire::VERSION||page.sequence==0
-        ||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery|State::Ready))
+    next_for(&Request{sequence:page.sequence,..first()},page)
+}
+fn next_for(origin:&Request,page:&Reply)->Option<Request>{
+    if !paged(origin.operation)||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery|State::Ready))
         ||!page.more||page.accounts.len()!=wire::PAGE_LIMIT as usize{return None;}
-    // Recheck the page structure before deriving a cursor, even when
-    // called outside the transport's validated reply path.
-    let origin=Request{sequence:page.sequence,..first()};
-    wire::validate_reply(&origin,page).ok()?;
+    wire::validate_reply(origin,page).ok()?;
     let last=page.accounts.last()?;
-    let request=Request{after_id:last.id.clone(),after_epoch:last.epoch,..first()};
+    let request=Request{operation:origin.operation,after_id:last.id.clone(),
+        after_epoch:if origin.operation==Operation::CurrentAccounts as i32{0}else{last.epoch},..first()};
     wire::validate_request(&request).ok()?;Some(request)
 }
 pub(crate) fn run(dir:&Path,request:Request,previous:Vec<Request>,cancel:&AtomicBool)->Result<Snapshot,Failure>{
@@ -148,6 +175,24 @@ mod tests{
         assert!(Snapshot::new(first(),reply.clone(),vec![]).unwrap().navigation_row(0).is_none());
         reply.accounts[0].revoked_ms=None;reply.accounts[0].billing="api".into();
         assert!(Snapshot::new(first(),reply,vec![]).unwrap().navigation_row(0).is_none());
+    }
+    #[test]fn current_inventory_and_exact_lookup_keep_distinct_cursors(){
+        let mut page=Reply{version:wire::VERSION,sequence:1,state:State::Ready as i32,more:true,..Default::default()};
+        for i in 1..=wire::PAGE_LIMIT{page.accounts.push(wire::Account{id:format!("a{i:02}"),epoch:u64::from(i),provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
+        let snapshot=Snapshot::new(current(),page.clone(),vec![]).unwrap();
+        let (next,history)=snapshot.next_page().unwrap();
+        assert_eq!(next.operation,Operation::CurrentAccounts as i32);assert_eq!(next.after_epoch,0);
+        let (detail,back)=snapshot.exact_selected(2).unwrap();
+        assert_eq!(detail.operation,Operation::Account as i32);assert_eq!(detail.after_id,"a03");assert_eq!(detail.after_epoch,3);
+        let reply=Reply{accounts:vec![page.accounts[2].clone()],more:false,..page.clone()};
+        let exact=Snapshot::new(detail.clone(),reply.clone(),back).unwrap();
+        assert!(exact.next_page().is_none());assert_eq!(exact.previous_page().unwrap().0,current());
+        assert_eq!(exact.refresh().0,detail);assert!(exact.exact_publication("a03",3));
+        assert!(exact.contains_published("a03",3));assert!(!exact.contains_published("a03",2));
+        assert!(Snapshot::new(next.clone(),Reply{accounts:vec![],more:false,..page.clone()},vec![first()]).is_none());
+        assert_eq!(history,vec![current()]);
+        page.accounts[1].id=page.accounts[0].id.clone();
+        assert!(Snapshot::new(current(),page,vec![]).is_none());
     }
     #[test]fn next_page_uses_last_exact_epoch(){
         let mut page=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,more:true,..Default::default()};
