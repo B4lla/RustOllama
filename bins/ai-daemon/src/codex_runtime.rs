@@ -629,6 +629,24 @@ impl<B: OsStore> Runtime<B> {
         }else if intent.request.resume.is_some()||intent.request.existing_link.is_some(){
             return Err(Error::RecoveryRequired);
         }
+        // A projected ordinary conversation cannot silently acquire a
+        // fresh native thread while local history already exists.
+        // Read under the F01 principal and recheck all bytes atomically
+        // when committing the next queued prompt.
+        let prior=if matches!(intent.request.segment.thread.origin(),ai_provider_gateway::ThreadOrigin::New){
+            let value=self.db.provider_transcript(self.local.storage(),&self.owner,&selection.scope.conversation).await?;
+            match &intent.request.existing_link{
+                Some(link) if link.protocol.as_str().starts_with("ct-")=>{
+                    if value.fingerprints.is_empty()
+                        ||driver.prior_transcript()!=Some(value.fingerprints.as_slice()){
+                        return Err(Error::RecoveryRequired);
+                    }
+                }
+                None if !value.fingerprints.is_empty()=>return Err(Error::RecoveryRequired),
+                _=>{}
+            }
+            Some(value)
+        }else{None};
         let staged=match self.book.view(&selection.scope) {
             Some(view) if !view.awaiting_context && !view.awaiting_checkpoint
                 && (view.current==intent.request.segment
@@ -644,7 +662,11 @@ impl<B: OsStore> Runtime<B> {
         let queued = RunEvent::new(RunEventInput { run: selection.run.clone(), owner: self.owner.clone(),
             correlation, version: Version::V1, sequence: 1, created_ms: now, timestamp_ms: now,
             origin: Origin::ExternalProvider, state: RunState::Queued }).map_err(|_| Error::Principal)?;
-        self.db.append_provider_start_for(self.local.storage(), session, &selection.scope.conversation, &queued, &intent.text).await?;
+        if let Some(prior)=&prior{
+            self.db.append_provider_start_checked(self.local.storage(),session,&selection.scope.conversation,&queued,&intent.text,prior).await?;
+        }else{
+            self.db.append_provider_start_for(self.local.storage(), session, &selection.scope.conversation, &queued, &intent.text).await?;
+        }
         if let Some(candidate)=staged{self.book=candidate;}
         crate::codex_driver::execute(&mut self.db, self.local.storage(), session, &mut self.registry,
             self.service.clone(), intent, &mut self.pool, &mut self.book, &mut self.journal,
@@ -733,9 +755,16 @@ impl<B: OsStore> Runtime<B> {
         if !progress.matches(&self.owner,&selection.scope.conversation,&selection.run){
             return Err(Error::Principal);
         }
+        // Capture the exact prior prefix before the next prompt enters F01.
+        // The lower send path checks it again and commits by CAS.
+        let prior=if matches!(intent.request.segment.thread.origin(),ai_provider_gateway::ThreadOrigin::New)
+            &&intent.request.existing_link.as_ref().is_some_and(|l|l.protocol.as_str().starts_with("ct-")){
+            self.principal().await?;
+            Some(self.db.provider_transcript(self.local.storage(),&self.owner,&selection.scope.conversation).await?)
+        }else{None};
         let cancel=progress.start();
         let result={
-            let mut observed=crate::codex_progress::Host{inner:driver,progress:&mut progress};
+            let mut observed=crate::codex_progress::Host{inner:driver,progress:&mut progress,prior};
             self.send_with_fixed_lease(session,correlation,intent,authority,&mut observed,
                 startup_decoder,decoder,clock,registration_evidence,cancel).await
         };

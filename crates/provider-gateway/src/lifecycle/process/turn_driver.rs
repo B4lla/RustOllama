@@ -147,6 +147,9 @@ pub trait Host: startup::Host {
     /// checkpoint, not merely the fact that the pager reached its end.
     /// Must compare authoritative history and ownership; never infer
     /// a match from the presence of a snapshot.
+    /// Exact pre-prompt local F01 transcript, loaded by the owning runtime
+    /// and rechecked in its queued-message transaction. Never IPC input.
+    fn prior_transcript(&self)->Option<&[[u8;32]]>{None}
     fn review_resumed_history(&mut self,_segment:&Segment,_lease:&Lease,_expected:&NativeLink,
         _observed:&wire_v2::history::Snapshot,_now:u64)->Result<(),Error>{
         Err(Error::Review)
@@ -304,7 +307,19 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
         if !active.history_ready() { return Err(Error::Review); }
         let history=active.history().ok_or(Error::Review)?;
         let expected=existing_link.ok_or(Error::Review)?;
-        host.review_resumed_history(active.segment(),active.lease(),expected,history,clock.now_ms()?)?;
+        // For an ordinary projected conversation, compare the actual
+        // provider messages with the transaction-checked local prefix.
+        // Ownership was independently reviewed at admission and thread
+        // bootstrap. Complex effect history still needs the inner host.
+        let simple_verified=if saved_wire.is_some()
+            && matches!(active.segment().thread.origin(),crate::ThreadOrigin::New){
+            let prior=host.prior_transcript().ok_or(Error::Review)?;
+            if !history.matches_transcript(prior){return Err(Error::Review);}
+            history.simple_chat()
+        }else{false};
+        if !simple_verified{
+            host.review_resumed_history(active.segment(),active.lease(),expected,history,clock.now_ms()?)?;
+        }
         physical.check(clock.now_ms()?)?;
         profile.check_live(clock.now_ms()?)?;
     }

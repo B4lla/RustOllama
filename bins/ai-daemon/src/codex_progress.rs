@@ -84,7 +84,8 @@ impl Drop for Writer{
 
 /// All authorization/evidence callbacks are delegated unchanged to the
 /// trusted host. Progress never authorizes or determines completion.
-pub(crate) struct Host<'a,H>{pub inner:&'a mut H,pub progress:&'a mut Writer}
+pub(crate) struct Host<'a,H>{pub inner:&'a mut H,pub progress:&'a mut Writer,
+    pub prior:Option<ai_persistence::ProviderTranscript>}
 impl<H:driver::Host> startup::Host for Host<'_,H>{
     fn verify_initialize(&mut self,server:&startup::InitializeResponse,release:lifecycle::Digest)->bool{
         self.inner.verify_initialize(server,release)
@@ -106,6 +107,9 @@ impl<H:driver::Host> driver::Host for Host<'_,H>{
     fn thread_plan_resume(&mut self,lease:&Lease,segment:&Segment,connection:&codex::ConnectionId,
         expected:&NativeLink,raw:&str,now:u64)->Result<driver::ThreadPlan,driver::Error>{
         self.inner.thread_plan_resume(lease,segment,connection,expected,raw,now)
+    }
+    fn prior_transcript(&self)->Option<&[[u8;32]]>{
+        self.prior.as_ref().map(|p|p.fingerprints.as_slice())
     }
     fn review_resumed_history(&mut self,segment:&Segment,lease:&Lease,expected:&NativeLink,
         observed:&wire_v2::history::Snapshot,now:u64)->Result<(),driver::Error>{
