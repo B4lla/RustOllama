@@ -1,4 +1,4 @@
-use crate::{Instance, Result, StoreError};
+use crate::{Instance, Result, StoreError, ProviderPrincipal};
 use ai_domain::{ConversationId, CorrelationId, MessageId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, SessionId, Version};
 use sha2::{Digest, Sha256};
 use crate::history::{ImportMessage, MessageRole, MAX_MESSAGE_BYTES};
@@ -46,7 +46,7 @@ struct ProviderPrompt<'a> {
     text: &'a str,
 }
 struct ProviderCompletion<'a> {
-    uid: u32,
+    principal: ProviderPrincipal<'a>,
     session: &'a SessionId,
     conversation: &'a ConversationId,
     messages: &'a [ImportMessage],
@@ -62,7 +62,7 @@ impl Instance {
     /// UID must be obtained by the caller, never accepted as an IPC claim.
     pub async fn append_session_start(&mut self, uid: u32, session: &SessionId, event: &RunEvent) -> Result<()> {
         if event.sequence() != 1 || event.state() != RunState::Queued { return Err(StoreError::InvalidEvent); }
-        self.append_event_inner(event, Some((uid, session)), None, None).await
+        self.append_event_inner(event, Some((ProviderPrincipal::Linux(uid), session)), None, None).await
     }
 
     /// Commit the exact user message, queued event and session binding as
@@ -71,12 +71,17 @@ impl Instance {
     pub async fn append_provider_start(&mut self, uid: u32, session: &SessionId,
         conversation: &ConversationId, event: &RunEvent, text: &str,
     ) -> Result<()> {
+        self.append_provider_start_for(ProviderPrincipal::Linux(uid), session, conversation, event, text).await
+    }
+    pub async fn append_provider_start_for(&mut self, principal: ProviderPrincipal<'_>, session: &SessionId,
+        conversation: &ConversationId, event: &RunEvent, text: &str,
+    ) -> Result<()> {
         if event.sequence() != 1 || event.state() != RunState::Queued
             || event.origin() != Origin::ExternalProvider || text.is_empty()
             || text.len() > MAX_MESSAGE_BYTES || text.contains('\0') {
             return Err(StoreError::InvalidEvent);
         }
-        self.append_event_inner(event, Some((uid, session)), None,
+        self.append_event_inner(event, Some((principal, session)), None,
             Some(ProviderPrompt { conversation, text })).await
     }
 
@@ -85,20 +90,27 @@ impl Instance {
     pub async fn provider_prompt_matches(&self, uid: u32, owner: &OwnerId, run: &RunId,
         session: &SessionId, conversation: &ConversationId, text: &str,
     ) -> Result<bool> {
+        self.provider_prompt_matches_for(ProviderPrincipal::Linux(uid), owner, run, session, conversation, text).await
+    }
+    pub async fn provider_prompt_matches_for(&self, principal: ProviderPrincipal<'_>, owner: &OwnerId, run: &RunId,
+        session: &SessionId, conversation: &ConversationId, text: &str,
+    ) -> Result<bool> {
         if text.is_empty() || text.len() > MAX_MESSAGE_BYTES || text.contains('\0') { return Ok(false); }
+        let mut tx=self.pool.begin().await?;
+        if !principal.matches(&mut *tx,owner).await? {return Ok(false);}
         let id = prompt_id(run)?;
         let ok: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM run r
              JOIN run_session b ON b.owner_id=r.owner_id AND b.run_id=r.run_id
-             JOIN local_owner l ON l.owner_id=r.owner_id
              JOIN conversation_session s ON s.owner_id=b.owner_id AND s.session_id=b.session_id
              JOIN conversation c ON c.owner_id=s.owner_id AND c.conversation_id=s.conversation_id
              JOIN conversation_message m ON m.owner_id=c.owner_id AND m.conversation_id=c.conversation_id
-             WHERE l.singleton=1 AND l.linux_uid=?1 AND r.owner_id=?2 AND r.run_id=?3
-             AND s.session_id=?4 AND s.conversation_id=?5 AND c.deleted_ms IS NULL AND s.closed_ms IS NULL
-             AND r.state='queued' AND r.last_seq=1 AND m.message_id=?6 AND m.role='user' AND m.body=?7)")
-            .bind(i64::from(uid)).bind(owner.as_str()).bind(run.as_str()).bind(session.as_str())
-            .bind(conversation.as_str()).bind(id.as_str()).bind(text).fetch_one(&self.pool).await?;
+             WHERE r.owner_id=?1 AND r.run_id=?2
+             AND s.session_id=?3 AND s.conversation_id=?4 AND c.deleted_ms IS NULL AND s.closed_ms IS NULL
+             AND r.state='queued' AND r.last_seq=1 AND m.message_id=?5 AND m.role='user' AND m.body=?6)")
+            .bind(owner.as_str()).bind(run.as_str()).bind(session.as_str())
+            .bind(conversation.as_str()).bind(id.as_str()).bind(text).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
         Ok(ok == 1)
     }
 
@@ -107,6 +119,11 @@ impl Instance {
     /// the SAME SQLite transaction. Reject stale session, wrong owner,
     /// duplicate message, or replay without publishing partial history.
     pub async fn complete_provider_run(&mut self, uid: u32, session: &SessionId,
+        conversation: &ConversationId, event: &RunEvent, messages: &[ImportMessage],
+    ) -> Result<()> {
+        self.complete_provider_run_for(ProviderPrincipal::Linux(uid), session, conversation, event, messages).await
+    }
+    pub async fn complete_provider_run_for(&mut self, principal: ProviderPrincipal<'_>, session: &SessionId,
         conversation: &ConversationId, event: &RunEvent, messages: &[ImportMessage],
     ) -> Result<()> {
         if event.origin() != Origin::ExternalProvider
@@ -127,10 +144,10 @@ impl Instance {
             }
         }
         self.append_event_inner(event, None, Some(ProviderCompletion {
-            uid, session, conversation, messages,
+            principal, session, conversation, messages,
         }), None).await
     }
-    async fn append_event_inner(&self, event: &RunEvent, binding: Option<(u32, &SessionId)>,
+    async fn append_event_inner(&self, event: &RunEvent, binding: Option<(ProviderPrincipal<'_>, &SessionId)>,
         completion: Option<ProviderCompletion<'_>>, prompt: Option<ProviderPrompt<'_>>) -> Result<()> {
         if event.version() != Version::V1 || event.state() == RunState::Interrupted { return Err(StoreError::InvalidEvent); }
         let seq = integer(event.sequence())?;
@@ -141,22 +158,25 @@ impl Instance {
         let correlation = event.correlation().as_str();
         let state = state_name(event.state());
         let mut tx = self.pool.begin().await?;
+        if let Some((principal,_))=binding {
+            if !principal.matches(&mut *tx,event.owner()).await? {return Err(StoreError::RunBinding);}
+        }
         let existing: Option<(String, i64, i64, i64, String)> = sqlx::query_as(
             "SELECT correlation_id,created_ms,last_seq,last_ms,state FROM run WHERE owner_id=? AND run_id=?")
             .bind(owner).bind(run).fetch_optional(&mut *tx).await?;
         if let Some(c) = &completion {
+            if !c.principal.matches(&mut *tx,event.owner()).await? {return Err(StoreError::RunBinding);}
             // Validate run/session/conversation and owner inside the write
             // transaction. The exact predecessor must still be Preparing.
             let eligible: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM run r
                  JOIN run_session b ON b.owner_id=r.owner_id AND b.run_id=r.run_id
-                 JOIN local_owner l ON l.owner_id=r.owner_id
                  JOIN conversation_session s ON s.owner_id=b.owner_id AND s.session_id=b.session_id
                  JOIN conversation c ON c.owner_id=s.owner_id AND c.conversation_id=s.conversation_id
-                 WHERE l.singleton=1 AND l.linux_uid=?1 AND r.owner_id=?2 AND r.run_id=?3
-                 AND s.session_id=?4 AND s.conversation_id=?5 AND r.state='preparing'
-                 AND r.last_seq=?6 AND s.closed_ms IS NULL AND c.deleted_ms IS NULL)")
-                .bind(i64::from(c.uid)).bind(owner).bind(run).bind(c.session.as_str())
+                 WHERE r.owner_id=?1 AND r.run_id=?2
+                 AND s.session_id=?3 AND s.conversation_id=?4 AND r.state='preparing'
+                 AND r.last_seq=?5 AND s.closed_ms IS NULL AND c.deleted_ms IS NULL)")
+                .bind(owner).bind(run).bind(c.session.as_str())
                 .bind(c.conversation.as_str()).bind(seq.checked_sub(1).ok_or(StoreError::InvalidEvent)?)
                 .fetch_one(&mut *tx).await?;
             if eligible != 1 { return Err(StoreError::RunBinding); }
@@ -167,9 +187,9 @@ impl Instance {
                 sqlx::query("INSERT INTO run(owner_id,run_id,correlation_id,created_ms,last_ms,last_seq,state) VALUES(?,?,?,?,?,?,?)")
                     .bind(owner).bind(run).bind(correlation).bind(created).bind(timestamp).bind(seq).bind(state)
                     .execute(&mut *tx).await?;
-                if let Some((uid, session)) = binding {
-                    let changed = sqlx::query(include_str!("../queries/bind_new_run_session.sql"))
-                        .bind(i64::from(uid)).bind(owner).bind(run).bind(session.as_str())
+                if let Some((_, session)) = binding {
+                    let changed = sqlx::query(include_str!("../queries/bind_provider_run_session.sql"))
+                        .bind(owner).bind(run).bind(session.as_str())
                         .execute(&mut *tx).await?.rows_affected();
                     if changed != 1 { return Err(StoreError::RunBinding); }
                 }
@@ -188,7 +208,7 @@ impl Instance {
             .bind(owner).bind(run).bind(seq).bind(timestamp).bind(origin_name(event.origin())).bind(state)
             .execute(&mut *tx).await?;
         if let Some(prompt) = prompt {
-            let (uid, session) = binding.ok_or(StoreError::RunBinding)?;
+            let (_, session) = binding.ok_or(StoreError::RunBinding)?;
             let matched: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM run_session b
                  JOIN conversation_session s ON s.owner_id=b.owner_id AND s.session_id=b.session_id
@@ -199,15 +219,15 @@ impl Instance {
                 .fetch_one(&mut *tx).await?;
             if matched != 1 { return Err(StoreError::RunBinding); }
             let id = prompt_id(event.run())?;
-            let saved: Option<i64> = sqlx::query_scalar(include_str!("../queries/append_conversation_message.sql"))
-                .bind(i64::from(uid)).bind(prompt.conversation.as_str()).bind(id.as_str())
+            let saved: Option<i64> = sqlx::query_scalar(include_str!("../queries/append_provider_message.sql"))
+                .bind(owner).bind(prompt.conversation.as_str()).bind(id.as_str())
                 .bind("user").bind(prompt.text).bind(timestamp).fetch_optional(&mut *tx).await?;
             if saved.is_none() { return Err(StoreError::HistoryUnavailable); }
         }
         if let Some(c) = completion {
             for message in c.messages {
-                let seq: Option<i64> = sqlx::query_scalar(include_str!("../queries/append_conversation_message.sql"))
-                    .bind(i64::from(c.uid)).bind(c.conversation.as_str())
+                let seq: Option<i64> = sqlx::query_scalar(include_str!("../queries/append_provider_message.sql"))
+                    .bind(owner).bind(c.conversation.as_str())
                     .bind(message.id.as_str()).bind(message.role.as_str()).bind(&message.body)
                     .bind(integer(message.created_ms)?).fetch_optional(&mut *tx).await?;
                 if seq.is_none() { return Err(StoreError::HistoryUnavailable); }

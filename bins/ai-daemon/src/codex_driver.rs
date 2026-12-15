@@ -2,7 +2,7 @@
 //! daemon's existing run/session persistence. No public IPC or CLI route
 //! is enabled until the F01 authority/registry and OS host are installed.
 use ai_domain::{MessageId, Origin, RunEvent, RunEventInput, RunId, RunState, SessionId, Version};
-use ai_persistence::{ImportMessage, Instance, MessageRole, StoreError};
+use ai_persistence::{ImportMessage, Instance, MessageRole, ProviderPrincipal, StoreError};
 use sha2::{Digest, Sha256};
 use ai_provider_gateway::{
     codex::{self, account_registry::Registry, anchor_store::Protection,
@@ -63,7 +63,7 @@ fn terminal(outcome: codex::Outcome) -> Result<RunState, Error> {
 /// local OS identity, never an input from the UI/model. Host, registry and
 /// observer remain mandatory independent services; none are mocked here.
 pub async fn execute<B, A, S, H, O, P, R>(
-    db: &mut Instance, uid: u32, session: &SessionId, registry: &mut Registry<P,R>,
+    db: &mut Instance, principal: ProviderPrincipal<'_>, session: &SessionId, registry: &mut Registry<P,R>,
     service: Arc<Mutex<host::Service<B>>>, intent: codex_runner::Intent,
     pool: &mut Pool, book: &mut Book, journal: &mut Journal, store: &mut S,
     authority: &mut A, driver: &mut H, startup_decoder: &mut startup::Decoder,
@@ -80,11 +80,11 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
     // This route is specifically the authorized local chat, not a remote
     // metadata-only native dispatch. No implicit transcript import.
     if !intent.request.capture_response { return Err(Error::Review); }
-    if !db.provider_run_ready(uid, &owner, &run, session, &selection.scope.conversation).await?
-        || !db.provider_prompt_matches(uid, &owner, &run, session, &conversation, &intent.text).await? {
+    if !db.provider_run_ready_for(principal, &owner, &run, session, &selection.scope.conversation).await?
+        || !db.provider_prompt_matches_for(principal, &owner, &run, session, &conversation, &intent.text).await? {
         return Err(Error::Review);
     }
-    let linked = db.run_session(uid, &run).await?.ok_or(Error::Review)?;
+    let linked = db.provider_run_session(principal, &owner, &run).await?.ok_or(Error::Review)?;
     let project_matches = match (&linked.project, &selection.scope.project) {
         (None, None) => true,
         (Some(p), Some(id)) => &p.project == id && p.workspace == selection.scope.workspace,
@@ -119,7 +119,7 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
             body: text.clone(), created_ms: now,
         }))
         .collect::<Result<Vec<_>, Error>>()?;
-    db.complete_provider_run(uid, session, &conversation, &event, &messages)
+    db.complete_provider_run_for(principal, session, &conversation, &event, &messages)
         .await.map_err(Error::Publication)?;
     Ok(completed)
 }

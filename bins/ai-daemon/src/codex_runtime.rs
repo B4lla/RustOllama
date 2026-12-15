@@ -349,7 +349,7 @@ impl<B: OsStore> Runtime<B> {
             correlation, version: Version::V1, sequence: 1, created_ms: now, timestamp_ms: now,
             origin: Origin::ExternalProvider, state: RunState::Queued }).map_err(|_| Error::Principal)?;
         self.db.append_provider_start(self.uid, session, &selection.scope.conversation, &queued, &intent.text).await?;
-        crate::codex_driver::execute(&mut self.db, self.uid, session, &mut self.registry,
+        crate::codex_driver::execute(&mut self.db, ai_persistence::ProviderPrincipal::Linux(self.uid), session, &mut self.registry,
             self.service.clone(), intent, &mut self.pool, &mut self.book, &mut self.journal,
             &mut self.profile_anchor, authority, driver, startup_decoder, decoder, observer, clock)
             .await.map_err(Error::Driver)
