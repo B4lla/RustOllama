@@ -12,8 +12,11 @@ use crate::credential_broker::{
     supervised::{self, Control, GitSupervisor, LaunchError, PushSupervisor},
 };
 use crate::credential_vault::OsStore;
-use std::{ffi::{OsStr, OsString}, sync::Arc, time::Duration};
+use std::{ffi::{OsStr, OsString}, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
+
+#[cfg(target_os = "linux")]
+pub mod staging;
 
 /// Exact immutable launch scope. No request-derived paths or CLI args
 /// are accepted from workers; the principal resolves the physical review.
@@ -82,10 +85,14 @@ pub struct Identity {
 pub struct Completed {
     identity: Identity,
     report: Report,
+    // Principal-local only. Correlate the actual launch directory with
+    // a pre-pinned staging verifier, not just its opaque registry ID.
+    staging_root: PathBuf,
 }
 impl Completed {
     pub fn identity(&self) -> &Identity { &self.identity }
     pub fn report(&self) -> &Report { &self.report }
+    pub fn staging_root(&self) -> &Path { &self.staging_root }
 }
 
 /// Host evidence must describe this exact completed effect. The provider
@@ -109,6 +116,13 @@ pub enum VerifiedResult {
 /// future must be cancellation-safe and bounded; no new Git execution,
 /// remote mutation, or automatic retry to manufacture a postcondition.
 pub trait PostconditionVerifier {
+    /// Optional synchronous preflight against the actual immutable target,
+    /// before the physical effect. Existing host verifiers still have to
+    /// establish their own trusted evidence. No network or process launch.
+    fn preflight(&self, _access: &Access, _staging: Hash, _root: &Path) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn verify(&mut self, completed: &Completed)
         -> impl std::future::Future<Output = Result<Postcondition, Error>> + '_;
 }
@@ -159,13 +173,14 @@ pub struct ContainedGit<V> {
     task: Option<ContainedTask>,
     identity: Option<Identity>,
     completed: Option<Completed>,
+    staging_root: Option<PathBuf>,
     consumed: bool,
 }
 
 impl<V: PostconditionVerifier> ContainedGit<V> {
     pub fn new(target: Target, verifier: V) -> Self {
         Self { target: Some(target), verifier, task: None, identity: None,
-            completed: None, consumed: false }
+            completed: None, staging_root: None, consumed: false }
     }
 
     /// Check target scope before the grant is redeemed. The generic
@@ -181,6 +196,8 @@ impl<V: PostconditionVerifier> ContainedGit<V> {
         {
             return Err(Error::Configuration);
         }
+        let target = self.target.as_ref().ok_or(Error::Configuration)?;
+        self.verifier.preflight(&target.access, target.staging, &target.review.cwd)?;
         RegisteredRun::start_git(service, clock, grant, peer, live, repo, request, host, self).await
     }
 
@@ -196,6 +213,8 @@ impl<V: PostconditionVerifier> ContainedGit<V> {
         {
             return Err(Error::Configuration);
         }
+        let target = self.target.as_ref().ok_or(Error::Configuration)?;
+        self.verifier.preflight(&target.access, target.staging, &target.review.cwd)?;
         RegisteredRun::start_push(service, clock, grant, peer, live, repo, plan, host, self).await
     }
 
@@ -210,11 +229,15 @@ impl<V: PostconditionVerifier> ContainedGit<V> {
             return Err(LaunchError::Unavailable);
         }
         let target = self.target.take().ok_or(LaunchError::Unavailable)?;
+        self.verifier.preflight(access, staging, &target.review.cwd)
+            .map_err(|_| LaunchError::Unavailable)?;
+        let staging_root = target.review.cwd.clone();
         let task = ContainedTask::spawn(grant, target.into_review(args), control)
             .map_err(|_| LaunchError::Uncertain)?;
         let handle = task.handle();
         self.identity = Some(Identity { grant: *grant, handle, access: access.clone(), staging });
         self.task = Some(task);
+        self.staging_root = Some(staging_root);
         Ok(handle)
     }
 }
@@ -247,7 +270,8 @@ impl<V: PostconditionVerifier> RegisteredCollector for ContainedGit<V> {
         if self.completed.is_none() {
             let report = self.task.as_mut().ok_or(Error::Recovery)?
                 .collect(&grant, handle).await.map_err(|_| Error::Recovery)?;
-            self.completed = Some(Completed { identity: identity.clone(), report });
+            let staging_root = self.staging_root.clone().ok_or(Error::Recovery)?;
+            self.completed = Some(Completed { identity: identity.clone(), report, staging_root });
         }
         let completed = self.completed.as_ref().ok_or(Error::Recovery)?;
         if !clean_success(&completed.report) {

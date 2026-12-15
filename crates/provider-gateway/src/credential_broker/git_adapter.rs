@@ -69,6 +69,10 @@ impl Repository {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Branch(String);
 impl Branch {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn new(name: &str) -> Result<Self, Error> {
         if name.is_empty()
             || name.len() > 200
