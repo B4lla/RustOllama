@@ -284,13 +284,14 @@ impl Library{
     pub async fn apply_verified_default(&self,instance:&mut Instance,host:&mut impl Host,pending:VerifiedDefault,
         confirmed:Hash,authorized:bool,mut progress:impl FnMut(u64)->bool)->Result<default_model::Snapshot>{
         if !authorized||pending.uid!=self.uid||pending.owner!=self.owner||pending.library!=self.snapshot
-            ||pending.review.fingerprint()!=confirmed{return Err(Error::Denied);}
+            ||pending.fingerprint()!=confirmed{return Err(Error::Denied);}
         let selection=pending.review.requested().ok_or(Error::Denied)?;
         let observed=self.verify_selection(instance,host,selection,&mut progress).await?;
         if observed!=pending.observed{return Err(Error::Stale);}
         self.recheck(instance,host).await?;
         if !progress(observed.bytes){return Err(Error::Denied);}
-        let result=instance.apply_default_model(self.uid,pending.review,confirmed,true).await?;
+        let preference_confirmation=pending.review.fingerprint();
+        let result=instance.apply_default_model(self.uid,pending.review,preference_confirmation,true).await?;
         let current=instance.default_model(self.uid,&pending.scope).await.map_err(|_|Error::ReconciliationRequired)?;
         if current!=result||result.direct!=Some(selection){return Err(Error::ReconciliationRequired);}
         self.recheck(instance,host).await.map_err(|_|Error::ReconciliationRequired)?;
@@ -345,10 +346,30 @@ pub struct VerifiedDefault{
     library:db::Snapshot,scope:PreferenceScope,
 }
 impl VerifiedDefault{
-    pub fn fingerprint(&self)->Hash{self.review.fingerprint()}
+    pub fn fingerprint(&self)->Hash{
+        // Bind the ordinary DB preference review to the verified inventory
+        // and registered physical library. The old metadata-only review
+        // hash is not interchangeable with this command's confirmation.
+        verified_default_fingerprint(self.review.fingerprint(),self.library,&self.observed)
+    }
     pub fn previous(&self)->&default_model::Snapshot{self.review.previous()}
     pub fn projected(&self)->Option<&default_model::Resolved>{self.review.projected()}
     pub fn observed(&self)->&VerifiedObservation{&self.observed}
+}
+fn verified_default_fingerprint(preference:Hash,library:db::Snapshot,observed:&VerifiedObservation)->Hash{
+    let mut bytes=b"f17-verified-default-v1".to_vec();
+    bytes.extend_from_slice(&preference);
+    bytes.extend_from_slice(&library.binding.library);
+    bytes.extend_from_slice(&library.binding.volume);
+    bytes.extend_from_slice(&library.binding.locator);
+    bytes.extend_from_slice(&library.revision.to_le_bytes());
+    bytes.extend_from_slice(&observed.inventory);
+    bytes.extend_from_slice(&observed.bytes.to_le_bytes());
+    for id in [&observed.manifest,&observed.blob]{
+        bytes.extend_from_slice(&(id.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(id.as_bytes());
+    }
+    ai_persistence::marketplace_cache::payload_digest(&bytes)
 }
 pub struct PreferredExecution{
     pub selected:default_model::Resolved,pub observed:VerifiedObservation,pub declared_context:u64,
@@ -364,6 +385,20 @@ fn context_ceiling(host:u32,declared:u64)->Result<u32>{
 #[cfg(test)]
 mod execution_connection_tests{
     use super::*;
+    #[test]
+    fn verified_default_confirmation_binds_inventory_and_library(){
+        let mut library=db::Snapshot{binding:db::Binding{library:[1;32],volume:[2;32],locator:[3;32]},
+            revision:1,policy:db::Policy{max_store_bytes:1024,min_free_bytes:1,inventory_limit:1,enabled:true}};
+        let mut observed=VerifiedObservation{manifest:"a".repeat(64),blob:"b".repeat(64),bytes:512,inventory:[4;32]};
+        let preference=[5;32];
+        let first=verified_default_fingerprint(preference,library,&observed);
+        assert_ne!(first,preference);
+        observed.inventory=[6;32];
+        assert_ne!(first,verified_default_fingerprint(preference,library,&observed));
+        observed.inventory=[4;32];
+        library.revision=2;
+        assert_ne!(first,verified_default_fingerprint(preference,library,&observed));
+    }
     #[test]
     fn model_context_can_only_narrow_host_ceiling(){
         assert_eq!(context_ceiling(8192,4096).ok(),Some(4096));
