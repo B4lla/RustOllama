@@ -113,6 +113,9 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
             if expected!=prior{return Err(Error::Review);}
         }
     }
+    let account=selection.snapshot.key.clone();
+    let thread=intent.request.segment.thread.id().clone();
+    let ordinary=matches!(intent.request.segment.thread.origin(),ai_provider_gateway::ThreadOrigin::New);
     let now = clock.now_ms().map_err(Error::Clock)?;
     registry.review_selection(journal, store, selection, now).map_err(Error::Registry)?;
     let preparing = next_event(&queued, RunState::Preparing, now)?;
@@ -132,6 +135,25 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
             body: text.clone(), created_ms: now,
         }))
         .collect::<Result<Vec<_>, Error>>()?;
+    // The existing journal checkpoint was published before the broker
+    // receipt. Reconstruct the intended transcript independently from F01
+    // and captured messages; do not commit a mismatched checkpoint.
+    if ordinary{
+        let anchor=journal.require_published(store).map_err(|_|Error::PublicationContract)?;
+        let saved=journal.checkpoint_view(anchor,&account,&thread).map_err(|_|Error::PublicationContract)?
+            .ok_or(Error::PublicationContract)?;
+        if saved.last_run!=run{return Err(Error::PublicationContract);}
+        if let Some(expected)=saved.local_transcript{
+            let mut fingerprints=prefix.fingerprints.clone();
+            for message in &messages{
+                fingerprints.push(wire_v2::history::message_fingerprint(true,&message.body)
+                    .map_err(|_|Error::PublicationContract)?);
+            }
+            if wire_v2::history::transcript_commitment(&fingerprints)!=expected{
+                return Err(Error::PublicationContract);
+            }
+        }
+    }
     db.complete_provider_run_checked(principal,session,&conversation,&event,&messages,&prefix)
         .await.map_err(Error::Publication)?;
     Ok(completed)

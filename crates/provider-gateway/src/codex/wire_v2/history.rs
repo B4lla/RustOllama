@@ -32,6 +32,16 @@ pub fn message_fingerprint(assistant:bool,text:&str)->Result<Digest,Error>{
     h.update(text.as_bytes());
     Ok(h.finalize().into())
 }
+/// Commitment to the entire ordered local transcript, including the
+/// exact queued user message and the final captured assistant messages.
+/// This is not a provider revision or a proof that effects are resolved.
+pub fn transcript_commitment(messages:&[Digest])->Digest{
+    let mut h=Sha256::new();
+    h.update(b"rust-ai/codex-local-transcript/v1");
+    h.update((messages.len() as u64).to_le_bytes());
+    for message in messages{h.update(message);}
+    h.finalize().into()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]

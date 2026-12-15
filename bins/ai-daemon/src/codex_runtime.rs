@@ -478,6 +478,12 @@ impl<B: OsStore> Runtime<B> {
             return Err(Error::RecoveryRequired);
         }
         self.check_terminal_history(&review.last_run).await?;
+        let checkpoint=self.journal.checkpoint_view(review.anchor,&selection.snapshot.key,segment.thread.id())?
+            .ok_or(Error::RecoveryRequired)?;
+        if let Some(expected)=checkpoint.local_transcript{
+            let prior=self.db.provider_transcript(self.local.storage(),&self.owner,&selection.scope.conversation).await?;
+            if wire_v2::history::transcript_commitment(&prior.fingerprints)!=expected{return Err(Error::RecoveryRequired);}
+        }
         if self.journal.require_published(&mut self.profile_anchor)?!=review.anchor{
             return Err(Error::RecoveryRequired);
         }
@@ -523,6 +529,10 @@ impl<B: OsStore> Runtime<B> {
             .ok_or(Error::RecoveryRequired)?;
         if linked.conversation!=selection.scope.conversation{return Err(Error::RecoveryRequired);}
         self.check_terminal_history(&checkpoint.last_run).await?;
+        if let Some(expected)=checkpoint.local_transcript{
+            let prior=self.db.provider_transcript(self.local.storage(),&self.owner,&selection.scope.conversation).await?;
+            if wire_v2::history::transcript_commitment(&prior.fingerprints)!=expected{return Err(Error::RecoveryRequired);}
+        }
         self.service.lock().await.select_codex_profile(&self.journal,&mut self.profile_anchor,
             clock,selection).await.map_err(Error::Accounts)?;
         if self.journal.require_published(&mut self.profile_anchor)?!=anchor{return Err(Error::RecoveryRequired);}
@@ -635,6 +645,9 @@ impl<B: OsStore> Runtime<B> {
         // when committing the next queued prompt.
         let prior=if matches!(intent.request.segment.thread.origin(),ai_provider_gateway::ThreadOrigin::New){
             let value=self.db.provider_transcript(self.local.storage(),&self.owner,&selection.scope.conversation).await?;
+            if let Some(expected)=checkpoint.as_ref().and_then(|c|c.local_transcript){
+                if wire_v2::history::transcript_commitment(&value.fingerprints)!=expected{return Err(Error::RecoveryRequired);}
+            }
             match &intent.request.existing_link{
                 Some(link) if link.protocol.as_str().starts_with("ct-")=>{
                     if value.fingerprints.is_empty()

@@ -240,6 +240,11 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         Ok(self.host.take_chat_messages()?)
     }
 
+    pub(crate) fn bind_transcript(&mut self,digest:Digest)->Result<(),Error>{
+        if self.terminal().is_none()||self.pending()||self.approvals_unresolved(){return Err(Error::State);}
+        Ok(self.host.bind_transcript(digest)?)
+    }
+
     pub async fn read_quota(&mut self, decoder: &wire_v2::Decoder, timeout_ms: u64,
         clock: impl FnMut() -> u64) -> Result<codex::Ticket, Error> {
         Ok(self.process.as_mut().ok_or(Error::State)?.read_quota_pinned(self.pool,

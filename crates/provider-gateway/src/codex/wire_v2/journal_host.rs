@@ -65,6 +65,7 @@ pub struct JournalHost<'a, A: Authority, S: AnchorStore> {
     authority: &'a mut A,
     state: State,
     chat: Option<super::chat_stream::Capture>,
+    transcript:Option<Digest>,
 }
 impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
     /// Initial intent must have been durably published via commit_acquire.
@@ -78,7 +79,7 @@ impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
             lease.clone(), connection.clone(), now)?;
         Ok(Self { journal, store, authority, state: State::Active(Run {
             lease, segment, connection, generation, scope,
-        }), chat: None })
+        }), chat: None,transcript:None })
     }
     pub(crate) fn validate_native_mapping(&mut self,thread:&NativeThreadRef,digest:Digest)->Result<(),Error>{
         self.active()?;
@@ -100,7 +101,12 @@ impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
             None => Ok(Vec::new()),
         }
     }
-    pub(crate) fn discard_chat(&mut self) { self.chat = None; }
+    pub(crate) fn discard_chat(&mut self) { self.chat = None; self.transcript=None; }
+    pub(crate) fn bind_transcript(&mut self,digest:Digest)->Result<(),Error>{
+        self.active()?;
+        if self.chat.is_some()||self.transcript.is_some()||digest==[0;32]{return Err(Error::Correlation);}
+        self.transcript=Some(digest);Ok(())
+    }
     pub(crate) fn take_chat_messages(&mut self) -> Result<Vec<String>, Error> {
         match self.chat.take() {
             Some(chat) => chat.finish(),
@@ -299,7 +305,9 @@ impl<A: Authority, S: AnchorStore> Host for JournalHost<'_, A, S> {
         let review = self.authority.review_park(retention, run.generation, now)?;
         if review.generation != run.generation { return Err(Error::Correlation); }
         let wire=self.authority.projected_wire_thread()?;
-        self.journal.commit_retention_with_wire(now, self.store, retention, &review, book,wire.as_deref())
+        let transcript=self.transcript.take();
+        if transcript.is_some()&&wire.is_none(){return Err(Error::Correlation);}
+        self.journal.commit_retention_with_wire(now, self.store, retention, &review, book,wire.as_deref(),transcript)
             .map_err(|_| Error::Unsupported)?;
         self.state = State::Retained { retention: retention.clone(),
             generation: run.generation, connection: run.connection };

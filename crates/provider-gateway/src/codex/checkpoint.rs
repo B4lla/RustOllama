@@ -68,10 +68,15 @@ pub(crate) struct Saved {
     // present only for newly verified projected threads.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub(crate) wire_thread:Option<String>,
+    /// Optional commitment to the intended F01 publication. No message
+    /// contents or extra identifiers are written into the journal.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(crate) local_transcript:Option<Digest>,
 }
 impl Saved {
     pub(crate) fn valid(&self)->bool{
         self.stamp.valid()&&self.profile_generation>0&&[self.profile,self.identity,self.release,self.native,self.checkpoint].into_iter().all(nonzero)
+            &&self.local_transcript.is_none_or(|d|nonzero(d)&&self.wire_thread.is_some())
             &&valid_id(&self.run)&&[&self.mapping_evidence,&self.terminal_evidence,&self.checkpoint_evidence].into_iter().all(|s|valid_id(s))
             &&self.mapping_evidence!=self.terminal_evidence&&self.mapping_evidence!=self.checkpoint_evidence&&self.terminal_evidence!=self.checkpoint_evidence
     }
@@ -92,12 +97,14 @@ pub struct CheckpointView {
     pub thread:ThreadId,pub segment_generation:u64,pub profile_generation:u64,
     pub workspace_revision:Digest,pub policy_revision:Digest,pub history:Digest,
     pub profile:Digest,pub identity:Digest,pub release:Digest,pub native:Digest,pub checkpoint:Digest,pub last_run:RunId,
+    /// Principal-local only. Never expose in account pickers or IPC.
+    pub local_transcript:Option<Digest>,
 }
 impl Saved {
     pub(crate) fn view(&self)->Option<CheckpointView>{Some(CheckpointView{
         thread:ThreadId::parse(&self.stamp.thread).ok()?,segment_generation:self.stamp.generation,profile_generation:self.profile_generation,
         workspace_revision:self.stamp.workspace,policy_revision:self.stamp.policy,history:self.stamp.history,profile:self.profile,
-        identity:self.identity,release:self.release,native:self.native,checkpoint:self.checkpoint,last_run:RunId::parse(&self.run).ok()?,
+        identity:self.identity,release:self.release,native:self.native,checkpoint:self.checkpoint,last_run:RunId::parse(&self.run).ok()?,local_transcript:self.local_transcript,
     })}
 }
 /// Fresh principal observation, not an incoming provider/IPC assertion.

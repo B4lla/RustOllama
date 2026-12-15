@@ -363,6 +363,20 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
                     || !completion.permissions_resolved { return Err(Error::Review); }
                 let tokens = completion.tokens;
                 let responses = active.take_chat_messages()?;
+                // Bind the exact intended local publication to the existing
+                // anchored checkpoint before closing the process. The F01
+                // driver will independently recompute this after receipt.
+                if native.as_str().starts_with("ct-")
+                    &&matches!(active.segment().thread.origin(),crate::ThreadOrigin::New){
+                    let prior=if resumed{host.prior_transcript().ok_or(Error::Review)?}
+                        else{&[]};
+                    let mut fingerprints=prior.to_vec();
+                    fingerprints.push(wire_v2::history::message_fingerprint(false,text).map_err(|_|Error::Review)?);
+                    for response in &responses{
+                        fingerprints.push(wire_v2::history::message_fingerprint(true,response).map_err(|_|Error::Review)?);
+                    }
+                    active.bind_transcript(wire_v2::history::transcript_commitment(&fingerprints))?;
+                }
                 active.park(clock.now_ms()?, completion.observation, completion.checkpoint, decoder)?;
                 let segment = active.segment().clone();
                 physical.closing(clock.now_ms()?)?;

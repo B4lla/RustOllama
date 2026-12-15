@@ -311,7 +311,8 @@ impl State {
                 if let Some(old)=self.checkpoints.get(&index){
                     if claim.previous!=Some(old.checkpoint)||saved.native!=old.native
                         ||saved.checkpoint==old.checkpoint
-                        ||old.wire_thread.as_ref().is_some_and(|raw|saved.wire_thread.as_ref()!=Some(raw)){
+                        ||old.wire_thread.as_ref().is_some_and(|raw|saved.wire_thread.as_ref()!=Some(raw))
+                        ||(old.local_transcript.is_some()&&saved.local_transcript.is_none()){
                         return Err(Error::Stale);
                     }
                 }else if claim.previous.is_some(){return Err(Error::Stale);}
@@ -919,7 +920,7 @@ impl Journal {
             ||c.native.thread!=*thread||c.native.history!=c.segment.history{return Err(Error::Review);}
         let saved=Saved{stamp:Stamp::from_segment(&c.segment).ok_or(Error::Review)?,profile_generation:generation,
             profile:c.native.profile,identity:c.native.identity,release:p.release,native:c.native.native,checkpoint:c.native.checkpoint,
-            run:run.as_str().into(),mapping_evidence:c.native.evidence.as_str().into(),terminal_evidence:c.terminal.as_str().into(),checkpoint_evidence:c.evidence.as_str().into(),wire_thread:None};
+            run:run.as_str().into(),mapping_evidence:c.native.evidence.as_str().into(),terminal_evidence:c.terminal.as_str().into(),checkpoint_evidence:c.evidence.as_str().into(),wire_thread:None,local_transcript:None};
         Ok((key, saved))
     }
 
@@ -928,13 +929,15 @@ impl Journal {
     /// before admitting any subsequent provider effect.
     pub fn park_checkpointed(&mut self, now: u64, anchor: Anchor, review: &ParkReview,
         book: &Book, thread: &ThreadId) -> Result<Anchor, Error> {
-        self.park_checkpointed_with_wire(now,anchor,review,book,thread,None)
+        self.park_checkpointed_with_wire(now,anchor,review,book,thread,None,None)
     }
     fn park_checkpointed_with_wire(&mut self, now:u64, anchor:Anchor, review:&ParkReview,
-        book:&Book,thread:&ThreadId,wire:Option<&str>)->Result<Anchor,Error>{
+        book:&Book,thread:&ThreadId,wire:Option<&str>,transcript:Option<Digest>)->Result<Anchor,Error>{
         if self.anchor()? != anchor || !review.current(now) { return Err(Error::Review); }
         let (key, mut saved) = self.saved_checkpoint(&review.account, review.generation, &review.run, book, thread)?;
         saved.wire_thread=wire.map(str::to_owned);
+        saved.local_transcript=transcript;
+        if !saved.valid(){return Err(Error::Review);}
         if !saved.wire_matches(&key.owner,&key.provider,&key.account){return Err(Error::Review);}
         let completed = book.completed_checkpoint(thread, &review.run).ok_or(Error::Review)?;
         if completed.pending.worker.epoch != review.child.worker_epoch
@@ -1025,10 +1028,10 @@ impl Journal {
     pub fn commit_retention(&mut self, now: u64, store: &mut impl AnchorStore,
         retention: &Retention, review: &ParkReview, book: &Book,
     ) -> Result<Anchor, Error> {
-        self.commit_retention_with_wire(now,store,retention,review,book,None)
+        self.commit_retention_with_wire(now,store,retention,review,book,None,None)
     }
     pub(crate) fn commit_retention_with_wire(&mut self,now:u64,store:&mut impl AnchorStore,
-        retention:&Retention,review:&ParkReview,book:&Book,wire:Option<&str>)->Result<Anchor,Error>{
+        retention:&Retention,review:&ParkReview,book:&Book,wire:Option<&str>,transcript:Option<Digest>)->Result<Anchor,Error>{
         if !retention.matches_review(review) { return Err(Error::Review); }
         let completed = book.completed_checkpoint(retention.segment.thread.id(), &retention.previous.run)
             .ok_or(Error::Review)?;
@@ -1038,7 +1041,7 @@ impl Journal {
             return Err(Error::Review);
         }
         let previous = store.current()?;
-        let next = self.park_checkpointed_with_wire(now, previous, review, book, retention.segment.thread.id(),wire)?;
+        let next = self.park_checkpointed_with_wire(now, previous, review, book, retention.segment.thread.id(),wire,transcript)?;
         publish_anchor(store, previous, next)?;
         Ok(next)
     }
@@ -2157,7 +2160,7 @@ mod tests {
     }
     fn stamp()->Stamp{Stamp{thread:"thread".into(),selection:[8;32],generation:1,workspace:[7;32],policy:[4;32],history:[9;32]}}
     fn saved()->Saved{Saved{stamp:stamp(),profile_generation:1,profile:[1;32],identity:[6;32],release:[2;32],native:[10;32],checkpoint:[11;32],
-        run:"run".into(),mapping_evidence:"mapping".into(),terminal_evidence:"terminal".into(),checkpoint_evidence:"checkpoint".into(),wire_thread:None}}
+        run:"run".into(),mapping_evidence:"mapping".into(),terminal_evidence:"terminal".into(),checkpoint_evidence:"checkpoint".into(),wire_thread:None,local_transcript:None}}
     #[test]
     fn historical_anchor_requires_exact_checksum_after_reopen(){
         let d=tempfile::tempdir().unwrap();let path=d.path().join("profiles.log");let k=key("a");
