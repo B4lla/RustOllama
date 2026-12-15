@@ -103,6 +103,19 @@ impl ConnectorManager {
         self.installed.insert(manifest.connector.clone(), manifest);
         Ok(())
     }
+    /// Restore a complete authoritative remote inventory atomically into
+    /// a fresh manager. No account, token or exposure is restored.
+    pub(crate) fn restore_remote_manifests(&mut self, manifests:Vec<Manifest>)->Result<(),Error>{
+        if !self.installed.is_empty()||!self.accounts.is_empty()||manifests.len()>MAX_ENTRIES{return Err(Error::Denied);}
+        let mut next=BTreeMap::new();
+        for m in manifests{
+            if m.transport!=Transport::RemoteHttp||!part(&m.connector)||!part(&m.version)||!digest(&m.manifest_sha256){
+                return Err(Error::Invalid);
+            }
+            if next.insert(m.connector.clone(),m).is_some(){return Err(Error::Duplicate);}
+        }
+        self.bump()?;self.installed=next;Ok(())
+    }
     pub fn uninstall(&mut self, connector: &str) -> Result<(), Error> {
         self.bump()?;
         self.accounts.retain(|key, _| key.connector != connector);
