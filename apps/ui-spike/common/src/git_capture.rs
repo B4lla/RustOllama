@@ -30,15 +30,15 @@ pub(crate) fn split_startup_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsS
 
 // Operator-selected trusted Git executable. No PATH lookup or automatic root discovery.
 #[cfg(all(target_os="linux",feature="offline-db"))]
-pub(crate) fn split_project_git(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<PathBuf>)>{
-    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--project-git").then_some(i)).collect();
+pub(crate) fn split_project_git(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<(PathBuf,bool)>)>{
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--project-git"||a=="--project-git-write-lab").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
     let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--project-git requires an existing absolute canonical trusted Git executable");
     let i=positions[0];
     if positions.len()!=1||i==0||i.checked_add(2)!=Some(args.len()){return Err(invalid());}
     let tail=args.split_off(i);let path=PathBuf::from(&tail[1]);
     if !valid_executable(&path){return Err(invalid());}
-    Ok((args,Some(path)))
+    Ok((args,Some((path,tail[0]=="--project-git-write-lab"))))
 }
 #[cfg(all(target_os="linux",feature="offline-db"))]
 fn valid_executable(path:&Path)->bool{
@@ -69,7 +69,7 @@ fn run_git(root:&Path,binary:&Path,args:&[&str],flag:&AtomicBool)->Result<Vec<u8
         .env("GIT_DIR",&git).env("GIT_WORK_TREE",root)
         .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
         .env("GIT_TERMINAL_PROMPT","0").env("GIT_OPTIONAL_LOCKS","0").env("LC_ALL","C")
-        .args(["--no-pager","--no-optional-locks","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",
+        .args(["--no-pager","--no-optional-locks","--literal-pathspecs","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",
             "-c","core.untrackedCache=false","-c","core.preloadIndex=false","-c","status.submoduleSummary=false",
             "-c","color.ui=false","-c","core.quotePath=true"])
         .args(args)
@@ -112,6 +112,68 @@ fn run_git(root:&Path,binary:&Path,args:&[&str],flag:&AtomicBool)->Result<Vec<u8
 #[cfg(all(target_os="linux",feature="offline-db"))]
 fn read_live(root:&Path,binary:&Path,flag:&AtomicBool)->Result<Snapshot,Failure>{
     parse(&run_git(root,binary,&["status","--porcelain=v2","--branch","-z","--untracked-files=all","--ignore-submodules=all"],flag)?)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum IndexKind{Stage,Unstage}
+#[derive(Clone)]
+struct IndexPlan{kind:IndexKind,entry:Entry,observed:Snapshot}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum IndexReceipt{Applied,Rejected,Uncertain}
+fn literal_file(entry:&Entry)->Option<&str>{
+    let path=std::str::from_utf8(&entry.path).ok()?;
+    if path.len()>1024||path.contains('\\')||path.chars().any(|c|c.is_control())||
+        path.split('/').any(|p|p.is_empty()||p=="."||p==".."||p.eq_ignore_ascii_case(".git")){return None;}
+    if !matches!(entry.kind,EntryKind::Ordinary|EntryKind::Untracked)||entry.submodule.is_some()||
+        entry.original_path.is_some()||entry.modes.iter().any(|m|!matches!(m.as_str(),"100644"|"100755"|"000000")){return None;}
+    Some(path)
+}
+fn index_plan(snapshot:&Snapshot,entry:&Entry,kind:IndexKind)->Option<IndexPlan>{
+    literal_file(entry)?;
+    match kind{
+        IndexKind::Stage if entry.unstaged()||entry.kind==EntryKind::Untracked=>{},
+        IndexKind::Unstage if entry.staged()&&matches!(&snapshot.head,Head::Commit(_))=>{},
+        _=>return None,
+    }
+    Some(IndexPlan{kind,entry:entry.clone(),observed:snapshot.clone()})
+}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+fn stage_target(root:&Path,entry:&Entry)->Result<(),Failure>{
+    let logical=literal_file(entry).ok_or(Failure::UnsafeFile)?;
+    let path=root.join(logical);
+    let parent=path.parent().ok_or(Failure::UnsafeFile)?;
+    if fs::canonicalize(parent).map_err(|_|Failure::UnsafeFile)?!=parent{return Err(Failure::UnsafeFile);}
+    match fs::symlink_metadata(&path){
+        Ok(m) if m.is_file()&&fs::canonicalize(&path).is_ok_and(|p|p==path)=>Ok(()),
+        Err(e) if e.kind()==io::ErrorKind::NotFound&&entry.xy.is_some_and(|xy|xy[1]==b'D')=>Ok(()),
+        _=>Err(Failure::UnsafeFile),
+    }
+}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+fn mutate_index(root:&Path,binary:&Path,plan:IndexPlan,flag:&AtomicBool)->GitResult{
+    let reject=||GitResult::Index(IndexReceipt::Rejected,None);
+    let uncertain=||GitResult::Index(IndexReceipt::Uncertain,None);
+    let Some(path)=literal_file(&plan.entry)else{return reject();};
+    // Reject changes in the entire observed porcelain snapshot. This is
+    // not a content hash or atomic index CAS; the repo must be quiescent.
+    let Ok(fresh)=read_live(root,binary,flag)else{return reject();};
+    if fresh!=plan.observed||!fresh.entries.contains(&plan.entry){return reject();}
+    if plan.kind==IndexKind::Stage&&stage_target(root,&plan.entry).is_err(){return reject();}
+    let args=match plan.kind{
+        IndexKind::Stage=>vec!["add","--",path],
+        IndexKind::Unstage=>vec!["restore","--staged","--source=HEAD","--no-recurse-submodules","--",path],
+    };
+    if run_git(root,binary,&args,flag).is_err(){return uncertain();}
+    let Ok(after)=read_live(root,binary,flag)else{return uncertain();};
+    if after.head!=fresh.head||after.branch!=fresh.branch{return uncertain();}
+    let selected=after.entries.iter().find(|e|e.path==plan.entry.path);
+    let verified=match plan.kind{
+        IndexKind::Stage=>selected.is_none_or(|e|e.kind==EntryKind::Ordinary&&e.staged()&&!e.unstaged()),
+        IndexKind::Unstage=>selected.is_none_or(|e|!e.staged()&&matches!(e.kind,EntryKind::Ordinary|EntryKind::Untracked)),
+    };
+    if !verified{return uncertain();}
+    // Never claim a verified operation if unrelated status entries changed.
+    if !fresh.entries.iter().filter(|e|e.path!=plan.entry.path).eq(after.entries.iter().filter(|e|e.path!=plan.entry.path)){return uncertain();}
+    GitResult::Index(IndexReceipt::Applied,Some(after))
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub enum ProjectDiffKind{Staged,Unstaged}
@@ -192,7 +254,7 @@ impl GitCaptureFilter {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GitCaptureCommand { Open, Close, Load, Cancel, Filter(GitCaptureFilter), Previous, Next, Select(usize), DiffStaged, DiffUnstaged, DiffBack, DiffPrevious, DiffNext }
+pub enum GitCaptureCommand { Open, Close, Load, Cancel, Filter(GitCaptureFilter), Previous, Next, Select(usize), DiffStaged, DiffUnstaged, DiffBack, DiffPrevious, DiffNext, PrepareStage, PrepareUnstage, ConfirmIndex, DiscardIndex }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure { Io, UnsafeFile, Changed, Limit, Invalid, Worker, Cancelled, Repository, Timeout }
 
@@ -306,15 +368,18 @@ pub struct GitCaptureRequest { revision: u64, path: PathBuf, cancel: Arc<AtomicB
     #[cfg(all(target_os="linux",feature="offline-db"))]
     live_binary:Option<PathBuf>,
     diff_kind:Option<ProjectDiffKind>,
+    index_plan:Option<IndexPlan>,
 }
-enum GitResult{Status(Snapshot),Diff(ProjectDiffKind,DiffReview)}
+enum GitResult{Status(Snapshot),Diff(ProjectDiffKind,DiffReview),Index(IndexReceipt,Option<Snapshot>)}
 pub struct GitCaptureCompletion { revision: u64, result: Result<GitResult, Failure> }
 impl GitCaptureRequest {
     pub fn revision(&self) -> u64 { self.revision }
     pub fn run(self) -> GitCaptureCompletion {
         #[cfg(all(target_os="linux",feature="offline-db"))]
         if let Some(binary)=&self.live_binary{
-            let result=if let Some(kind)=self.diff_kind{
+            let result=if let Some(plan)=self.index_plan{
+                Ok(mutate_index(&self.path,binary,plan,&self.cancel))
+            }else if let Some(kind)=self.diff_kind{
                 read_project_diff(&self.path,binary,kind,&self.cancel).map(|d|GitResult::Diff(kind,d))
             }else{read_live(&self.path,binary,&self.cancel).map(GitResult::Status)};
             return GitCaptureCompletion{revision:self.revision,result};
@@ -328,6 +393,11 @@ pub(crate) struct GitCapture {
     #[cfg(all(target_os="linux",feature="offline-db"))]
     live_binary:Option<PathBuf>,
     project_scope:Option<String>,
+    git_write_opt_in:bool,
+    scope_write:bool,
+    index_plan:Option<IndexPlan>,
+    index_inflight:bool,
+    index_receipt:Option<IndexReceipt>,
     active: bool,
     revision: u64,
     pending: Option<GitCaptureRequest>,
@@ -346,7 +416,7 @@ pub(crate) struct GitCapture {
 }
 impl Default for GitCapture {
     fn default() -> Self {
-        Self { path:None, #[cfg(all(target_os="linux",feature="offline-db"))] live_binary:None, project_scope:None, active:false, revision:0, pending:None, running:None, failure:None,
+        Self { path:None, #[cfg(all(target_os="linux",feature="offline-db"))] live_binary:None, project_scope:None, git_write_opt_in:false,scope_write:false,index_plan:None,index_inflight:false,index_receipt:None, active:false, revision:0, pending:None, running:None, failure:None,
             snapshot:None, diff:None,diff_loading:None,diff_start:0, counts:[0;6], indices:Vec::new(), filter:GitCaptureFilter::All, start:0,
             selected:None, view:Display::empty(Panel::Changes,0) }
     }
@@ -359,15 +429,22 @@ impl Drop for GitCapture {
 impl GitCapture {
     pub(crate) fn configure(&mut self, path: PathBuf) { self.path = Some(path); }
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    pub(crate) fn configure_project_git(&mut self,binary:PathBuf){self.live_binary=Some(binary);}
+    pub(crate) fn configure_project_git(&mut self,binary:PathBuf,write:bool){self.live_binary=Some(binary);self.git_write_opt_in=write;}
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    pub(crate) fn map_project(&mut self,root:PathBuf,scope:String){
-        if self.live_binary.is_none(){return;}
-        if self.path.as_ref()==Some(&root)&&self.project_scope.as_ref()==Some(&scope){return;}
+    pub(crate) fn map_project(&mut self,root:PathBuf,scope:String,write:bool){
+        if self.live_binary.is_none()||self.index_inflight{return;}
+        if self.path.as_ref()==Some(&root)&&self.project_scope.as_ref()==Some(&scope)&&self.scope_write==write{return;}
         self.leave();
         // Keep the old worker draining with its cancellation flag. Its
         // completion cannot be accepted as a snapshot of the new root.
-        self.path=Some(root);self.project_scope=Some(scope);
+        self.path=Some(root);self.project_scope=Some(scope);self.scope_write=write;self.index_receipt=None;
+    }
+    pub(crate) fn mutation_in_flight(&self)->bool{self.index_inflight}
+    fn selected_plan(&self,kind:IndexKind)->Option<IndexPlan>{
+        if !self.git_write_opt_in||!self.scope_write||self.project_scope.is_none()||
+            self.busy()||self.index_receipt==Some(IndexReceipt::Uncertain){return None;}
+        let snapshot=self.snapshot.as_ref()?;
+        index_plan(snapshot,snapshot.entries.get(self.selected?)?,kind)
     }
     pub(crate) fn active(&self) -> bool { self.active }
     pub(crate) fn display(&self) -> &Display { &self.view }
@@ -381,7 +458,8 @@ impl GitCapture {
     }
     fn can(&self, command: GitCaptureCommand) -> bool {
         use GitCaptureCommand::*;
-        if self.path.is_none() || self.revision == u64::MAX { return false; }
+        if self.path.is_none() || self.revision == u64::MAX || self.index_inflight { return false; }
+        if self.index_plan.is_some(){return self.active&&!self.busy()&&matches!(command,ConfirmIndex|DiscardIndex);}
         if self.diff.is_some()||self.diff_loading.is_some(){
             return match command{
                 Close=>self.active,
@@ -394,7 +472,9 @@ impl GitCapture {
         }
         match command {
             DiffStaged|DiffUnstaged=>self.active&&!self.busy()&&self.project_scope.is_some()&&self.snapshot.is_some(),
-            DiffBack|DiffPrevious|DiffNext=>false,
+            PrepareStage=>self.active&&self.selected_plan(IndexKind::Stage).is_some(),
+            PrepareUnstage=>self.active&&self.selected_plan(IndexKind::Unstage).is_some(),
+            ConfirmIndex|DiscardIndex|DiffBack|DiffPrevious|DiffNext=>false,
             Open => !self.active,
             Close => self.active,
             Load => self.active && !self.busy(),
@@ -414,6 +494,8 @@ impl GitCapture {
         use GitCaptureCommand::*;
         if self.path.is_none() { return Vec::new(); }
         let spec = |id, label, command, selected| ControlSpec { id, label, action:self.action(command), selected };
+        if self.index_inflight{return Vec::new();}
+        if self.index_plan.is_some(){return vec![spec("git-index-confirm",Text::GitIndexConfirm,ConfirmIndex,false),spec("git-index-discard",Text::GitIndexDiscard,DiscardIndex,false)];}
         if !self.active {
             return vec![spec("git-capture-open", if self.project_scope.is_some(){Text::GitProjectOpen}else{Text::GitCaptureOpen}, Open, false)];
         }
@@ -433,6 +515,10 @@ impl GitCapture {
             if self.project_scope.is_some(){
                 controls.push(spec("git-diff-staged",Text::GitProjectDiffStaged,DiffStaged,false));
                 controls.push(spec("git-diff-unstaged",Text::GitProjectDiffUnstaged,DiffUnstaged,false));
+                if self.git_write_opt_in&&self.scope_write{
+                    controls.push(spec("git-stage",Text::GitStage,PrepareStage,false));
+                    controls.push(spec("git-unstage",Text::GitUnstage,PrepareUnstage,false));
+                }
             }
             controls.extend(GitCaptureFilter::ALL.into_iter().map(|filter|
                 spec(filter.id(), filter.label(), Filter(filter), self.filter == filter)));
@@ -442,7 +528,7 @@ impl GitCapture {
         controls
     }
     fn clear_snapshot(&mut self) {
-        self.diff=None;self.diff_loading=None;self.diff_start=0;
+        self.index_plan=None;self.diff=None;self.diff_loading=None;self.diff_start=0;
         self.snapshot = None; self.indices.clear(); self.counts = [0;6]; self.start = 0;
         self.filter = GitCaptureFilter::All; self.selected = None;
     }
@@ -453,6 +539,7 @@ impl GitCapture {
         self.failure = Some(Failure::Cancelled);
     }
     pub(crate) fn leave(&mut self) {
+        if self.index_inflight{return;}
         if !self.active { let _ = self.advance(); return; }
         self.cancel();
         self.active = false;
@@ -478,8 +565,22 @@ impl GitCapture {
                 self.pending = Some(GitCaptureRequest { revision:self.revision, path, cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),
-                    diff_kind:None,
+                    diff_kind:None,index_plan:None,
                 });
+            }
+            PrepareStage|PrepareUnstage=>{
+                let kind=if command==PrepareStage{IndexKind::Stage}else{IndexKind::Unstage};
+                self.index_plan=self.selected_plan(kind);
+                if self.index_plan.is_none(){return false;}
+            }
+            DiscardIndex=>{self.index_plan=None;},
+            ConfirmIndex=>{
+                let Some(path)=self.path.clone()else{return false;};
+                let Some(plan)=self.index_plan.take()else{return false;};
+                self.clear_snapshot();self.failure=None;self.index_receipt=None;self.index_inflight=true;
+                self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
+                    #[cfg(all(target_os="linux",feature="offline-db"))]
+                    live_binary:self.live_binary.clone(),diff_kind:None,index_plan:Some(plan)});
             }
             DiffStaged|DiffUnstaged=>{
                 let Some(path)=self.path.clone()else{return false;};
@@ -488,7 +589,7 @@ impl GitCapture {
                 self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),
-                    diff_kind:Some(kind),
+                    diff_kind:Some(kind),index_plan:None,
                 });
             }
             DiffBack=>{self.diff=None;self.diff_loading=None;self.diff_start=0;self.failure=None;},
@@ -515,6 +616,23 @@ impl GitCapture {
         if *running != completion.revision { return false; }
         let cancelled = flag.load(Ordering::Acquire) || !self.active;
         self.running = None;
+        if self.index_inflight{
+            self.index_inflight=false;self.clear_snapshot();
+            match completion.result{
+                Ok(GitResult::Index(receipt,snapshot))=>{
+                    self.index_receipt=Some(receipt);
+                    if let Some(s)=snapshot{
+                        for entry in &s.entries{for filter in GitCaptureFilter::ALL{
+                            if filter.matches(entry){self.counts[filter.index()]+=1;}
+                        }}
+                        self.snapshot=Some(s);self.reindex();
+                    }
+                }
+                _=>self.index_receipt=Some(IndexReceipt::Uncertain),
+            }
+            if self.index_receipt!=Some(IndexReceipt::Applied){self.failure=Some(Failure::Changed);}
+            let _=self.advance();self.rebuild(locale);return true;
+        }
         let requested_diff=self.diff_loading.take();
         self.failure = None;
         if let Some(kind)=requested_diff{
@@ -539,9 +657,10 @@ impl GitCapture {
                         }
                     }
                     self.snapshot = Some(snapshot);
+                    self.index_receipt=None;
                     self.reindex();
                 }
-                Ok(GitResult::Diff(..))=>self.failure=Some(Failure::Invalid),
+                Ok(GitResult::Diff(..)|GitResult::Index(..))=>self.failure=Some(Failure::Invalid),
                 Err(failure) => self.failure = Some(failure),
             }
         }
@@ -590,6 +709,21 @@ impl GitCapture {
             vec![format!("{}: {scope}",tr(locale,"Mapped project Git status (local observation)","Estado Git del proyecto asociado (observación local)"))]
         }else{vec![tr(locale,"Offline Git status capture · not a live repository",
             "Captura Git offline · no es un repositorio en vivo").into()]};
+        if self.index_inflight{
+            lines.push(tr(locale,"Confirmed Git index operation in progress; do not terminate.","Operación confirmada del índice Git en curso; no termines el proceso.").into());return lines;
+        }
+        if let Some(plan)=&self.index_plan{
+            lines.push(format!("{}: {}",match plan.kind{IndexKind::Stage=>tr(locale,"Stage entire file (including any unstaged edits)","Preparar archivo completo (incluye cambios sin preparar)"),IndexKind::Unstage=>tr(locale,"Unstage entire file; keep working tree","Quitar archivo completo del índice; conservar árbol de trabajo")},escaped(&plan.entry.path,1024)));
+            lines.push(tr(locale,"Review the file before confirming. Fresh status must match; contents may change without status changes. No atomic CAS.",
+                "Revisa el archivo antes de confirmar. El estado debe coincidir; el contenido puede cambiar sin cambiar el estado. Sin CAS atómico.").into());return lines;
+        }
+        if let Some(receipt)=self.index_receipt{
+            lines.push(match receipt{
+                IndexReceipt::Applied=>tr(locale,"Index operation observed successfully; status refreshed.","Operación del índice observada correctamente; estado actualizado."),
+                IndexReceipt::Rejected=>tr(locale,"Index preflight rejected; read status again.","Comprobación previa rechazada; consulta el estado de nuevo."),
+                IndexReceipt::Uncertain=>tr(locale,"Index outcome uncertain; inspect current status before any further operation. No automatic retry.","Resultado del índice incierto; consulta el estado actual antes de otra operación. Sin reintento automático."),
+            }.into());
+        }
         if self.busy() {
             lines.push(if self.cancelling() { tr(locale,"Cancelling; waiting for current I/O","Cancelando; esperando a la E/S actual") }
                 else if self.project_scope.is_some(){tr(locale,"Reading repository status…","Consultando estado del repositorio…")}
@@ -740,12 +874,12 @@ mod tests {
     #[cfg(all(target_os="linux",feature="offline-db"))]
     #[test]
     fn project_mapping_drops_old_snapshot_and_drains_old_worker()->Result<(),Failure>{
-        let mut c=GitCapture::default();c.configure_project_git(PathBuf::from("/usr/bin/git"));
-        c.map_project(PathBuf::from("/first"),"w/p".into());
+        let mut c=GitCapture::default();c.configure_project_git(PathBuf::from("/usr/bin/git"),false);
+        c.map_project(PathBuf::from("/first"),"w/p".into(),false);
         assert!(!c.ready());inject(&mut c,parse(&raw(b"? old\0"))?);
         assert!(apply(&mut c,GitCaptureCommand::Load));let old=c.take().ok_or(Failure::Worker)?;
         let old_rev=c.revision;
-        c.map_project(PathBuf::from("/second"),"w/q".into());
+        c.map_project(PathBuf::from("/second"),"w/q".into(),false);
         assert!(old.cancel.load(Ordering::Acquire));assert!(c.snapshot.is_none());
         assert!(!c.apply(old_rev,GitCaptureCommand::Open,Locale::En));
         assert!(apply(&mut c,GitCaptureCommand::Open));assert!(!apply(&mut c,GitCaptureCommand::Load));
@@ -780,8 +914,8 @@ mod tests {
     #[cfg(all(target_os="linux",feature="offline-db"))]
     #[test]
     fn mapped_diff_uses_explicit_kind_and_returns_to_status()->Result<(),Failure>{
-        let mut c=GitCapture::default();c.configure_project_git(PathBuf::from("/usr/bin/git"));
-        c.map_project(PathBuf::from("/first"),"w/p".into());
+        let mut c=GitCapture::default();c.configure_project_git(PathBuf::from("/usr/bin/git"),false);
+        c.map_project(PathBuf::from("/first"),"w/p".into(),false);
         inject(&mut c,parse(&raw(b"? old\0"))?);
         assert!(apply(&mut c,GitCaptureCommand::DiffStaged));
         let req=c.take().ok_or(Failure::Worker)?;
@@ -791,6 +925,38 @@ mod tests {
         assert!(c.snapshot.is_some());assert!(c.diff.is_some());
         assert!(apply(&mut c,GitCaptureCommand::DiffBack));
         assert!(c.diff.is_none());assert_eq!(c.display().rows.len(),1);
+        Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]
+    fn index_controls_require_both_permissions_and_explicit_confirmation()->Result<(),Failure>{
+        let mut c=GitCapture::default();c.configure_project_git(PathBuf::from("/usr/bin/git"),true);
+        c.map_project(PathBuf::from("/first"),"w/p".into(),false);
+        inject(&mut c,parse(&raw(b"? file\0"))?);
+        assert!(apply(&mut c,GitCaptureCommand::Select(0)));
+        assert!(!apply(&mut c,GitCaptureCommand::PrepareStage));
+        c.map_project(PathBuf::from("/first"),"w/p".into(),true);
+        inject(&mut c,parse(&raw(b"? file\0"))?);
+        assert!(apply(&mut c,GitCaptureCommand::Select(0)));
+        assert!(!apply(&mut c,GitCaptureCommand::ConfirmIndex));
+        assert!(apply(&mut c,GitCaptureCommand::PrepareStage));
+        let old=c.revision;assert!(apply(&mut c,GitCaptureCommand::DiscardIndex));
+        assert!(!c.apply(old,GitCaptureCommand::ConfirmIndex,Locale::En));
+        assert!(apply(&mut c,GitCaptureCommand::PrepareStage));
+        assert!(apply(&mut c,GitCaptureCommand::ConfirmIndex));assert!(c.mutation_in_flight());
+        assert!(!apply(&mut c,GitCaptureCommand::Cancel));c.leave();assert!(c.active());
+        let request=c.take().ok_or(Failure::Worker)?;
+        assert!(request.index_plan.is_some());
+        assert!(c.complete(GitCaptureCompletion{revision:request.revision,result:Ok(GitResult::Index(IndexReceipt::Uncertain,None))},Locale::En));
+        assert!(!c.mutation_in_flight());assert!(c.snapshot.is_none());
+        assert!(!apply(&mut c,GitCaptureCommand::PrepareStage));assert!(apply(&mut c,GitCaptureCommand::Load));Ok(())
+    }
+    #[test]
+    fn index_plan_refuses_git_paths_and_unborn_unstage()->Result<(),Failure>{
+        let s=parse(&raw(b"? .git/config\0? ordinary\0"))?;
+        assert!(index_plan(&s,&s.entries[0],IndexKind::Stage).is_none());
+        assert!(index_plan(&s,&s.entries[1],IndexKind::Stage).is_some());
+        assert!(index_plan(&s,&s.entries[1],IndexKind::Unstage).is_none());
         Ok(())
     }
     #[test]
