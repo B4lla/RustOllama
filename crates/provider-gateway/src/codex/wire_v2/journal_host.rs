@@ -136,6 +136,13 @@ impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
             State::Blocked => Phase::Blocked,
         }
     }
+    pub(crate) fn verify_fresh_opening(&mut self,segment:&Segment)->Result<(),JournalError>{
+        let State::Active(run)=&self.state else{return Err(JournalError::State);};
+        if &run.segment!=segment{return Err(JournalError::Stale);}
+        self.journal.check_run(&segment.thread.binding().selection().account,
+            run.generation,&run.lease.run)?;
+        self.journal.review_fresh_opening(self.store,segment,run.generation)
+    }
     pub(crate) fn verify_retained(&mut self, retention: &Retention) -> Result<(), Error> {
         let State::Retained {
             retention: saved,
