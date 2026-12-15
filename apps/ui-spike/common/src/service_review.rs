@@ -224,7 +224,7 @@ enum Review{
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     Credentials(crate::product_credentials_view::Snapshot),
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    ClaudeDiagnostic(crate::product_credentials_view::DiagnosticReview),
+    ClaudeDiagnostic{profile:String,result:Result<crate::product_credentials_view::DiagnosticReview,Failure>},
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
@@ -272,6 +272,10 @@ pub(crate) struct View{
     credentials:Option<PathBuf>,
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     claude_diagnostic_profile:Option<String>,
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    credential_diagnostic:Option<crate::product_credentials_view::DiagnosticReview>,
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    credential_diagnostic_pending:bool,
     provider_selected:Option<usize>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     poll_ticket:u64,poll_armed:Option<u64>,
@@ -282,9 +286,21 @@ fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En
 fn seed(slot:u8)->Option<&'static str>{connectors::INITIAL_CATALOG.get(usize::from(slot)).copied()}
 impl View{
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    pub(crate) fn configure_credentials(&mut self,dir:PathBuf){self.credentials=Some(dir);}
+    pub(crate) fn configure_credentials(&mut self,dir:PathBuf){self.credentials=Some(dir);self.clear_credential_diagnostic();}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    pub(crate) fn configure_claude_diagnostic(&mut self,profile:String){self.claude_diagnostic_profile=Some(profile);}
+    pub(crate) fn configure_claude_diagnostic(&mut self,profile:String){self.claude_diagnostic_profile=Some(profile);self.clear_credential_diagnostic();}
+    fn clear_credential_diagnostic(&mut self){
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {self.credential_diagnostic=None;}
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn diagnostic_target(&self)->Option<&str>{
+        // An explicitly configured native profile is an independent selector;
+        // otherwise use only a suspended nonrevoked Claude subscription row.
+        if let Some(profile)=self.claude_diagnostic_profile.as_deref(){return Some(profile);}
+        let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result else{return None;};
+        page.diagnostic_profile(self.provider_selected?)
+    }
     fn credentials_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         {p==Panel::Providers&&self.credentials.is_some()}
@@ -298,7 +314,7 @@ impl View{
             if !self.credentials_panel(p)||self.pending.is_some(){return false;}
             if matches!(c,Command::CredentialsStatus|Command::CredentialsCurrent){return true;}
             if c==Command::CredentialsPublished{return self.published_lookup().is_some();}
-            if c==Command::CredentialsClaudeDiagnostic{return self.claude_diagnostic_profile.is_some();}
+            if c==Command::CredentialsClaudeDiagnostic{return self.diagnostic_target().is_some();}
             let Some((Panel::Providers,Ok(Review::Credentials(r))))=&self.result else{return false;};
             match c{
                 Command::CredentialsNextPage=>r.next_page().is_some(),
@@ -1127,6 +1143,7 @@ impl View{
     fn advance(&mut self)->bool{if let Some(n)=self.revision.checked_add(1){self.revision=n;true}else{false}}
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
         if from==to||!self.visible(from){return;}
+        self.clear_credential_diagnostic();
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
         self.result=None;self.provider_selected=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;let _=self.advance();
     }
@@ -1137,7 +1154,7 @@ impl View{
         Some((self.credentials.as_deref()?,page.navigation_row(self.provider_selected?)?))
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    pub(crate) fn retire_credential_navigation(&mut self){let _=self.advance();}
+    pub(crate) fn retire_credential_navigation(&mut self){self.clear_credential_diagnostic();let _=self.advance();}
     fn credential_navigation_available(&self,p:Panel,c:Command)->bool{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         {p==Panel::Providers&&self.selected_credential().is_some_and(|(_,r)|
@@ -1517,7 +1534,7 @@ impl View{
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     fn credentials_send(&mut self,request:ai_ipc::product_credentials::Request,previous:Vec<ai_ipc::product_credentials::Request>)->Option<Notice>{
-        let dir=self.credentials.clone()?;self.result=None;self.provider_selected=None;
+        let dir=self.credentials.clone()?;self.clear_credential_diagnostic();self.result=None;self.provider_selected=None;
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-credential-inventory".into()).spawn(move||{
@@ -1532,14 +1549,16 @@ impl View{
             if c==Command::CredentialsStatus{return self.credentials_send(crate::product_credentials_view::status(),Vec::new());}
             if c==Command::CredentialsCurrent{return self.credentials_send(crate::product_credentials_view::current(),Vec::new());}
             if c==Command::CredentialsClaudeDiagnostic{
-                let dir=self.credentials.clone()?;let profile=self.claude_diagnostic_profile.clone()?;
-                self.result=None;self.provider_selected=None;self.poll_armed=None;
+                let dir=self.credentials.clone()?;let profile=self.diagnostic_target()?.to_owned();
+                self.clear_credential_diagnostic();self.poll_armed=None;
                 let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
                 let(tx,rx)=mpsc::sync_channel(1);
                 let worker=std::thread::Builder::new().name("rust-ai-claude-diagnostic".into()).spawn(move||{
-                    let _=tx.send(crate::product_credentials_view::run_diagnostic(&dir,profile,&flag).map(Review::ClaudeDiagnostic));
+                    let result=crate::product_credentials_view::run_diagnostic(&dir,profile.clone(),&flag);
+                    let _=tx.send(Ok(Review::ClaudeDiagnostic{profile,result}));
                 });
-                if worker.is_err(){self.result=Some((Panel::Providers,Err(Failure::Io)));return Some(Notice::Failed);}
+                if worker.is_err(){return Some(Notice::Failed);}
+                self.credential_diagnostic_pending=true;
                 self.pending=Some(Pending{panel:Panel::Providers,cancel,rx});return None;
             }
             if c==Command::CredentialsPublished{
@@ -1565,7 +1584,7 @@ impl View{
     pub(crate) fn read_poll_delay(&self)->Option<std::time::Duration>{
         if self.pending.is_some(){return Some(std::time::Duration::from_millis(150));}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if let Some((Panel::Providers,Ok(Review::ClaudeDiagnostic(d))))=&self.result{return d.remaining();}
+        if let Some(d)=&self.credential_diagnostic{return d.remaining();}
         None
     }
     pub(crate) fn arm_read_poll(&mut self)->Option<u64>{
@@ -1579,7 +1598,7 @@ impl View{
         if self.revision==u64::MAX{return (false,None);}
         if self.pending.is_none(){
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-            if let Some((Panel::Providers,Ok(Review::ClaudeDiagnostic(d))))=&mut self.result{
+            if let Some(d)=&mut self.credential_diagnostic{
                 if d.expire(){return (self.advance(),None);}
             }
             return (false,None);
@@ -1594,7 +1613,23 @@ impl View{
         let result=match pending.rx.try_recv(){Err(TryRecvError::Empty)=>return None,Ok(r)=>r,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
         let origin=pending.panel;
         let discard=pending.cancel.load(Ordering::Acquire)||p!=origin;
-        self.pending=None;self.poll_armed=None;if discard{return None;}
+        self.pending=None;self.poll_armed=None;
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        let was_diagnostic=std::mem::take(&mut self.credential_diagnostic_pending);
+        if discard{return None;}
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        let result=match result{
+            Ok(Review::ClaudeDiagnostic{profile,result})=>{
+                self.clear_credential_diagnostic();
+                if !was_diagnostic||self.diagnostic_target()!=Some(profile.as_str()){return None;}
+                match result{
+                    Ok(d) if d.profile()==profile&&d.current()=>{self.credential_diagnostic=Some(d);return None;}
+                    _=>return Some(Notice::Failed),
+                }
+            }
+            Err(_) if was_diagnostic=>return Some(Notice::Failed),
+            other=>other,
+        };
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if let Ok(Review::HistoryGrants(grants))=&result{self.history_catalog_observation=Some(grants.clone());}
         let failed=result.is_err();self.result=Some((origin,result));
@@ -1669,10 +1704,10 @@ impl View{
             Command::ScheduleSelectPrevious=>{self.schedule_selected=self.schedule_selected.and_then(|i|i.checked_sub(1));None},
             Command::ScheduleSelectNext=>{self.schedule_selected=Some(self.schedule_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::Poll=>self.poll(p),
-            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.provider_selected=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;None},
+            Command::Cancel=>{self.clear_credential_diagnostic();if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.provider_selected=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;None},
             Command::CredentialsNextPage|Command::CredentialsPreviousPage|Command::CredentialsRefresh|Command::CredentialsStatus|Command::CredentialsCurrent|Command::CredentialsExact|Command::CredentialsPublished|Command::CredentialsClaudeDiagnostic=>self.credentials_page(c),
-            Command::ProviderPrevious=>{self.provider_selected=self.provider_selected.and_then(|i|i.checked_sub(1));None},
-            Command::ProviderNext=>{self.provider_selected=Some(self.provider_selected.map_or(0,|i|i+1));None},
+            Command::ProviderPrevious=>{self.clear_credential_diagnostic();self.provider_selected=self.provider_selected.and_then(|i|i.checked_sub(1));None},
+            Command::ProviderNext=>{self.clear_credential_diagnostic();self.provider_selected=Some(self.provider_selected.map_or(0,|i|i+1));None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
                 let result=match c{Command::Apply=>self.apply_manifest(),Command::Rollback=>self.rollback(),_=>self.remove()};
@@ -1746,6 +1781,13 @@ impl View{
                 else if self.sessions_panel(p){tr(l,"Reading selected provider/session source; poll for result.","Consultando fuente de proveedor/sesión seleccionada; consulta el resultado.")}
                 else{tr(l,"Reading bounded file; poll for result.","Leyendo archivo acotado; consulta el resultado.")}.into());
         }
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.credentials_panel(p){
+            if let Some(profile)=self.diagnostic_target(){
+                rows.push(format!("{}: {}",tr(l,"Diagnostic profile selector","Selector de perfil de diagnóstico"),profile));
+                if let Some(d)=self.credential_diagnostic.as_ref().filter(|d|d.profile()==profile){rows.extend(d.lines(l));}
+            }
+        }
         if let Some((origin,result))=&self.result{if *origin==p{match result{
             Err(e)=>rows.push(catalog_capture::failure_text(l,*e).into()),
             Ok(Review::Manifest(m))=>{
@@ -1766,7 +1808,7 @@ impl View{
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
             Ok(Review::Credentials(r))=>rows.extend(r.lines(self.provider_selected,l)),
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-            Ok(Review::ClaudeDiagnostic(r))=>rows.extend(r.lines(l)),
+            Ok(Review::ClaudeDiagnostic{..})=>{}, // receipt only; never replaces inventory
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
             Ok(Review::ModelCatalog(r))=>rows.extend(r.lines(l,self.model_selected)),
             #[cfg(all(target_os="linux",feature="marketplace-cache"))]
@@ -1871,6 +1913,25 @@ mod tests{
         assert_eq!(v.installed("vercel").map(|m|m.manifest_sha256),Some(hash));
         assert!(v.action(Panel::Studio,Command::Rollback).is_none());
         assert!(v.apply(Panel::Studio,v.revision,Command::Remove).0);assert!(v.installed("vercel").is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]fn selected_claude_diagnostic_preserves_page_even_on_failure(){
+        use ai_ipc::product_credentials::{self as wire,Reply,State,Account};
+        let mut v=View::default();v.configure_credentials(PathBuf::from("/instance"));
+        let r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,accounts:vec![Account{
+            id:"profile".into(),epoch:1,provider:"claude".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None}],..Default::default()};
+        let page=crate::product_credentials_view::Snapshot::new(crate::product_credentials_view::first(),r,vec![]).unwrap();
+        v.result=Some((Panel::Providers,Ok(Review::Credentials(page))));v.provider_selected=Some(0);
+        assert_eq!(v.diagnostic_target(),Some("profile"));assert!(v.action(Panel::Providers,Command::CredentialsClaudeDiagnostic).is_some());
+        let(tx,rx)=mpsc::sync_channel(1);v.credential_diagnostic_pending=true;
+        v.pending=Some(Pending{panel:Panel::Providers,cancel:Arc::new(AtomicBool::new(false)),rx});
+        tx.send(Ok(Review::ClaudeDiagnostic{profile:"profile".into(),result:Err(Failure::Io)})).ok().unwrap();
+        let ticket=v.arm_read_poll().unwrap();let(changed,notice)=v.wake_read_poll(Panel::Providers,ticket);
+        assert!(changed&&notice==Some(Notice::Failed));
+        assert_eq!(v.provider_count(),1);assert_eq!(v.provider_selected,Some(0));
+        assert!(v.apply(Panel::Providers,v.revision,Command::ProviderPrevious).0);
+        assert!(v.diagnostic_target().is_none());
+        v.configure_claude_diagnostic("unregistered".into());assert_eq!(v.diagnostic_target(),Some("unregistered"));
     }
     #[test]fn automatic_read_delivery_fences_timers_and_discards_cancelled_results()->Result<(),Failure>{
         let mut v=View::default();v.configure(config().map_err(|_|Failure::Io)?);

@@ -25,6 +25,8 @@ pub(crate) fn split_diagnostic_profile(mut args:Vec<OsString>)->io::Result<(Vec<
 }
 pub(crate) struct DiagnosticReview{profile:String,sample:Option<wire::ClaudeDiagnosticSnapshot>}
 impl DiagnosticReview{
+    pub(crate) fn profile(&self)->&str{&self.profile}
+    pub(crate) fn current(&self)->bool{self.sample.as_ref().and_then(|s|s.current(&self.profile)).is_some()}
     pub(crate) fn remaining(&self)->Option<std::time::Duration>{self.sample.as_ref().map(|s|s.remaining())}
     pub(crate) fn expire(&mut self)->bool{
         if self.remaining().is_some_and(|d|d.is_zero()){self.sample=None;true}else{false}
@@ -84,6 +86,12 @@ impl Snapshot{
         Some(Self{request,reply,previous})
     }
     pub(crate) fn count(&self)->usize{self.reply.accounts.len()}
+    /// Local profile ID match only, never proof of a registered epoch.
+    pub(crate) fn diagnostic_profile(&self,index:usize)->Option<&str>{
+        if self.reply.state!=State::Suspended as i32{return None;}
+        let row=self.reply.accounts.get(index)?;
+        (row.provider=="claude"&&row.billing=="subscription"&&row.revoked_ms.is_none()).then_some(row.id.as_str())
+    }
     pub(crate) fn contains_published(&self,account:&str,epoch:u64)->bool{
         self.request.operation!=Operation::Status as i32&&self.reply.accounts.iter().any(|r|
             r.id==account&&r.epoch==epoch&&r.provider=="codex"&&r.billing=="subscription"&&r.revoked_ms.is_none())
@@ -183,6 +191,16 @@ pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn diagnostic_selection_requires_suspended_nonrevoked_claude_subscription(){
+        let mut r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,accounts:vec![wire::Account{
+            id:"profile".into(),epoch:1,provider:"claude".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None}],..Default::default()};
+        assert_eq!(Snapshot::new(first(),r.clone(),vec![]).unwrap().diagnostic_profile(0),Some("profile"));
+        r.state=State::Ready as i32;assert!(Snapshot::new(first(),r.clone(),vec![]).unwrap().diagnostic_profile(0).is_none());
+        r.state=State::Suspended as i32;r.accounts[0].revoked_ms=Some(2);
+        assert!(Snapshot::new(first(),r.clone(),vec![]).unwrap().diagnostic_profile(0).is_none());
+        r.accounts[0].revoked_ms=None;r.accounts[0].provider="codex".into();
+        assert!(Snapshot::new(first(),r,vec![]).unwrap().diagnostic_profile(0).is_none());
+    }
     #[test]fn diagnostic_is_not_inventory_and_expired_claim_is_not_rendered(){
         let q=Request{version:wire::VERSION,sequence:1,operation:Operation::ClaudeDiagnostic as i32,after_id:"profile".into(),..Default::default()};
         let r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,claude_diagnostic:Some(wire::ClaudeDiagnostic{
