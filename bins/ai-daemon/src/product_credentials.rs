@@ -135,6 +135,14 @@ impl ProductCredentials {
             .await
             .map_err(Error::Store)
     }
+    /// Exact historical account lookup under the original local owner.
+    pub async fn account(
+        &self,
+        key: &ProviderAccountKey,
+    ) -> Result<Option<ai_persistence::ProviderAccountSummary>, Error> {
+        let uid = ai_ipc::linux::local_uid().map_err(|_| Error::Denied)?;
+        self.instance.provider_account(uid, key).await.map_err(Error::Store)
+    }
     pub fn summary(&self) -> Summary {
         match &self.state {
             Started::Recovery(_) => Summary {
@@ -736,7 +744,7 @@ fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed
 /// Explicit daemon entrypoint. Startup commands change startup journals.
 /// Serve retains the same lease and exposes only read-only metadata.
 /// Never accept credentials or provider secrets here.
-pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
+pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupAction {
     Reopen,
@@ -805,7 +813,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     }
     if args
         .get(1)
-        .is_some_and(|a| a == "status" || a == "accounts")
+        .is_some_and(|a| a == "status" || a == "accounts" || a == "account")
     {
         return inventory_cli(args).await;
     }
@@ -909,6 +917,20 @@ impl ServiceSignals {
         tokio::select! {biased;_=self.wait()=>true,_=std::future::ready(())=>false}
     }
 }
+fn wire_account(r: ai_persistence::ProviderAccountSummary) -> wire::Account {
+    wire::Account {
+        id: r.key.id,
+        epoch: r.key.epoch,
+        provider: r.provider.as_str().into(),
+        billing: match r.billing {
+            ai_persistence::BillingKind::Subscription => "subscription",
+            ai_persistence::BillingKind::Local => "local",
+            ai_persistence::BillingKind::Api => "api",
+        }.into(),
+        bound_ms: r.bound_ms,
+        revoked_ms: r.revoked_ms,
+    }
+}
 async fn inventory_reply(
     owner: &ProductCredentials,
     uid: u32,
@@ -944,23 +966,12 @@ async fn inventory_reply(
                 return reply;
             };
             reply.more = page.next.is_some();
-            reply.accounts = page
-                .records
-                .into_iter()
-                .map(|r| wire::Account {
-                    id: r.key.id,
-                    epoch: r.key.epoch,
-                    provider: r.provider.as_str().into(),
-                    billing: match r.billing {
-                        ai_persistence::BillingKind::Subscription => "subscription",
-                        ai_persistence::BillingKind::Local => "local",
-                        ai_persistence::BillingKind::Api => "api",
-                    }
-                    .into(),
-                    bound_ms: r.bound_ms,
-                    revoked_ms: r.revoked_ms,
-                })
-                .collect();
+            reply.accounts = page.records.into_iter().map(wire_account).collect();
+        }
+        Ok(wire::Operation::Account) => {
+            let key = ProviderAccountKey { id: request.after_id, epoch: request.after_epoch };
+            let Ok(account) = owner.account(&key).await else { return reply; };
+            reply.accounts = account.into_iter().map(wire_account).collect();
         }
         _ => return reply,
     }
@@ -1030,9 +1041,9 @@ async fn inventory_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Err
     let (dir, operation, after_id, after_epoch) = match args {
         [_, cmd, dir] if cmd == "status" => (dir, wire::Operation::Status, String::new(), 0),
         [_, cmd, dir] if cmd == "accounts" => (dir, wire::Operation::Accounts, String::new(), 0),
-        [_, cmd, dir, id, epoch] if cmd == "accounts" => (
+        [_, cmd, dir, id, epoch] if cmd == "accounts" || cmd == "account" => (
             dir,
-            wire::Operation::Accounts,
+            if cmd == "account" { wire::Operation::Account } else { wire::Operation::Accounts },
             id.to_str().ok_or_else(cli_error)?.to_owned(),
             epoch
                 .to_str()
@@ -1057,6 +1068,9 @@ async fn inventory_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Err
         return Err(cli_error());
     }
     println!("credential_state={state:?} authentication_enabled=false");
+    if operation == wire::Operation::Account {
+        println!("account_found={}", !reply.accounts.is_empty());
+    }
     for account in &reply.accounts {
         println!(
             "account={} epoch={} provider={} billing={} bound_ms={} revoked_ms={}",
