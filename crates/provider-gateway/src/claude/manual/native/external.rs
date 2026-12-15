@@ -143,6 +143,9 @@ impl PreparedRun{
             let read=async{
                 let mut bytes=Vec::new();
                 stdout.take((status::MAX_REPORT_BYTES+1) as u64).read_to_end(&mut bytes).await?;
+                if bytes.len()>status::MAX_REPORT_BYTES{
+                    return Err(io::Error::new(io::ErrorKind::InvalidData,"native auth diagnostic exceeded limit"));
+                }
                 Ok::<_,io::Error>(bytes)
             };
             tokio::try_join!(read,child.wait())
