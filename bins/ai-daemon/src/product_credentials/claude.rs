@@ -15,13 +15,13 @@ use ai_provider_gateway::claude::manual::{
 };
 use std::future::Future;
 
-pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary run <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary diagnose <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
+pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary run <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
 
 pub(super) enum NativeCli<'a>{
     List,
     Run{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,
         mode:external::Mode,hash:&'a str},
-    Diagnose{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,hash:&'a str},
+    Diagnose{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,hash:&'a str,publish:bool},
     Review,
     Release(&'a str),
 }
@@ -33,13 +33,13 @@ impl<'a> NativeCli<'a>{
             [op] if op=="list"=>Some(Self::List),
             [op] if op=="review"=>Some(Self::Review),
             [op,token] if op=="release"=>Some(Self::Release(digest(token)?)),
-            [op,account,executable,workspace,hash] if op=="diagnose"=>{
+            [op,account,executable,workspace,hash] if op=="diagnose"||op=="diagnose-serve"=>{
                 let account=account.to_str()?;
                 ai_provider_gateway::AccountId::parse(account).ok()?;
                 let executable=std::path::Path::new(executable);
                 let workspace=std::path::Path::new(workspace);
                 if !executable.is_absolute()||!workspace.is_absolute(){return None;}
-                Some(Self::Diagnose{account,executable,workspace,hash:digest(hash)?})
+                Some(Self::Diagnose{account,executable,workspace,hash:digest(hash)?,publish:op=="diagnose-serve"})
             }
             [op,account,executable,workspace,mode,hash] if op=="run"=>{
                 let account=account.to_str()?;
@@ -85,13 +85,20 @@ pub(super) async fn run_native_cli(owner:ProductCredentials,action:NativeCli<'_>
                 exit.mode,exit.code);
             if !exit.completed()||end.broker_fault.is_some()||end.suspension_fault.is_some(){return Err(denied());}
         }
-        NativeCli::Diagnose{account,executable,workspace,hash}=>{
+        NativeCli::Diagnose{account,executable,workspace,hash,publish}=>{
             let result=owner.diagnose_external_claude(account,executable,workspace,hash,terminal)
                 .await.map_err(|_|denied())?;
             if result.broker_fault.is_some()||result.suspension_fault.is_some(){return Err(denied());}
             let report=result.current(account,workspace,hash).ok_or_else(denied)?;
             println!("account={} reported_login={:?} reported_plan={:?} identity_present={} expiry_present={} authorization=unverified external_fence=true process_tree_release=unverified",
                 account.escape_default(),report.login,report.plan,report.identity_present,report.expiry_present);
+            if publish{
+                let inventory=CredentialInventory{instance:owner.instance.clone(),
+                    listener:ai_ipc::linux::Listener::bind_product_credentials(owner.instance.instance_directory())
+                        .map_err(|_|denied())?};
+                println!("claude_diagnostic_inventory_ready=true");
+                owner.serve_external_diagnostic(result,&inventory).await.map_err(|_|denied())?;
+            }
         }
         NativeCli::Review=>{
             let review=owner.review_external_claude().await.map_err(|_|denied())?;
@@ -186,7 +193,7 @@ pub struct ExternalClaudeDiagnostic{
     account:String,
     executable_sha256:String,
     workspace:std::path::PathBuf,
-    report:Result<ai_provider_gateway::claude::manual::native::status::Report,external::RunError>,
+    report:Result<external::DiagnosticExit,external::RunError>,
     pub broker_fault:Option<Error>,
     pub suspension_fault:Option<Error>,
     sampled:std::time::Instant,
@@ -200,7 +207,7 @@ impl ExternalClaudeDiagnostic{
             ||self.suspension_fault.is_some()||self.sampled.elapsed()>=std::time::Duration::from_secs(30){
             return None;
         }
-        self.report.as_ref().ok().copied()
+        self.report.as_ref().ok().map(|exit|exit.report)
     }
     pub fn fault(&self)->Option<&external::RunError>{self.report.as_ref().err()}
 }
@@ -219,7 +226,18 @@ mod claude_service_error{
     pub type BrokerError=crate::claude_service::Error;
 }
 impl SharedProductCredentials{
+    // Same suspended-only invariant as #30; diagnostics never enable dispatch.
+    async fn external_idle(&self)->Result<(),ExternalClaudeError>{
+        let mut broker=tokio::time::timeout(std::time::Duration::from_millis(250),self.credentials.lock())
+            .await.map_err(|_|ExternalClaudeError::Denied)?;
+        if broker.available()||broker.dispatch_held(){return Err(ExternalClaudeError::Denied);}
+        broker.maintain_once(&super::SystemClock,0).await
+            .map_err(|e|ExternalClaudeError::Product(Error::Host(e)))?;
+        if broker.available()||broker.dispatch_held(){return Err(ExternalClaudeError::Denied);}
+        Ok(())
+    }
     async fn native_catalog_identity(&self)->Result<(u32,ai_domain::OwnerId,Journal),ExternalClaudeError>{
+        self.external_idle().await?;
         // Exclude retained managed owners and handoffs before acquiring
         // the independent native journal. No second database or broker.
         if std::sync::Arc::strong_count(&self.credentials)!=1{
@@ -265,7 +283,7 @@ impl SharedProductCredentials{
             .map_err(|_|ExternalClaudeError::Denied)?{
             return Err(ExternalClaudeError::Denied);
         }
-        self.maintain_once().await.map_err(ExternalClaudeError::Product)?;
+        self.external_idle().await?;
         Ok(prepared)
     }
     /// Use the same reviewed external launcher as the offline CLI, with
@@ -327,6 +345,58 @@ impl SharedProductCredentials{
         Ok(ExternalClaudeDiagnostic{account:account.into(),executable_sha256:confirmed_hash.into(),
             workspace:workspace.to_owned(),report,broker_fault,suspension_fault,sampled})
     }
+    /// Publish only the already obtained diagnostic over the existing
+    /// authenticated inventory transport. No request can trigger a CLI run.
+    /// The sample is consumed, the exact native journal is held throughout,
+    /// and the lifetime is never extended by reads or refreshes.
+    pub async fn serve_external_diagnostic(&mut self,diagnostic:ExternalClaudeDiagnostic,
+        inventory:&CredentialInventory)->Result<(),ExternalClaudeError>{
+        use ai_ipc::product_credentials as wire;
+        use ai_provider_gateway::claude::manual::native::status::{Login,Plan};
+        if !std::sync::Arc::ptr_eq(&self.instance,&inventory.instance){return Err(ExternalClaudeError::Denied);}
+        let report=diagnostic.current(&diagnostic.account,&diagnostic.workspace,&diagnostic.executable_sha256)
+            .ok_or(ExternalClaudeError::Denied)?;
+        let fence=&diagnostic.report.as_ref().map_err(|_|ExternalClaudeError::Denied)?.fence;
+        let (_,owner,journal)=self.native_catalog_identity().await?;
+        let recovery=ExternalRecovery::inspect(journal,owner).map_err(ExternalClaudeError::Catalog)?;
+        if recovery.review()!=fence{return Err(ExternalClaudeError::Denied);}
+        let mut next=tokio::time::Instant::now();
+        while diagnostic.sampled.elapsed()<std::time::Duration::from_secs(30){
+            if tokio::time::Instant::now()>=next{
+                self.external_idle().await?;
+                recovery.revalidate().map_err(ExternalClaudeError::Catalog)?;
+                next=tokio::time::Instant::now()+std::time::Duration::from_secs(1);
+            }
+            inventory.serve_with(|uid,request|async{
+                if wire::validate_request(&request).ok()!=Some(wire::Operation::ClaudeDiagnostic){
+                    return super::inventory_reply(&self.instance,super::Summary{recovery_required:false,
+                        available:false,dispatch_held:Some(false)},uid,request).await;
+                }
+                let mut reply=wire::Reply{version:wire::VERSION,sequence:request.sequence,
+                    state:wire::State::Unavailable as i32,..Default::default()};
+                if ai_ipc::linux::local_uid().ok()!=Some(uid)||request.after_id!=diagnostic.account
+                    ||recovery.revalidate().is_err(){return reply;}
+                // Leave the transport timeout as a conservative delivery margin.
+                let remaining=30_000u128.saturating_sub(diagnostic.sampled.elapsed().as_millis()).saturating_sub(100);
+                if remaining==0{return reply;}
+                let login=match report.login{
+                    Login::SignedOut=>"signed_out",Login::ReportedClaudeAi=>"reported_claude_ai",
+                    Login::OtherMethod=>"other_method",Login::Unknown=>"unknown",
+                };
+                let plan=match report.plan{
+                    Plan::Free=>"free",Plan::Pro=>"pro",Plan::Max=>"max",Plan::Ultra=>"ultra",
+                    Plan::Team=>"team",Plan::Enterprise=>"enterprise",Plan::Unknown=>"unknown",
+                };
+                reply.claude_diagnostic=Some(wire::ClaudeDiagnostic{profile_id:diagnostic.account.clone(),
+                    login:login.into(),plan:plan.into(),identity_present:report.identity_present,
+                    expiry_present:report.expiry_present,remaining_ms:remaining as u32});
+                reply.state=wire::State::Suspended as i32;
+                reply
+            }).await.map_err(|_|ExternalClaudeError::Denied)?;
+        }
+        // External fence intentionally remains; publication never releases it.
+        Ok(())
+    }
     /// Inspect the exact existing external fence after the child returns
     /// or the product restarts. A token is not physical release evidence.
     pub async fn review_external_claude(&mut self)->Result<ExternalReview,ExternalClaudeError>{
@@ -346,6 +416,7 @@ impl SharedProductCredentials{
             .map_err(|_|ExternalClaudeError::Denied)?{
             return Err(ExternalClaudeError::Denied);
         }
+        self.external_idle().await?;
         let _catalog=recovery.release(&review.token).map_err(ExternalClaudeError::Catalog)?;
         Ok(())
     }
@@ -648,7 +719,7 @@ mod tests{
         let workspace=Path::new("/workspace");
         let report=Report{login:Login::ReportedClaudeAi,plan:Plan::Max,identity_present:true,expiry_present:false};
         let mut sample=ExternalClaudeDiagnostic{account:"one".into(),executable_sha256:"hash".into(),
-            workspace:workspace.into(),report:Ok(report),broker_fault:None,suspension_fault:None,
+            workspace:workspace.into(),report:Ok(external::DiagnosticExit{report,fence:ExternalReview{token:"test".into()}}),broker_fault:None,suspension_fault:None,
             sampled:Instant::now()};
         assert_eq!(sample.current("one",workspace,"hash"),Some(report));
         assert!(sample.current("two",workspace,"hash").is_none());
