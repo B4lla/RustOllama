@@ -289,8 +289,8 @@ impl Access for LocalAccess{
     fn confirm_run(&mut self,review:&Review)->Result<(),Error>{
         if !self.foreground||review.account().owner!=*self.principal.owner(){return Err(Error::Identity);}
         require_normal_console()?;self.principal.recheck()?;
-        println!("Account={} executable={:?} workspace={:?} args={:?}",
-            review.account().account.as_str(),review.executable(),review.workspace(),review.args());
+        println!("Account={} executable={:?} workspace={:?} cwd={:?} args={:?}",
+            review.account().account.as_str(),review.executable(),review.workspace(),review.working_directory(),review.args());
         println!("Verify the account and subscription in the official CLI. Shared credential-store isolation is not established.");
         prompt_exact("To start the reviewed native foreground action, enter",&format!("RUN {}",review.token()))?;
         self.principal.recheck()

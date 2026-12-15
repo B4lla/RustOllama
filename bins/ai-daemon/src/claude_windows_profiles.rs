@@ -142,7 +142,7 @@ fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<Option<u8>,io:
             println!("external_only=true executed=false authorization=unverified publisher_verified=true");
             println!("account={} executable_sha256={} review_token={}",review.account().account.as_str(),
                 hex(review.executable_sha256()),review.token());
-            println!("executable={:?} workspace={:?} args={:?}",review.executable(),review.workspace(),review.args());
+            println!("executable={:?} workspace={:?} cwd={:?} args={:?}",review.executable(),review.workspace(),review.working_directory(),review.args());
             // Only already-reviewed local nonsecret paths. No shell text,
             // credentials, output capture or executable command generation.
             for (key,value) in review.environment(){println!("{key}={value:?}");}

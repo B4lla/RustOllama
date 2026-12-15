@@ -107,6 +107,7 @@ impl ConsoleRequest{
     pub fn mode(&self)->Mode{self.review.mode()}
     pub fn executable(&self)->&Path{self.review.executable()}
     pub fn workspace(&self)->&Path{self.review.workspace()}
+    pub fn working_directory(&self)->&Path{self.review.working_directory()}
     pub fn args(&self)->&'static [&'static str]{self.review.args()}
     pub fn executable_sha256(&self)->[u8;32]{self.review.executable_sha256()}
     pub fn catalog_stamp(&self)->Option<[u8;32]>{self.review.catalog_stamp}

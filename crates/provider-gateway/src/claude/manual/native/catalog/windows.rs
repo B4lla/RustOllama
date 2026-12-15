@@ -60,6 +60,13 @@ impl Mode{
             Self::AuthLogout=>&["auth","logout"],
         }
     }
+    /// Authentication is account-scoped, not a project command.
+    fn working_directory<'a>(self,home:&'a Path,workspace:&'a Path)->&'a Path{
+        match self{
+            Self::Open|Self::ResumePicker=>workspace,
+            Self::AuthStatus|Self::AuthLogin|Self::AuthLogout|Self::AuthDiagnostic=>home,
+        }
+    }
     fn review_tag(self)->u8{
         match self{Self::Open=>0,Self::ResumePicker=>1,
             Self::AuthStatus=>2,Self::AuthLogin=>3,Self::AuthLogout=>4,Self::AuthDiagnostic=>6}
@@ -74,7 +81,7 @@ pub struct Runtime{
 /// Contains private local metadata only; not a credential or grant.
 #[derive(Clone,PartialEq,Eq)]
 pub struct Review{
-    account:AccountKey,exe:PathBuf,workspace:PathBuf,mode:Mode,runtime:Runtime,
+    account:AccountKey,exe:PathBuf,workspace:PathBuf,cwd:PathBuf,mode:Mode,runtime:Runtime,
     env:Vec<(&'static str,OsString)>,sha256:[u8;32],token:String,
     root:PathBuf,catalog_stamp:Option<[u8;32]>,idle_stamp:Option<[u8;32]>,
 }
@@ -82,6 +89,7 @@ impl Review{
     pub fn account(&self)->&AccountKey{&self.account}
     pub fn executable(&self)->&Path{&self.exe}
     pub fn workspace(&self)->&Path{&self.workspace}
+    pub fn working_directory(&self)->&Path{&self.cwd}
     pub fn mode(&self)->Mode{self.mode}
     pub fn args(&self)->&'static [&'static str]{self.mode.args()}
     pub fn runtime(&self)->&Runtime{&self.runtime}
@@ -90,7 +98,7 @@ impl Review{
     pub fn environment(&self)->&[(&'static str,OsString)]{&self.env}
     fn command(&self)->Command{
         let mut command=Command::new(&self.exe);
-        command.current_dir(&self.workspace).env_clear();
+        command.current_dir(&self.cwd).env_clear();
         for (key,value) in &self.env{command.env(key,value);}
         command.args(self.args());
         command
@@ -159,12 +167,14 @@ fn token(review:&Review)->Result<String,Error>{
     fn field(h:&mut Sha256,value:&str){
         h.update((value.len() as u64).to_le_bytes());h.update(value.as_bytes());
     }
-    let mut h=Sha256::new();h.update(b"rustollama-claude-windows-external-v2");
+    let mut h=Sha256::new();h.update(b"rustollama-claude-windows-external-v3");
     field(&mut h,review.account.owner.as_str());field(&mut h,review.account.account.as_str());
-    for path in [&review.root,&review.exe,&review.workspace]{
+    for path in [&review.root,&review.exe,&review.workspace,&review.cwd]{
         field(&mut h,path.to_str().ok_or(Error::Path)?);
     }
     h.update([review.mode.review_tag()]);
+    h.update((review.args().len() as u64).to_le_bytes());
+    for arg in review.args(){field(&mut h,arg);}
     h.update(review.sha256);
     for stamp in [review.catalog_stamp,review.idle_stamp]{
         match stamp{Some(stamp)=>{h.update([1]);h.update(stamp);},None=>h.update([0])}
@@ -396,7 +406,8 @@ impl<A:Access> WindowsCatalog<A>{
             ("DISABLE_UPDATES","1".into()),
         ];
         if let Some(bash)=&git_bash{env.push(("CLAUDE_CODE_GIT_BASH_PATH",bash.as_os_str().to_owned()));}
-        let mut review=Review{account:p.account.clone(),sha256:binary_sha256(&exe)?,exe,workspace,mode,
+        let cwd=mode.working_directory(&p.home,&workspace).to_owned();
+        let mut review=Review{account:p.account.clone(),sha256:binary_sha256(&exe)?,exe,workspace,cwd,mode,
             runtime:Runtime{system_root,git_bash},env,token:String::new(),
             root:self.catalog.journal.root().to_owned(),catalog_stamp:self.catalog.committed,
             idle_stamp:super::fixed_fence::idle_stamp(self.catalog.journal.root())?};
@@ -451,6 +462,8 @@ impl<A:Access> WindowsCatalog<A>{
         let (system_root,_,_,git_bash)=runtime_paths(&review.runtime)?;
         self.access.installation(&review.exe,&system_root,git_bash.as_deref())?;
         if canonical(&review.workspace,false)?!=review.workspace||
+            canonical(&review.cwd,false)?!=review.cwd||
+            review.mode.working_directory(&profile.home,&review.workspace)!=review.cwd||
             binary_sha256(&review.exe)?!=review.sha256{return Err(Error::Uncertain);}
         store_scoped(&mut self.access,root,&self.catalog.owner,self.native_only)?;
         if &external_review(&self.catalog.journal,&self.catalog.owner)?!=fence{return Err(Error::Uncertain);}
@@ -481,7 +494,7 @@ impl<A:Access> WindowsCatalog<A>{
         let mut job=TrackedJob::create().map_err(|_|Error::Io)?;
         let mut command=Command::new(&review.exe);
         if capture!=(review.mode==Mode::AuthDiagnostic){return Err(Error::Identity);}
-        command.current_dir(&review.workspace).env_clear();
+        command.current_dir(&review.cwd).env_clear();
         if capture{
             command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         }else{
@@ -934,7 +947,7 @@ mod tests{
         let owner=OwnerId::parse("owner").unwrap();
         let account=account(&owner,AccountId::parse("first").unwrap()).unwrap();
         let mut r=Review{account,exe:PathBuf::from(r"C:\install\claude.exe"),
-            workspace:PathBuf::from(r"C:\projects\first"),mode:Mode::Open,
+            workspace:PathBuf::from(r"C:\projects\first"),cwd:PathBuf::from(r"C:\projects\first"),mode:Mode::Open,
             runtime:Runtime{system_root:PathBuf::from(r"C:\Windows"),git_bash:None},
             env:vec![("CLAUDE_CONFIG_DIR",r"C:\profiles\first\config".into())],
             sha256:[1;32],token:String::new(),root:PathBuf::from(r"C:\store"),
@@ -955,6 +968,22 @@ mod tests{
         assert_eq!(diagnostic_outcome(Some(0),Err(status::Error::Malformed),Ok(signed_out)),Err(Error::Corrupt));
     }
     #[test]
+    fn authentication_uses_profile_home_not_workspace(){
+        let mut r=review();
+        let home=Path::new(r"C:\profiles\first\home");
+        assert_eq!(Mode::Open.working_directory(home,&r.workspace),r.workspace);
+        assert_eq!(Mode::ResumePicker.working_directory(home,&r.workspace),r.workspace);
+        for mode in [Mode::AuthStatus,Mode::AuthLogin,Mode::AuthLogout,Mode::AuthDiagnostic]{
+            assert_eq!(mode.working_directory(home,&r.workspace),home);
+            r.mode=mode;
+            r.cwd=home.to_owned();
+            assert_eq!(r.command().get_current_dir(),Some(home));
+            let original=token(&r).unwrap();
+            r.cwd=r.workspace.clone();
+            assert_ne!(token(&r).unwrap(),original);
+        }
+    }
+    #[test]
     fn authentication_is_explicit_and_never_uses_api_billing_flags(){
         let base=review();
         let cases=[
@@ -966,6 +995,7 @@ mod tests{
         let mut receipts=vec![base.token.clone()];
         for (mode,expected) in cases{
             let mut selected=base.clone();selected.mode=mode;
+            selected.cwd=mode.working_directory(Path::new(r"C:\profiles\first\home"),&selected.workspace).to_owned();
             let actual=selected.command();
             let argv=actual.get_args().collect::<Vec<_>>();
             assert_eq!(argv,expected.iter().map(|arg|std::ffi::OsStr::new(arg)).collect::<Vec<_>>());
