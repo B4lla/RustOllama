@@ -97,11 +97,28 @@ pub mod connectors{
     pub async fn merge_registry(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,expected:u64,
         snapshot:&ai_tool_broker::registry_sync::Snapshot,reviewed:Vec<ai_tool_broker::registry_sync::ReviewedRemote>,
         now:u64,confirmed:bool)->Result<u64>{
+        merge_registry_inner(cache,scope,expected,snapshot,reviewed,now,confirmed,false).await
+    }
+    /// A single explicit selection is not a reconciliation of the whole
+    /// search. Preserve every unrelated record, even another observed one.
+    pub async fn merge_registry_selected(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,expected:u64,
+        snapshot:&ai_tool_broker::registry_sync::Snapshot,reviewed:Vec<ai_tool_broker::registry_sync::ReviewedRemote>,
+        now:u64,confirmed:bool)->Result<u64>{
+        if reviewed.len()!=1{return Err(Error::Invalid);}
+        merge_registry_inner(cache,scope,expected,snapshot,reviewed,now,confirmed,true).await
+    }
+    async fn merge_registry_inner(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,expected:u64,
+        snapshot:&ai_tool_broker::registry_sync::Snapshot,reviewed:Vec<ai_tool_broker::registry_sync::ReviewedRemote>,
+        now:u64,confirmed:bool,selected_only:bool)->Result<u64>{
         use ai_tool_broker::marketplace_catalog::{self as m,Filter,Key,Origin};
         if !confirmed||!cache.matches_owner(scope.owner.as_str())||now==0{return Err(Error::Invalid);}
         let entries=snapshot.cache_entries(scope,reviewed,now).map_err(|_|Error::Stale)?;
-        let observed:std::collections::BTreeSet<_>=snapshot.records(scope).map_err(|_|Error::Invalid)?
-            .map(|r|Key{id:r.connector_id(),version:r.key.version.clone()}).collect();
+        let observed:std::collections::BTreeSet<Key>=if selected_only{
+            entries.iter().map(|e|e.key.clone()).collect()
+        }else{
+            snapshot.records(scope).map_err(|_|Error::Invalid)?
+                .map(|r|Key{id:r.connector_id(),version:r.key.version.clone()}).collect()
+        };
         let prior=cache.load(Kind::Connectors).await?;
         if prior.as_ref().map_or(0,|p|p.generation)!=expected{return Err(Error::Stale);}
         let mut merged=std::collections::BTreeMap::new();

@@ -208,6 +208,19 @@ impl Snapshot{
             license:license.into(),source:catalog::Origin::Registry,homepage:None,endpoint:Some(endpoint.into()),channel:catalog::Channel::RemoteHttp,
             risk:catalog::Risk::Unknown,protocol:"mcp".into(),artifact_sha256:None,manifest_sha256:[0;32],capabilities:Vec::new()}).map_err(Error::Catalog)
     }
+    /// Exact operator attestation for a single observed candidate. This is
+    /// inert and cannot itself create trust, installation or account grants.
+    pub fn remote_review_fingerprint(&self,scope:&Scope,key:&Key,review:&RemoteReview<'_>,
+        nonce:Hash,now:u64)->Result<Hash,Error>{
+        let entry=self.remote_candidate(scope,key,review.endpoint,review.publisher,review.license,now)?;
+        let d=self.records.get(key).ok_or(Error::Invalid)?;
+        if d.digest!=review.discovery||entry.manifest_sha256!=review.manifest
+            ||review.evidence==[0;32]||nonce==[0;32]{return Err(Error::Denied);}
+        let mut h=Sha256::new();h.update(b"f17-registry-operator-review-v1");h.update(self.digest);
+        field(&mut h,key.name.as_bytes());field(&mut h,key.version.as_bytes());
+        h.update(d.digest);h.update(catalog::entry_digest(&entry).map_err(Error::Catalog)?);
+        h.update(review.evidence);h.update(nonce);Ok(h.finalize().into())
+    }
     /// A listing does not prove endpoint ownership, license or safe tools.
     /// Host must separately verify publisher/endpoint and supply license,
     /// reviewed exact manifest and evidence. No automatic trust promotion.
