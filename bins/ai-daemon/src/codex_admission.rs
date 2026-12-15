@@ -12,7 +12,7 @@ use pg::{
     credential_broker::host,
     credential_vault::OsStore,
     lifecycle::{AccessReview,Observation,Pool,Surface,WorkerId,
-        sessions::{Book,Segment},
+        sessions::{Book,Segment,ResumeReview},
         process::{self,Prepared,LaunchReview,admission::{self,Reservation,StartingProcess,ReadyProcess},
             bootstrap,cgroup,managed::{self,ActiveRun,OpeningIdentity,UnboundThread,Rejected},retirement::RetiringProcess},
         dispatch::NativeLink},
@@ -60,9 +60,11 @@ impl FirstRun{
         }
     }
     fn matches(&self)->bool{
+        self.segment.generation==1&&matches!(self.segment.thread.origin(),ThreadOrigin::New)&&self.matches_binding()
+    }
+    fn matches_binding(&self)->bool{
         let s=self.segment.thread.binding().selection();
-        self.account.epoch==1&&self.capability_revision>0&&self.segment.generation==1
-            &&matches!(self.segment.thread.origin(),ThreadOrigin::New)
+        self.account.epoch==1&&self.capability_revision>0&&self.segment.generation>0
             &&s.mode==Mode::NativeAgent&&self.segment.thread.binding().billing()==Billing::Subscription
             &&s.account.provider.as_str()=="codex"&&s.account.account.as_str()==self.account.id
             &&s.account==self.selection.snapshot.key&&s.scope==self.selection.scope
@@ -151,6 +153,7 @@ pub async fn create_and_reserve<B:OsStore>(
 /// One-use durable reservation. Dropping it leaves the existing journal hold
 /// for recovery, not another admission. Preparing paths has no native effect.
 pub struct Reserved{
+    resume_link:Option<NativeLink>,
     reservation:Reservation,
     expected:codex_provider::ExpectedBinding,
     account:AccountSnapshot,
@@ -169,7 +172,7 @@ pub async fn reserve<B:OsStore>(
     let negotiation=request.negotiation.clone();
     let reservation=admission::reserve_new(pool,book,journal,store,authority,clock(),
         request.segment,request.selection,request.access,request.negotiation,None)?;
-    Ok(Reserved{reservation,expected,account,negotiation})
+    Ok(Reserved{resume_link:None,reservation,expected,account,negotiation})
 }
 impl Reserved{
     pub fn expected(&self)->&codex_provider::ExpectedBinding{&self.expected}
@@ -185,13 +188,14 @@ impl Reserved{
         clock:impl FnOnce()->u64,
     )->Result<Starting,Error>{
         let process=self.reservation.launch_with_cgroup(pool,prepared,review,journal,store,authority,group,clock)?;
-        Ok(Starting{process:Some(process),expected:self.expected,account:self.account,
+        Ok(Starting{resume_link:self.resume_link,process:Some(process),expected:self.expected,account:self.account,
             negotiation:self.negotiation,attempted:false,ready:None})
     }
 }
 /// Retain the physical owner before performing async bootstrap. A cancelled
 /// or failed bootstrap cannot be repeated, even on the same connection.
 pub struct Starting{
+    resume_link:Option<NativeLink>,
     process:Option<StartingProcess>,
     expected:codex_provider::ExpectedBinding,
     account:AccountSnapshot,
@@ -213,7 +217,7 @@ impl Starting{
         if self.attempted||self.ready.is_some(){return Err(Error::Review);}
         self.attempted=true;
         let process=self.process.as_mut().ok_or(Error::Review)?;
-        let (lease,session)=process.bootstrap(pool,journal,store,authority,review,connection,None,decoder,host,observation,timeout_ms,clock).await?;
+        let (lease,session)=process.bootstrap(pool,journal,store,authority,review,connection,self.resume_link.as_ref().map(|l|l.protocol.clone()),decoder,host,observation,timeout_ms,clock).await?;
         let process=self.process.take().ok_or(Error::Review)?;
         match process.ready_owned(pool,lease,session){
             Ok(ready)=>{self.ready=Some(ready);Ok(())}
@@ -223,7 +227,7 @@ impl Starting{
     /// The caller retains cleanup on all rejected handoffs.
     pub fn take_ready(&mut self)->Option<Ready>{
         let ready=self.ready.take()?;
-        Some(Ready{process:ready,expected:self.expected.clone(),account:self.account.clone(),negotiation:self.negotiation.clone()})
+        Some(Ready{resume_link:self.resume_link.take(),process:ready,expected:self.expected.clone(),account:self.account.clone(),negotiation:self.negotiation.clone()})
     }
     pub fn into_retirement(self)->Option<RetiringProcess>{
         self.process.map(StartingProcess::into_retirement)
@@ -231,6 +235,7 @@ impl Starting{
     }
 }
 pub struct Ready{
+    resume_link:Option<NativeLink>,
     process:ReadyProcess,
     expected:codex_provider::ExpectedBinding,
     account:AccountSnapshot,
@@ -245,7 +250,7 @@ impl Ready{
         self,pool:&'a mut Pool,book:&'a mut Book,journal:&'a mut Journal,store:&'a mut S,
         authority:&'a mut A,now:u64,frame_limit:usize,
     )->Result<(ActiveRun<'a,A,S>,codex_provider::ExpectedBinding),Rejected>{
-        let run=ActiveRun::attach(self.process,pool,book,journal,store,authority,self.account,self.negotiation,None,now,frame_limit)?;
+        let run=ActiveRun::attach(self.process,pool,book,journal,store,authority,self.account,self.negotiation,self.resume_link.as_ref(),now,frame_limit)?;
         Ok((run,self.expected))
     }
 }
@@ -407,4 +412,224 @@ async fn check_opening<B:OsStore>(
     opening.segment.thread.binding().revalidate(&opening.account,&opening.negotiated,now)
         .map_err(|_|Error::Review)?;
     Ok(())
+}
+
+/// Cold restoration uses the exact durable checkpoint, not a retained
+/// worker. The existing official identity and native history reviews
+/// are mandatory; a recorded provider session alone is insufficient.
+pub struct ColdResume {
+    pub request:FirstRun,
+    pub restore:codex::checkpoint::RestoreReview,
+    pub resume:ResumeReview,
+}
+#[allow(clippy::too_many_arguments)]
+pub async fn restore_and_reserve<B:OsStore>(
+    db:&Instance,uid:u32,broker:&mut host::Service<B>,pool:&mut Pool,book:&mut Book,
+    journal:&mut Journal,store:&mut impl AnchorStore,authority:&mut impl admission::Authority,
+    cold:ColdResume,correlation:&CorrelationId,terminal:&mut crate::provider_auth_launcher::Terminal,
+    mut clock:impl FnMut()->u64,
+)->Result<Reserved,Error>{
+    let ColdResume{request:r,restore,resume}=cold;
+    let at=clock();
+    let expected=r.expected();
+    let deadline=r.selection.expires_ms.min(r.access.expires_at_ms)
+        .min(r.selection.snapshot.valid_until_ms).min(r.negotiation.valid_until_ms)
+        .min(restore.expires_ms).min(resume.expires_ms);
+    let remaining=deadline.checked_sub(at).ok_or(Error::Review)?;
+    if remaining==0||!r.matches_binding()||!physical_slot(pool,&r)
+        ||book.view(&r.selection.scope).is_some()||resume.segment!=r.segment
+        ||!resume.confirmed||!resume.official_ownership_verified||!resume.no_unresolved_effects
+        ||!restore.confirmed||!restore.ownership_verified||!restore.history_verified
+        ||!restore.no_unresolved_effects||!restore.no_live_workers||!restore.registry_verified
+        ||!restore.current_segment_verified||!restore.local_session_live||!restore.read_only_profile_verified
+        ||restore.generation!=r.selection.generation||restore.profile!=r.selection.profile
+        ||restore.identity!=r.selection.identity||restore.release!=r.selection.release
+        ||restore.last_run==r.selection.run||resume.native.thread!=*r.segment.thread.id()
+        ||resume.native.profile!=restore.profile||resume.native.identity!=restore.identity
+        ||resume.native.checkpoint!=restore.checkpoint||resume.native.history!=r.segment.history
+        ||[&restore.evidence,&resume.evidence,&r.selection.evidence,&r.access.evidence]
+            .iter().enumerate().any(|(i,e)|[&restore.evidence,&resume.evidence,&r.selection.evidence,&r.access.evidence][..i].contains(e)){
+        return Err(Error::Review);
+    }
+    let scope=db.browser_session_scope(uid,&r.session).await?.ok_or(Error::Review)?;
+    if scope.owner!=r.selection.scope.owner||scope.workspace!=r.selection.scope.workspace
+        ||Some(&scope.project)!=r.selection.scope.project.as_ref()||scope.conversation!=r.selection.scope.conversation{
+        return Err(Error::Review);
+    }
+    let saved=db.inspect_provider_session(uid,&r.session,at).await?.ok_or(Error::Review)?;
+    if saved.state!=ai_persistence::ProviderSessionState::Saved||saved.provider!=ProviderKind::Codex
+        ||saved.binding.account!=r.account||saved.binding.capability_revision!=r.capability_revision
+        ||!db.is_latest_provider_epoch(uid,&r.account).await?{return Err(Error::Review);}
+    let cap=db.current_provider_capability(uid,&r.account,at).await?.ok_or(Error::Review)?;
+    if cap.revision!=expected.capability_revision||cap.hash!=expected.capability_hash
+        ||cap.expires_ms.is_none_or(|t|t<=at){return Err(Error::Review);}
+    let native=codex::NativeThreadRef::parse(&saved.binding.thread_ref).map_err(|_|Error::Review)?;
+    let anchor=journal.require_published(store).map_err(admission::Failure::from)?;
+    if anchor!=restore.anchor{return Err(Error::Review);}
+    let checkpoint=journal.checkpoint_view(anchor,&r.selection.snapshot.key,r.segment.thread.id())
+        .map_err(admission::Failure::from)?.ok_or(Error::Review)?;
+    if checkpoint.last_run!=restore.last_run||checkpoint.checkpoint!=restore.checkpoint
+        ||checkpoint.segment_generation!=r.segment.generation||checkpoint.profile_generation!=restore.generation
+        ||checkpoint.profile!=restore.profile||checkpoint.identity!=restore.identity||checkpoint.release!=restore.release
+        ||checkpoint.native!=resume.native.native||checkpoint.history!=resume.native.history
+        ||checkpoint.workspace_revision!=r.segment.workspace_revision||checkpoint.policy_revision!=r.segment.policy_revision{
+        return Err(Error::Review);
+    }
+    crate::canonical_auth::check_native_broker(broker,&r.selection.snapshot.key,at).await.map_err(|_|Error::Review)?;
+    let text=format!("Restore saved Codex conversation {} / account {} epoch {} / previous run {} / next run {}. Same verified profile and checkpoint; no history transfer or implicit prompt.",
+        scope.conversation.as_str().escape_default(),r.account.id.escape_default(),r.account.epoch,
+        restore.last_run.as_str().escape_default(),r.selection.run.as_str().escape_default());
+    if !terminal.challenge(&text,std::time::Duration::from_millis(remaining.min(20_000))).await
+        .map_err(|_|Error::Review)?{return Err(Error::Review);}
+    let now=clock();
+    if now<at||now>=deadline||!physical_slot(pool,&r)||book.view(&r.selection.scope).is_some()
+        ||db.inspect_provider_session(uid,&r.session,now).await?.as_ref()!=Some(&saved)
+        ||db.current_provider_capability(uid,&r.account,now).await?.as_ref()!=Some(&cap)
+        ||db.browser_session_scope(uid,&r.session).await?.as_ref()!=Some(&scope)
+        ||!db.is_latest_provider_epoch(uid,&r.account).await?
+        ||journal.require_published(store).map_err(admission::Failure::from)?!=anchor{
+        return Err(Error::Review);
+    }
+    crate::canonical_auth::check_native_broker(broker,&r.selection.snapshot.key,now).await.map_err(|_|Error::Review)?;
+    let now=clock();
+    if now>=deadline{return Err(Error::Review);}
+    journal.review_idle_selection(store,now,&r.selection).map_err(admission::Failure::from)?;
+    authority.revalidate(&r.selection,&r.segment,&r.access,now)?;
+    // F01 enforces completed exact predecessor, no competing run, current
+    // account and capability in a single transaction. No replay if the
+    // subsequent physical reservation fails.
+    db.create_successor_codex_model_run(uid,&scope,&restore.last_run,native.as_str(),&r.selection.run,
+        correlation,&r.account,r.capability_revision,expected.capability_hash,deadline,||Ok(clock())).await?;
+    let now=clock();
+    if now>=deadline||!db.unbound_model_turn(uid,&r.session,&r.selection.run).await?
+        ||journal.require_published(store).map_err(admission::Failure::from)?!=anchor{
+        return Err(Error::Review);
+    }
+    // Existing journal implementation reconstructs the exact NativeRef
+    // from durable evidence. Book::admit compares it to ResumeReview.
+    journal.restore_checkpoint(now,&restore,r.segment.clone(),&r.selection.snapshot,&r.negotiation,pool,book)
+        .map_err(admission::Failure::from)?;
+    book.visible(&r.selection.scope,true).map_err(|_|Error::Review)?;
+    let account=r.selection.snapshot.clone();let negotiation=r.negotiation.clone();
+    let resume_link=NativeLink{protocol:native,mapping:resume.native.clone()};
+    let reservation=admission::reserve_new(pool,book,journal,store,authority,clock(),
+        r.segment,r.selection,r.access,r.negotiation,Some(resume))?;
+    Ok(Reserved{resume_link:Some(resume_link),reservation,expected,account,negotiation})
+}
+
+/// Separate one-shot state for a cold, already reserved native owner.
+/// The old canonical binding is immutable, never republished as new.
+pub struct RestoredThread{
+    expected:codex_provider::ExpectedBinding,
+    worker:WorkerId,
+    stage:ThreadStage,
+}
+impl RestoredThread{
+    pub fn new<A:wire_v2::journal_host::Authority,S:AnchorStore>(
+        expected:codex_provider::ExpectedBinding,run:&ActiveRun<'_,A,S>,
+    )->Result<Self,Error>{
+        if expected.run!=run.lease().run||expected.runtime_generation!=run.segment().generation
+            ||run.phase()!=Some(codex::Phase::Ready){return Err(Error::Review);}
+        Ok(Self{expected,worker:run.worker(),stage:ThreadStage::Fresh})
+    }
+    pub fn expected(&self)->&codex_provider::ExpectedBinding{&self.expected}
+    pub fn stage(&self)->ThreadStage{self.stage}
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_and_verify<A:wire_v2::journal_host::Authority,S:AnchorStore,B:OsStore>(
+        &mut self,db:&Instance,uid:u32,broker:&mut host::Service<B>,run:&mut ActiveRun<'_,A,S>,
+        decoder:&mut wire_v2::Decoder,review:wire_v2::threads::Review,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+        verify_history:impl FnOnce(&wire_v2::history::Snapshot,&Segment)->Result<bool,Error>,
+        mut clock:impl FnMut()->u64,
+    )->Result<Vec<EvidenceId>,Error>{
+        if self.stage!=ThreadStage::Fresh||self.worker!=run.worker()||self.expected.run!=run.lease().run{
+            return Err(Error::Review);
+        }
+        let initial=run.review_restored_opening(clock(),decoder)?;
+        let saved=check_restored(db,uid,broker,&self.expected,&initial,&mut clock).await?;
+        let native=codex::NativeThreadRef::parse(&saved.binding.thread_ref).map_err(|_|Error::Review)?;
+        if review.lease!=initial.lease||review.connection!=initial.connection||review.binding!=initial.segment.thread
+            ||review.release!=initial.release||review.native_identity!=initial.identity
+            ||review.policy_revision!=initial.segment.policy_revision
+            ||review.resume.as_ref().is_none_or(|(id,_)|id!=&native)
+            ||!review.configuration_verified||!review.ordinary_subscription_verified||!review.history_verified{
+            return Err(Error::Review);
+        }
+        let deadline=review.expires_ms.min(initial.lease.deadline_ms)
+            .min(initial.account.valid_until_ms).min(initial.negotiated.valid_until_ms);
+        let remaining=deadline.checked_sub(clock()).ok_or(Error::Review)?;
+        if remaining==0{return Err(Error::Review);}
+        let text=format!("Resume exact saved Codex thread. Account {} epoch {}; conversation {}; run {}; model {}; workspace {}. Read native history before sending; no content copied automatically.",
+            self.expected.account.id.escape_default(),self.expected.account.epoch,
+            initial.segment.thread.binding().selection().scope.conversation.as_str().escape_default(),
+            self.expected.run.as_str().escape_default(),review.model.escape_default(),review.cwd.escape_default());
+        if !terminal.challenge(&text,std::time::Duration::from_millis(remaining.min(15_000))).await
+            .map_err(|_|Error::Review)?{return Err(Error::Review);}
+        if check_restored(db,uid,broker,&self.expected,&initial,&mut clock).await?!=saved
+            ||run.review_restored_opening(clock(),decoder)?!=initial||clock()>=deadline{return Err(Error::Review);}
+        self.stage=ThreadStage::Uncertain;
+        let remaining=deadline.checked_sub(clock()).filter(|n|*n>0).ok_or(Error::Review)?;
+        let ticket=run.open_thread(review,decoder,remaining.min(2_000),&mut clock).await?;
+        if ticket.operation()!=codex::Operation::ResumeThread||ticket.connection()!=&initial.connection{return Err(Error::Review);}
+        let mut evidence=Vec::new();
+        // One bounded loop for both acknowledgement and complete paginated
+        // history. A pending read is polled, never repeated. Any incomplete
+        // or changed revision leaves the runtime unpublished.
+        for _ in 0..512{
+            let remaining=deadline.checked_sub(clock()).filter(|n|*n>0).ok_or(Error::Review)?;
+            if run.native_reply_pending(){
+                run.poll(decoder,remaining.min(100),&mut clock,|id|{
+                    if evidence.len()>=1024{return Err(pg::lifecycle::dispatch::transport::Error::Limit);}
+                    evidence.push(id);Ok(())
+                }).await?;
+                continue;
+            }
+            if run.phase()!=Some(codex::Phase::ThreadReady){return Err(Error::Review);}
+            if run.history().is_some(){break;}
+            if run.read_history_page(decoder,remaining.min(2_000),&mut clock).await?.is_none(){
+                return Err(Error::Review);
+            }
+        }
+        let history=run.history().ok_or(Error::Review)?;
+        if !verify_history(history,&initial.segment)?{return Err(Error::Review);}
+        let now=clock();
+        let route=run.review_text_route(now,decoder)?;
+        if now>=deadline||route.native()!=&native||route.lease()!=&initial.lease||route.segment()!=&initial.segment
+            ||check_restored(db,uid,broker,&self.expected,&initial,&mut clock).await?!=saved
+            ||clock()>=deadline{return Err(Error::Review);}
+        self.stage=ThreadStage::Published;
+        Ok(evidence)
+    }
+}
+async fn check_restored<B:OsStore>(
+    db:&Instance,uid:u32,broker:&mut host::Service<B>,expected:&codex_provider::ExpectedBinding,
+    opening:&OpeningIdentity,clock:&mut impl FnMut()->u64,
+)->Result<ai_persistence::SavedProviderSession,Error>{
+    let s=opening.segment.thread.binding().selection();
+    let scope=db.browser_session_scope(uid,&expected.session).await?.ok_or(Error::Review)?;
+    let at=clock();
+    let saved=db.inspect_provider_session(uid,&expected.session,at).await?.ok_or(Error::Review)?;
+    let capability=db.current_provider_capability(uid,&expected.account,at).await?.ok_or(Error::Review)?;
+    if opening.lease.run!=expected.run||opening.segment.generation!=expected.runtime_generation
+        ||opening.profile!=expected.profile_root||opening.negotiated.revision!=expected.negotiation
+        ||canonical_provider::negotiation_digest(&opening.negotiated)!=expected.capability_hash
+        ||expected.account.epoch!=1||s.account!=opening.account.key||s.account.provider.as_str()!="codex"
+        ||s.account.account.as_str()!=expected.account.id||s.account.owner!=scope.owner
+        ||s.scope.owner!=scope.owner||s.scope.workspace!=scope.workspace
+        ||s.scope.project.as_ref()!=Some(&scope.project)||s.scope.conversation!=scope.conversation
+        ||saved.state!=ai_persistence::ProviderSessionState::Saved||saved.provider!=ProviderKind::Codex
+        ||saved.binding.account!=expected.account||saved.binding.capability_revision!=expected.capability_revision
+        ||capability.revision!=expected.capability_revision||capability.hash!=expected.capability_hash
+        ||!db.is_latest_provider_epoch(uid,&expected.account).await?
+        ||!db.unbound_model_turn(uid,&expected.session,&expected.run).await?{return Err(Error::Review);}
+    crate::canonical_auth::check_native_broker(broker,&s.account,at).await.map_err(|_|Error::Review)?;
+    let now=clock();
+    if now<at||now>=opening.lease.deadline_ms||capability.expires_ms.is_none_or(|t|t<=now)
+        ||db.inspect_provider_session(uid,&expected.session,now).await?.as_ref()!=Some(&saved)
+        ||db.current_provider_capability(uid,&expected.account,now).await?.as_ref()!=Some(&capability)
+        ||db.browser_session_scope(uid,&expected.session).await?.as_ref()!=Some(&scope){
+        return Err(Error::Review);
+    }
+    opening.segment.thread.binding().revalidate(&opening.account,&opening.negotiated,now).map_err(|_|Error::Review)?;
+    Ok(saved)
 }

@@ -584,3 +584,5 @@ PR #32: descubrimiento de run vigente de solo lectura por sesión local autentic
 PR #32: owner de producto prepara oferta de adjuntos F09, driver exclusivo con terminal de texto/destino/provenance, retirada durante review y envío revisado, vuelve a Active sólo con ticket y sample válidos; sin fallback. Pendiente picker/import/ACL/destino concreto y soporte binario autorizado, Claude/Windows. Sin ejecución ni validación.
 
 PR #32: inventario concurrente en product owner retenido y navegación GUI hacia destino Codex ya configurado por cuenta/epoch/directorio; pendiente composición del supervisor y alta real de destinos/cuentas. Sin ejecución ni validación.
+
+PR #32: restauración fría de Codex sobre checkpoint/anchor ya protegido, sucesor F01 de predecesor completado, reserva y bootstrap con NativeLink conservado, resume y lectura paginada de historial con verificación independiente antes de publicar runtime. Pendiente reconstrucción de reviews/autoridad real y composición ejecutable/GUI. Sin ejecución ni validación.

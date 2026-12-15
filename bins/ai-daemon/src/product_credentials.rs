@@ -214,6 +214,46 @@ impl ProductCredentials {
         crate::codex_admission::create_and_reserve(db,uid,broker,pool,book,journal,store,authority,request,
             correlation,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
     }
+    /// Restore a cold saved conversation from the actual protected
+    /// checkpoint and reserve a new process using the same account.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_codex_after_restart(
+        &mut self,pool:&mut ai_provider_gateway::lifecycle::Pool,book:&mut ai_provider_gateway::lifecycle::sessions::Book,
+        journal:&mut ai_provider_gateway::codex::profile_journal::Journal,
+        store:&mut impl ai_provider_gateway::codex::profile_journal::AnchorStore,
+        authority:&mut impl ai_provider_gateway::lifecycle::process::admission::Authority,
+        request:crate::codex_admission::ColdResume,correlation:&ai_domain::CorrelationId,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+    )->Result<crate::codex_admission::Reserved,crate::codex_admission::Error>{
+        use crate::codex_admission::Error as E;
+        self.maintain_once().await.map_err(|_|E::Review)?;
+        let (db,broker)=self.ready_parts().map_err(|_|E::Review)?;
+        let uid=linux::local_uid().map_err(|_|E::Review)?;
+        crate::codex_admission::restore_and_reserve(db,uid,broker,pool,book,journal,store,authority,
+            request,correlation,terminal,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
+    /// Resume the official native thread and complete history verification
+    /// before publishing any send-capable IPC surface.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_restored_codex_thread<A,S>(
+        &mut self,opening:&mut crate::codex_admission::RestoredThread,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&mut ai_provider_gateway::codex::wire_v2::Decoder,
+        review:ai_provider_gateway::codex::wire_v2::threads::Review,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+        verify_history:impl FnOnce(&ai_provider_gateway::codex::wire_v2::history::Snapshot,&ai_provider_gateway::lifecycle::sessions::Segment)
+            ->Result<bool,crate::codex_admission::Error>,
+    )->Result<Vec<ai_domain::EvidenceId>,crate::codex_admission::Error>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_admission::Error as E;
+        self.maintain_once().await.map_err(|_|E::Review)?;
+        let (db,broker)=self.ready_parts().map_err(|_|E::Review)?;
+        let uid=linux::local_uid().map_err(|_|E::Review)?;
+        opening.resume_and_verify(db,uid,broker,run,decoder,review,terminal,verify_history,
+            ||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
     /// Real native onboarding entrypoint on the retained product owner.
     /// The caller must supply independently verified physical custody and
     /// release/profile/identity authority. No fallback or automatic enable.
