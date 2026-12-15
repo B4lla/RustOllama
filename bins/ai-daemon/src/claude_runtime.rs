@@ -320,12 +320,16 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
             queue,
         })
     }
+    pub(crate) fn review_feed(&self)->Result<(claude_observations::ReviewPublisher,claude_observations::ReviewFeed),Error>{
+        Ok(self.owner.review_feed()?)
+    }
     /// Refresh only from the same authorized owner. Unknown observations
     /// are omitted, never synthesized. Cleanup does not require credentials.
     pub async fn sample(
         &mut self,
         source: Option<&mut impl claude_observations::Observer>,
     ) -> Result<(), Error> {
+        let mut retain=true;
         let observation = if self.owner.stopping() {
             None
         } else {
@@ -337,6 +341,9 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
                 Some(s) => match self.owner.observe(s).await {
                     Ok(v) => Some(project(v)),
                     Err(ServiceError::Observation(claude_observations::Error::Unavailable)) => None,
+                    Err(ServiceError::Observation(claude_observations::Error::Withdrawn|claude_observations::Error::Expired))=>{
+                        retain=false;None
+                    }
                     Err(e) => {
                         self.queue.clear()?;
                         return Err(e.into());
@@ -345,7 +352,7 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
                 None => None,
             }
         };
-        self.publish_sample(observation, true)
+        self.publish_sample(observation, retain)
     }
     fn publish_sample(
         &mut self,
