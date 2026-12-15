@@ -41,6 +41,8 @@ pub mod browser_rpc;
 
 #[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
 pub mod canonical_provider;
+#[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
+pub mod codex_admission;
 
 #[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
 pub mod canonical_auth;

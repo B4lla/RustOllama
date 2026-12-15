@@ -139,7 +139,7 @@ async fn checked(db: &Instance, uid: u32, r: &Review<'_>, now: u64) -> Result<()
 /// Record a fresh negotiation only after the trusted host has independently
 /// authenticated the account/profile. Does not update an existing session.
 pub async fn record_capability(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     r: &Review<'_>,
     expected: u64,

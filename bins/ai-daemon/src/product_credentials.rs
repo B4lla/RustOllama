@@ -124,6 +124,57 @@ impl ProductCredentials {
     pub fn instance_handle(&self) -> Arc<Instance> {
         Arc::clone(&self.instance)
     }
+    /// Register the verified Codex selection before creating the first
+    /// canonical run. Selection is only a Book binding, never execution.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn select_codex_new(
+        &mut self,session:&ai_domain::SessionId,key:&ProviderAccountKey,
+        journal:&ai_provider_gateway::codex::profile_journal::Journal,
+        store:&mut impl ai_provider_gateway::codex::profile_journal::AnchorStore,
+        pool:&mut ai_provider_gateway::lifecycle::Pool,book:&mut ai_provider_gateway::lifecycle::sessions::Book,
+        target:ai_provider_gateway::lifecycle::sessions::Segment,
+        review:&ai_provider_gateway::codex::profile_journal::SelectionReview,
+        negotiated:&ai_provider_gateway::Negotiated,capability:&crate::codex_selection::CapabilityReview,
+        evidence:ai_domain::EvidenceId,terminal:&mut crate::provider_auth_launcher::Terminal,
+    )->Result<(),crate::codex_selection::Error>{
+        use crate::codex_selection::Error as E;
+        let (db,broker)=self.ready_parts().map_err(|_|E::Review)?;
+        let uid=linux::local_uid().map_err(|_|E::Review)?;
+        let description=format!("Select Codex account {} epoch {} / session {} / model {}. No provider request or account transfer.",
+            key.id.escape_default(),key.epoch,session.as_str().escape_default(),
+            target.thread.binding().selection().model.as_str().escape_default());
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await.map_err(|_|E::Review)?{
+            return Err(E::Review);
+        }
+        crate::codex_selection::select_new(db,uid,session,key,broker,journal,store,pool,book,target,
+            review,negotiated,capability,evidence,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
+    /// Reserve a real first process after the exact model run is created.
+    /// The returned non-clone owner retains the journal hold; physical
+    /// launch still requires independently reviewed paths and cgroup.
+    pub async fn reserve_codex_first_run(
+        &mut self,pool:&mut ai_provider_gateway::lifecycle::Pool,book:&mut ai_provider_gateway::lifecycle::sessions::Book,
+        journal:&mut ai_provider_gateway::codex::profile_journal::Journal,
+        store:&mut impl ai_provider_gateway::codex::profile_journal::AnchorStore,
+        authority:&mut impl ai_provider_gateway::lifecycle::process::admission::Authority,
+        request:crate::codex_admission::FirstRun,terminal:&mut crate::provider_auth_launcher::Terminal,
+    )->Result<crate::codex_admission::Reserved,crate::codex_admission::Error>{
+        use crate::codex_admission::Error as E;
+        let (db,broker)=self.ready_parts().map_err(|_|E::Review)?;
+        let uid=linux::local_uid().map_err(|_|E::Review)?;
+        let now=SystemClock.now_ms().map_err(E::Broker)?;
+        let deadline=request.selection.expires_ms.min(request.access.expires_at_ms);
+        let remaining=deadline.checked_sub(now).ok_or(E::Review)?;
+        if remaining==0{return Err(E::Review);}
+        let description=format!("Reserve first Codex process: account {} epoch {} / session {} / run {} / model {}.",
+            request.account.id.escape_default(),request.account.epoch,request.session.as_str().escape_default(),
+            request.selection.run.as_str().escape_default(),request.negotiation.model.as_str().escape_default());
+        if !terminal.challenge(&description,std::time::Duration::from_millis(remaining.min(20_000))).await.map_err(|_|E::Review)?{
+            return Err(E::Review);
+        }
+        crate::codex_admission::reserve(db,uid,broker,pool,book,journal,store,authority,request,
+            ||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
     /// Real native onboarding entrypoint on the retained product owner.
     /// The caller must supply independently verified physical custody and
     /// release/profile/identity authority. No fallback or automatic enable.

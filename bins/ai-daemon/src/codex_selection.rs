@@ -68,6 +68,7 @@ fn capability_matches(
         && r.digest != [0; 32]
         && c.revision == r.revision
         && c.hash == r.digest
+        && r.digest == crate::canonical_provider::negotiation_digest(n)
         && r.negotiation == n.revision
         && c.observed_ms <= now
         && c.expires_ms.is_none_or(|t| t > now)
@@ -92,7 +93,7 @@ fn no_workers(pool: &Pool, account: &AccountKey) -> bool {
             .any(|w| &w.account == account && w.reconciliation.is_none())
 }
 async fn verify_target<B: OsStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     session: &SessionId,
     key: &ProviderAccountKey,
@@ -153,6 +154,7 @@ async fn verify_target<B: OsStore>(
     if now < observed
         || saved.bound_ms > now
         || !capability_matches(&current, capability, negotiated, now)
+        || inventory.account != selection.account
         || inventory.revoked
         || !inventory.available
         || broker.dispatch_held()
@@ -173,7 +175,7 @@ async fn verify_target<B: OsStore>(
 /// session must already exist in F01. No native reference is invented.
 /// The selection is only in Book until a real admission and native binding.
 pub async fn select_new<B: OsStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     session: &SessionId,
     key: &ProviderAccountKey,
@@ -221,7 +223,7 @@ pub async fn select_new<B: OsStore>(
 /// The supplied old native reference must come from the trusted owner
 /// checkpoint, not a UI assertion. No context or credentials transfer.
 pub async fn switch<B: OsStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     source_session: &SessionId,
     source_key: &ProviderAccountKey,
@@ -279,6 +281,8 @@ pub async fn switch<B: OsStore>(
     let inventory = broker.account_inventory(clock(), &a.account, 0).await?;
     if source_account.provider != ProviderKind::Codex
         || source_account.billing != BillingKind::Subscription
+        || inventory.account != a.account
+        || !db.is_latest_provider_epoch(uid, source_key).await?
         || source_account.revoked_ms.is_some() != inventory.revoked
         || !inventory.available
         || !no_workers(pool, &a.account)

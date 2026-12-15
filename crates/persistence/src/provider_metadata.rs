@@ -444,7 +444,7 @@ impl Instance {
         Ok(ProviderAccountPage { records, next })
     }
     pub async fn append_provider_capability(
-        &mut self,
+        &self,
         uid: u32,
         k: &ProviderAccountKey,
         expected: u64,
@@ -461,6 +461,9 @@ impl Instance {
         let mut tx = self.pool.begin().await?;
         let owner = owner(&mut tx, uid, &PreferenceScope::Global).await?;
         let epoch = int(k.epoch)?;
+        let current_account: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_account_epoch a WHERE a.owner_id=?1 AND a.account_id=?2 AND a.epoch=?3 AND a.revoked_ms IS NULL AND a.bound_ms<=?4 AND a.epoch=(SELECT max(b.epoch) FROM provider_account_epoch b WHERE b.owner_id=a.owner_id AND b.account_id=a.account_id))")
+            .bind(&owner).bind(&k.id).bind(epoch).bind(int(now)?).fetch_one(&mut *tx).await?;
+        if current_account != 1 {return Err(StoreError::ProviderTransition);}
         let current:i64=sqlx::query_scalar("SELECT coalesce(max(revision_no),0) FROM provider_capability_revision WHERE owner_id=? AND account_id=? AND epoch=?").bind(&owner).bind(&k.id).bind(epoch).fetch_one(&mut *tx).await?;
         let rev = next(current, expected)?;
         sqlx::query("INSERT INTO provider_capability_revision VALUES(?,?,?,?,?,?,?,?)")

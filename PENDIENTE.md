@@ -570,3 +570,5 @@ F07 UI: CI 48844711276 (3602b9a) completó check Windows y Linux, build/link Lin
 PR #32: reconciliación selectiva de #24 1cf3d5e5: Claude Code externo en terminal local, perfiles aislados, open/resume, fence durable y revisión de liberación, estado auth diagnóstico. Pendiente launcher gestionado, integración GUI, observación oficial, Windows; sin ejecución/validación.
 
 PR #32: confirmador local concreto Codex de propuesta activa y texto exacto, ticks/retirada durante revisión, wrappers product owner de revoke/logout oficial condicionado a custodia independiente. Pendiente crear ActiveRun físico desde ejecutable y completar host/launcher real, revisión de adjuntos, Windows. No validación ejecutada.
+
+PR #32: admisión primer run Codex product owner, selección antes del run, preflight F01/F18 y capability digest, reserva/launch cgroup/bootstrap de un solo intento con propietario retenido, handoff ActiveRun y publicación de hilo real. Pendiente autoridad física independiente, composición ejecutable y flujo de creación run/UI, reanudación, adjuntos, Claude gestionado y Windows. Sin ejecución ni validación.
