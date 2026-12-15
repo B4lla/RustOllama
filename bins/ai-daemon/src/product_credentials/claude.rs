@@ -15,10 +15,11 @@ use ai_provider_gateway::claude::manual::{
 };
 use std::future::Future;
 
-pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary run <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
+pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary preview <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary run <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
 
 pub(super) enum NativeCli<'a>{
     List,
+    Preview{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,mode:external::Mode},
     Run{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,
         mode:external::Mode,hash:&'a str},
     Diagnose{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,hash:&'a str,publish:bool},
@@ -40,6 +41,14 @@ impl<'a> NativeCli<'a>{
                 let workspace=std::path::Path::new(workspace);
                 if !executable.is_absolute()||!workspace.is_absolute(){return None;}
                 Some(Self::Diagnose{account,executable,workspace,hash:digest(hash)?,publish:op=="diagnose-serve"})
+            }
+            [op,account,executable,workspace,mode] if op=="preview"=>{
+                let account=account.to_str()?;
+                ai_provider_gateway::AccountId::parse(account).ok()?;
+                let executable=std::path::Path::new(executable);
+                let workspace=std::path::Path::new(workspace);
+                if !executable.is_absolute()||!workspace.is_absolute(){return None;}
+                Some(Self::Preview{account,executable,workspace,mode:external::Mode::parse(mode.to_str()?)?})
             }
             [op,account,executable,workspace,mode,hash] if op=="run"=>{
                 let account=account.to_str()?;
@@ -76,6 +85,10 @@ pub(super) async fn run_native_cli(owner:ProductCredentials,action:NativeCli<'_>
                 println!("account={} paths_available={} authorization=unverified",
                     row.account.account.as_str().escape_default(),row.paths_available);
             }
+        }
+        NativeCli::Preview{account,executable,workspace,mode}=>{
+            let hash=owner.preview_external_claude(account,executable,workspace,mode).await.map_err(|_|denied())?;
+            println!("external_only=true executed=false authorization=unverified sha256={hash}");
         }
         NativeCli::Run{account,executable,workspace,mode,hash}=>{
             let end=owner.run_external_claude(account,executable,workspace,mode,hash,terminal,None)
@@ -258,12 +271,16 @@ impl SharedProductCredentials{
         Catalog::open(journal,owner).and_then(|catalog|catalog.status())
             .map_err(ExternalClaudeError::Catalog)
     }
-    /// Common review for the official interactive CLI and its fixed
-    /// JSON diagnostic. Retain the same catalog across human confirmation.
-    #[allow(clippy::too_many_arguments)]
-    async fn prepare_external_claude(
+    /// Same preview used by #30: no spawn, fence publication, or login.
+    pub async fn preview_external_claude(&mut self,account:&str,executable:&std::path::Path,
+        workspace:&std::path::Path,mode:external::Mode)->Result<String,ExternalClaudeError>{
+        let prepared=self.select_external_claude(account,executable,workspace,mode).await?;
+        Ok(prepared.sha256_hex())
+    }
+    /// Single preparation path for preview, interactive CLI and JSON status.
+    async fn select_external_claude(
         &mut self,account:&str,executable:&std::path::Path,workspace:&std::path::Path,
-        mode:external::Mode,confirmed_hash:&str,terminal:&mut Terminal,diagnostic:bool,
+        mode:external::Mode,
     )->Result<external::PreparedRun,ExternalClaudeError>{
         use ai_provider_gateway::{AccountId,AccountKey,ProviderId};
         let (_,owner,journal)=self.native_catalog_identity().await?;
@@ -273,8 +290,17 @@ impl SharedProductCredentials{
         let workspace=ai_ipc::linux::checked_directory(workspace)
             .map_err(|_|ExternalClaudeError::Denied)?;
         let catalog=Catalog::open(journal,owner).map_err(ExternalClaudeError::Catalog)?;
-        let prepared=external::PreparedRun::new(catalog,key,executable,&workspace,mode)
-            .map_err(ExternalClaudeError::Run)?;
+        let executable=std::fs::canonicalize(executable).map_err(|_|ExternalClaudeError::Denied)?;
+        external::PreparedRun::new(catalog,key,&executable,&workspace,mode)
+            .map_err(ExternalClaudeError::Run)
+    }
+    /// Retain the same catalog across human confirmation.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_external_claude(
+        &mut self,account:&str,executable:&std::path::Path,workspace:&std::path::Path,
+        mode:external::Mode,confirmed_hash:&str,terminal:&mut Terminal,diagnostic:bool,
+    )->Result<external::PreparedRun,ExternalClaudeError>{
+        let prepared=self.select_external_claude(account,executable,workspace,mode).await?;
         if prepared.sha256_hex()!=confirmed_hash{return Err(ExternalClaudeError::Denied);}
         let action=if diagnostic{"auth status --json (redacted diagnostic)".into()}else{format!("{mode:?}")};
         let description=format!("Run unmanaged official Claude CLI: {}, account {}, executable {:?}, workspace {:?}, SHA256 {}. Verify subscription and billing in Claude Code. The external fence requires separate process-absence review; this is not registered activation.",
@@ -339,8 +365,31 @@ impl SharedProductCredentials{
         let prepared=self.prepare_external_claude(account,executable,workspace,external::Mode::AuthStatus,
             confirmed_hash,terminal,true).await?;
         let sampled=std::time::Instant::now();
-        let report=prepared.diagnose(confirmed_hash).await;
-        let broker_fault=self.maintain_once().await.err();
+        // Reconcile the existing #30 suspended-broker maintenance during
+        // diagnosis; never leave the native child running unobserved by F18.
+        let mut broker_fault=None;
+        let mut diagnostic=Box::pin(prepared.diagnose(confirmed_hash));
+        let mut ticks=tokio::time::interval(std::time::Duration::from_secs(1));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let report=loop{
+            tokio::select!{
+                result=&mut diagnostic=>break result,
+                _=ticks.tick()=>{
+                    if let Err(e)=self.external_idle().await{
+                        broker_fault=Some(match e{ExternalClaudeError::Product(error)=>error,_=>Error::Denied});
+                        break Err(external::RunError::DiagnosticInterrupted);
+                    }
+                }
+            }
+        };
+        // Kill-on-drop applies to the direct diagnostic child only.
+        // Retain the durable fence; do not infer physical release.
+        drop(diagnostic);
+        if broker_fault.is_none(){
+            if let Err(e)=self.external_idle().await{
+                broker_fault=Some(match e{ExternalClaudeError::Product(error)=>error,_=>Error::Denied});
+            }
+        }
         let suspension_fault=if broker_fault.is_some(){self.suspend().await.err()}else{None};
         Ok(ExternalClaudeDiagnostic{account:account.into(),executable_sha256:confirmed_hash.into(),
             workspace:workspace.to_owned(),report,broker_fault,suspension_fault,sampled})
