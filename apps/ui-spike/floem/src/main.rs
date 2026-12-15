@@ -59,6 +59,7 @@ impl ReadUi {
         if handled&&matches!(action,Action::Select(Panel::Providers|Panel::Chat)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeChatTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}|Action::ClaudeStop{..}|Action::ServiceReview{command:ai_ui_spike_common::ServiceReviewCommand::HistoryChatPrevious|ai_ui_spike_common::ServiceReviewCommand::HistoryChatNext|ai_ui_spike_common::ServiceReviewCommand::HistoryChatSelect(_)|ai_ui_spike_common::ServiceReviewCommand::CredentialsOpenClaude,..}){self.pump_claude_runtime();}
         #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
         if handled{self.arm_auth_poll();}
+        if handled{self.arm_service_read_poll();}
         self.pump();
         self.pump_diagnostic();
         self.pump_git_capture();
@@ -219,6 +220,12 @@ impl ReadUi {
         let Some(Some(sequence))=self.model.try_update(Model::arm_auth_poll)else{return;};
         let _=floem::action::exec_after(std::time::Duration::from_millis(150),move |_|{
             if self.model.try_update(|m|m.wake_auth_poll(sequence)).is_some(){self.arm_auth_poll();}
+        });
+    }
+    fn arm_service_read_poll(self){
+        let Some(Some(ticket))=self.model.try_update(Model::arm_service_read_poll)else{return;};
+        let _=floem::action::exec_after(std::time::Duration::from_millis(150),move |_|{
+            if self.model.try_update(|m|m.wake_service_read_poll(ticket)).is_some(){self.arm_service_read_poll();}
         });
     }
     fn pump_diagnostic(self) {

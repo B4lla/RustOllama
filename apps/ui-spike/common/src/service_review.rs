@@ -270,6 +270,7 @@ pub(crate) struct View{
     credentials:Option<PathBuf>,
     provider_selected:Option<usize>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
+    poll_ticket:u64,poll_armed:Option<u64>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
@@ -1540,12 +1541,28 @@ impl View{
         #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
         {let _=c;Some(Notice::Failed)}
     }
+    /// Collect the existing read worker only; no request is started here.
+    /// Each timer has a unique ticket even when the channel is still empty.
+    pub(crate) fn arm_read_poll(&mut self)->Option<u64>{
+        if self.pending.is_none()||self.poll_armed.is_some()||self.revision==u64::MAX{return None;}
+        self.poll_ticket=self.poll_ticket.checked_add(1)?;
+        self.poll_armed=Some(self.poll_ticket);Some(self.poll_ticket)
+    }
+    pub(crate) fn wake_read_poll(&mut self,p:Panel,ticket:u64)->(bool,Option<Notice>){
+        if self.poll_armed!=Some(ticket){return (false,None);}
+        self.poll_armed=None;
+        if self.pending.is_none()||self.revision==u64::MAX{return (false,None);}
+        let notice=self.poll(p);
+        if self.pending.is_some(){return (false,None);}
+        // Empty channel observations do not retire controls or selections.
+        (self.advance(),notice)
+    }
     fn poll(&mut self,p:Panel)->Option<Notice>{
         let pending=self.pending.as_ref()?;
         let result=match pending.rx.try_recv(){Err(TryRecvError::Empty)=>return None,Ok(r)=>r,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
         let origin=pending.panel;
         let discard=pending.cancel.load(Ordering::Acquire)||p!=origin;
-        self.pending=None;if discard{return None;}
+        self.pending=None;self.poll_armed=None;if discard{return None;}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if let Ok(Review::HistoryGrants(grants))=&result{self.history_catalog_observation=Some(grants.clone());}
         let failed=result.is_err();self.result=Some((origin,result));
@@ -1820,6 +1837,34 @@ mod tests{
         assert_eq!(v.installed("vercel").map(|m|m.manifest_sha256),Some(hash));
         assert!(v.action(Panel::Studio,Command::Rollback).is_none());
         assert!(v.apply(Panel::Studio,v.revision,Command::Remove).0);assert!(v.installed("vercel").is_none());Ok(())
+    }
+    #[test]fn automatic_read_delivery_fences_timers_and_discards_cancelled_results()->Result<(),Failure>{
+        let mut v=View::default();v.configure(config().map_err(|_|Failure::Io)?);
+        let(tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));
+        v.pending=Some(Pending{panel:Panel::Studio,cancel:Arc::clone(&cancel),rx});
+        let first=v.arm_read_poll().unwrap();assert!(v.arm_read_poll().is_none());
+        let revision=v.revision;
+        assert!(!v.wake_read_poll(Panel::Studio,first).0);assert_eq!(v.revision,revision);
+        let second=v.arm_read_poll().unwrap();assert_ne!(first,second);
+        assert!(!v.wake_read_poll(Panel::Studio,first).0);
+        tx.send(Ok(Review::Manifest(m("1")?))).map_err(|_|Failure::Io)?;
+        assert!(v.wake_read_poll(Panel::Studio,second).0);
+        assert!(matches!(&v.result,Some((Panel::Studio,Ok(Review::Manifest(_))))));assert_eq!(v.revision,revision+1);
+        assert!(v.arm_read_poll().is_none());
+        let(tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));
+        v.pending=Some(Pending{panel:Panel::Studio,cancel:Arc::clone(&cancel),rx});
+        let third=v.arm_read_poll().unwrap();
+        v.navigate(Panel::Studio,Panel::Providers);assert!(cancel.load(Ordering::Acquire));
+        tx.send(Ok(Review::Manifest(m("2")?))).map_err(|_|Failure::Io)?;
+        assert!(!v.wake_read_poll(Panel::Providers,second).0);
+        assert!(v.wake_read_poll(Panel::Providers,third).0);
+        assert!(v.pending.is_none()&&v.result.is_none());assert!(v.arm_read_poll().is_none());
+        let(tx,rx)=mpsc::sync_channel(1);
+        v.pending=Some(Pending{panel:Panel::Studio,cancel:Arc::new(AtomicBool::new(false)),rx});
+        let fourth=v.arm_read_poll().unwrap();drop(tx);
+        assert!(v.apply(Panel::Studio,v.revision,Command::Poll).0);
+        assert!(!v.wake_read_poll(Panel::Studio,fourth).0);
+        Ok(())
     }
     #[test]fn navigation_cancels_and_drains_late_result()->Result<(),Failure>{
         let mut v=View::default();v.configure(config().map_err(|_|Failure::Io)?);

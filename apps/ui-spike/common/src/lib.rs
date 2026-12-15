@@ -981,6 +981,23 @@ impl Model {
     pub fn arm_auth_poll(&mut self)->Option<u64>{self.service_review.arm_auth_poll()}
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     pub fn wake_auth_poll(&mut self,sequence:u64)->bool{self.service_review.wake_auth_poll(sequence)}
+    pub fn arm_service_read_poll(&mut self)->Option<u64>{self.service_review.arm_read_poll()}
+    pub fn wake_service_read_poll(&mut self,ticket:u64)->bool{
+        let panel=self.display.panel;
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        let before=if panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){self.transcript_token()}else{None};
+        let (changed,notice)=self.service_review.wake_read_poll(panel,ticket);
+        if !changed{return false;}
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if before.is_some()&&before!=self.transcript_token(){
+            self.chat_selection.reset();self.chat_reuse_review=None;self.clear_chat_review();
+        }
+        if let Some(n)=notice{self.notify(panel,match n{
+            service_review::Notice::Failed=>notifications::Kind::ServiceReviewFailed,
+            service_review::Notice::MetadataChanged=>notifications::Kind::ServiceMetadataChanged,
+        });}
+        true
+    }
     pub fn diagnostic_ready(&self) -> bool { self.diagnostic.ready() }
     pub fn take_diagnostic(&mut self) -> Option<DiagnosticRequest> { self.diagnostic.take() }
     pub fn complete_diagnostic(&mut self, result: DiagnosticCompletion) -> bool {
