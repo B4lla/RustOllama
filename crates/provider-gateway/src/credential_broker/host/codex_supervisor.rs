@@ -33,6 +33,8 @@ pub struct TerminalPublisher {
     request_sha256: Hash,
 }
 impl TerminalPublisher {
+    pub fn session(&self) -> Hash { self.session }
+    pub fn request_digest(&self) -> Hash { self.request_sha256 }
     pub fn publish(self, terminal: native_adapter::Terminal) -> Result<(), Error> {
         if terminal.session != self.session || terminal.request_sha256 != self.request_sha256 {
             return Err(Error::Recovery);

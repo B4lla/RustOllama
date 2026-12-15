@@ -118,6 +118,22 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     pub fn segment(&self) -> &Segment { &self.segment }
     pub fn phase(&self) -> Option<codex::Phase> { self.transport.as_ref().map(Transport::phase) }
     pub fn terminal(&self) -> Option<codex::Outcome> { self.transport.as_ref()?.terminal() }
+    pub fn pending(&self) -> bool { self.transport.as_ref().is_some_and(|t| t.pending().is_some()) }
+    pub fn approvals_unresolved(&self) -> bool {
+        self.transport.as_ref().is_some_and(Transport::approval_unresolved)
+    }
+    /// Exact native mapping proof; only opaque ID and verified evidence
+    /// leave the transport, never its raw provider ID or configuration.
+    pub fn native_proof(&mut self, now: u64, decoder: &wire_v2::Decoder)
+        -> Result<(codex::NativeThreadRef, EvidenceId), Error> {
+        self.process.as_mut().ok_or(Error::State)?.revalidate_pinned_auth(self.pool,
+            self.transport.as_mut().ok_or(Error::State)?, now, decoder, &mut self.host)?;
+        let proof = self.transport.as_ref().ok_or(Error::State)?.verified_native(self.pool, now,
+            &self.account, &self.negotiated, self.segment.policy_revision)?;
+        Ok((proof.native().clone(), proof.evidence().clone()))
+    }
+    pub fn history_ready(&self) -> bool { self.transport.as_ref().is_some_and(Transport::history_ready) }
+
     pub fn approval(&self) -> Option<&Challenge> { self.transport.as_ref()?.approval() }
     pub fn telemetry(&self) -> Option<&crate::telemetry::Ledger> { self.transport.as_ref().map(Transport::telemetry) }
     pub fn quota(&self, now: u64) -> Option<&wire_v2::quota::Snapshot> { self.transport.as_ref()?.codex_quota(now) }
