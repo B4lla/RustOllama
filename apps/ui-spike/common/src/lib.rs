@@ -638,6 +638,12 @@ impl Model {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                if command==ServiceReviewCommand::ApplyAppearance{
+                    let Some((theme,locale))=self.service_review.take_appearance(panel,revision)else{return false;};
+                    if let Some(theme)=theme{let _=self.dispatch_inner(Action::SetTheme(theme));}
+                    if let Some(locale)=locale{let _=self.dispatch_inner(Action::SetLocale(locale));}
+                    return true;
+                }
                 let (changed,notice)=self.service_review.apply(panel,revision,command);
                 if let Some(n)=notice{self.notify(panel,match n{
                     service_review::Notice::Failed=>notifications::Kind::ServiceReviewFailed,
@@ -832,6 +838,7 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.diagnostic.invalidate_appearance_action();
+                self.service_review.invalidate_appearance();
                 self.preferences.locale = locale;
                 self.git_capture.rebuild(locale);
                 self.workspace_view.rebuild(locale);
@@ -842,6 +849,7 @@ impl Model {
             Action::SetTheme(theme) => {
                 if self.preferences.theme == theme { return false; }
                 self.diagnostic.invalidate_appearance_action();
+                self.service_review.invalidate_appearance();
                 self.preferences.theme = theme;
                 self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change(); self.observe_browser_change();
                 return true;
