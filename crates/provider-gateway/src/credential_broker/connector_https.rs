@@ -111,6 +111,21 @@ impl Target {
     /// Exact registry account, without exposing identifiers or credentials.
     pub fn account(&self) -> &AccountKey { &self.account }
 
+    /// Fixed official origin for the typed action; no URL from a worker.
+    pub fn egress_domain(&self) -> &'static str {
+        match self.request.action() {
+            ReadAction::VercelProject => "api.vercel.com",
+            ReadAction::NeonProject => "console.neon.tech",
+            ReadAction::StripeProduct => "api.stripe.com",
+        }
+    }
+
+    /// The current supervisor has a fixed response-body budget. A more
+    /// restrictive host policy must refuse this adapter rather than silently
+    /// widening that budget.
+    pub fn max_response_bytes(&self) -> u64 { MAX_BODY as u64 }
+
+
     pub fn request(&self) -> &Request {
         &self.request
     }
