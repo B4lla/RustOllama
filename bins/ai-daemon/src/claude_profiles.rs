@@ -1,5 +1,6 @@
 //! Explicit offline profile metadata maintenance. No authentication of a
-//! provider, CLI launch, model/remote route or access to credential files.
+//! provider, model/remote route or access to credential files. Explicit
+//! unmanaged native foreground mode is operator-only and offline.
 //! The operator must trust all same-UID local code. Kernel UID is bound by
 //! the existing instance database; both instance and journal leases are held.
 use ai_domain::OwnerId;
@@ -11,13 +12,14 @@ use ai_provider_gateway::{
         journal::Journal,
         native::{
             Profile,
-            catalog::{Catalog, StagingRecovery},
+            catalog::{Catalog, ExternalRecovery, StagingRecovery},
+            external,
         },
     },
 };
-use std::{ffi::OsString, fs, io, os::unix::fs::DirBuilderExt, path::Path};
+use std::{ffi::OsString, fs, io::{self, IsTerminal, Write, Read}, os::unix::fs::DirBuilderExt, path::Path};
 
-pub(super) const HELP: &str = "\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
+pub(super) const HELP: &str = "\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-launch-preview <dir> <account> <executable> <workspace> <open|resume> --confirm\n  ai-daemon lab-claude-profile-run-external <dir> <account> <executable> <workspace> <open|resume> <sha256> --confirm-unmanaged\n  ai-daemon lab-claude-profile-external-review <dir>\n  ai-daemon lab-claude-profile-external-release <dir> <review-token> --confirm-no-processes\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin, diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
 
 fn error(e: impl std::fmt::Debug) -> io::Error {
     io::Error::other(format!("Claude profile maintenance refused: {e:?}"))
@@ -36,7 +38,11 @@ fn key(owner: &OwnerId, account: &OsString) -> Result<AccountKey, io::Error> {
 }
 fn valid(command: &str, rest: &[OsString]) -> bool {
     match (command, rest) {
-        ("lab-claude-profile-list" | "lab-claude-profile-staging", []) => true,
+        ("lab-claude-profile-list" | "lab-claude-profile-staging" | "lab-claude-profile-external-review", []) => true,
+        ("lab-claude-profile-launch-preview",[_,_,_,mode,flag])=>flag=="--confirm"&&(mode=="open"||mode=="resume"),
+        ("lab-claude-profile-run-external",[_,_,_,mode,hash,flag])=>flag=="--confirm-unmanaged"&&(mode=="open"||mode=="resume")&&valid_hash(hash),
+        ("lab-claude-profile-external-release",[token,flag])=>flag=="--confirm-no-processes"&&valid_hash(token),
+        ("lab-claude-profile-auth-report",[_,code])=>code=="0"||code=="1",
         ("lab-claude-profile-inspect", [_, _]) => true,
         ("lab-claude-profile-inspect", [_, _, flag, _]) => flag == "--managed",
         ("lab-claude-profile-add", [_, _, _, _, confirm])
@@ -48,6 +54,15 @@ fn valid(command: &str, rest: &[OsString]) -> bool {
         ) => confirm == "--confirm",
         _ => false,
     }
+}
+fn valid_hash(value:&OsString)->bool {
+    value.to_str().is_some_and(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
+}
+fn local_tty()->Result<(),io::Error>{
+    if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal() {
+        return Err(error("requires local foreground TTY"));
+    }
+    Ok(())
 }
 fn create_private(path: &Path) -> Result<(), io::Error> {
     fs::DirBuilder::new().mode(0o700).create(path)
@@ -146,6 +161,54 @@ fn apply(dir: &Path, owner: OwnerId, command: &str, rest: &[OsString]) -> Result
                 .inspect_settings(&account, &workspace, managed.as_deref())
                 .map_err(error)?;
             print_settings(&inventory);
+        }
+        ("lab-claude-profile-launch-preview",[account,exe,workspace,mode,_])=>{
+            local_tty()?;
+            let account=key(&owner,account)?;
+            let mode=if mode=="open"{external::Mode::Open}else{external::Mode::ResumePicker};
+            let catalog=Catalog::open(journal,owner).map_err(error)?;
+            let workspace=ai_ipc::linux::checked_directory(Path::new(workspace)).map_err(error)?;
+            let preview=catalog.external_launch_preview(&account,Path::new(exe),&workspace,mode).map_err(error)?;
+            println!("external_only=true executed=false authorization=unverified sha256={}",preview.sha256_hex());
+            println!("{}",preview.command());
+        }
+        ("lab-claude-profile-run-external",[account,exe,workspace,mode,hash,_])=>{
+            local_tty()?;
+            let account=key(&owner,account)?;
+            let mode=if mode=="open"{external::Mode::Open}else{external::Mode::ResumePicker};
+            let workspace=ai_ipc::linux::checked_directory(Path::new(workspace)).map_err(error)?;
+            let mut catalog=Catalog::open(journal,owner).map_err(error)?;
+            let preview=catalog.external_launch_preview(&account,Path::new(exe),&workspace,mode).map_err(error)?;
+            let hash=hash.to_str().ok_or_else(||error("invalid reviewed hash"))?;
+            let mut command=preview.foreground_command(hash).map_err(error)?;
+            println!("Unmanaged external CLI. Verify the account and billing in official Claude Code. Use /usage for official usage. No captured prompts or responses.");
+            io::stdout().flush()?;
+            catalog.begin_external_run(&account).map_err(error)?;
+            let result=command.status()?;
+            drop(catalog);
+            println!("external_direct_child_exited=true process_tree_release=unverified external_fence=true");
+            println!("Review and release the external fence only after all Claude processes and background sessions have exited.");
+            if !result.success(){return Err(error("external CLI returned a non-success status"));}
+        }
+        ("lab-claude-profile-external-review",[])=>{
+            let recovery=ExternalRecovery::inspect(journal,owner).map_err(error)?;
+            println!("external_fence=true process_tree_release=unverified review_token={}",recovery.review().token);
+        }
+        ("lab-claude-profile-external-release",[token,_])=>{
+            local_tty()?;
+            let recovery=ExternalRecovery::inspect(journal,owner).map_err(error)?;
+            let _catalog=recovery.release(token.to_str().ok_or_else(||error("invalid token"))?).map_err(error)?;
+            println!("external_fence_released=true operator_confirmed=true process_tree_release=unverified");
+        }
+        ("lab-claude-profile-auth-report",[account,code])=>{
+            let account=key(&owner,account)?;
+            let catalog=Catalog::open(journal,owner).map_err(error)?;
+            catalog.check_private_profile(&account).map_err(error)?;
+            let mut bytes=Vec::new();
+            io::stdin().lock().take((ai_provider_gateway::claude::manual::native::status::MAX_REPORT_BYTES+1) as u64).read_to_end(&mut bytes)?;
+            let code=if code=="0"{0}else{1};
+            let report=catalog.inspect_auth_report(&account,&bytes,code).map_err(error)?;
+            println!("authorization=unverified reported_login={:?} reported_plan={:?} identity_present={} expiry_present={}",report.login,report.plan,report.identity_present,report.expiry_present);
         }
         ("lab-claude-profile-create", [account, _]) => {
             let mut catalog = Catalog::open(journal, owner.clone()).map_err(error)?;
