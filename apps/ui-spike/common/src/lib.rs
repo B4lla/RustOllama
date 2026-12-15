@@ -521,11 +521,25 @@ impl Model {
         }
         lines
     }
+    pub fn offline_markdown_blocks(&self)->Vec<Block>{self.service_review.markdown_blocks(self.display.panel)}
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         let mut controls=self.diagnostic.controls_for(self.display.panel);
         controls.extend(self.service_review.controls(self.display.panel));
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
+            if self.service_review.reuse_active(self.display.panel){
+                let rev=self.composer.revision();
+                let available=self.composer_token().is_some()&&!self.composer.confirming();
+                if let Some((draft,quote,text))=self.service_review.reuse_plan(){
+                    controls.push(self.service_review.reuse_control(self.display.panel,ServiceReviewCommand::ConfirmReuse(draft),Text::OfflineConfirmReuse,"offline-confirm-reuse",available&&draft==rev&&self.composer.reuse_candidate(text,!quote).is_some()));
+                    controls.push(self.service_review.reuse_control(self.display.panel,ServiceReviewCommand::DiscardReuse,Text::OfflineDiscardReuse,"offline-discard-reuse",true));
+                }else{
+                    for (quote,id,label) in [(false,"offline-edit-message",Text::OfflineEditMessage),(true,"offline-quote-message",Text::OfflineQuoteMessage)]{
+                        let valid=available&&self.service_review.reuse_candidate(self.display.panel,quote,!self.composer.body_text().is_empty()).is_some_and(|text|self.composer.reuse_candidate(&text,!quote).is_some());
+                        controls.push(self.service_review.reuse_control(self.display.panel,ServiceReviewCommand::PrepareReuse{draft:rev,quote},label,id,valid));
+                    }
+                }
+            }
             if let Some(control)=self.service_review.draft_control(self.display.panel,self.composer.revision(),self.composer.body_text(),self.composer.confirming()||self.composer_token().is_none()){
                 controls.push(control);
             }
@@ -658,6 +672,22 @@ impl Model {
                     if let Some(theme)=theme{let _=self.dispatch_inner(Action::SetTheme(theme));}
                     if let Some(locale)=locale{let _=self.dispatch_inner(Action::SetLocale(locale));}
                     return true;
+                }
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if let ServiceReviewCommand::PrepareReuse{draft,quote}=command{
+                    if self.composer_token().is_none()||self.composer.revision()!=draft||self.composer.confirming(){return false;}
+                    let nonempty=!self.composer.body_text().is_empty();
+                    let Some(text)=self.service_review.reuse_candidate(panel,quote,nonempty)else{return false;};
+                    if self.composer.reuse_candidate(&text,!quote).is_none(){return false;}
+                    return self.service_review.prepare_reuse(panel,revision,draft,quote,text,nonempty);
+                }
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if let ServiceReviewCommand::ConfirmReuse(draft)=command{
+                    if self.composer_token().is_none()||self.composer.revision()!=draft||self.composer.confirming(){return false;}
+                    let Some((planned,quote,text))=self.service_review.reuse_plan()else{return false;};
+                    if planned!=draft||self.composer.reuse_candidate(text,!quote).is_none(){return false;}
+                    let Some((quote,text))=self.service_review.take_reuse(panel,revision,draft)else{return false;};
+                    return self.composer.reuse(&text,!quote);
                 }
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 if command==ServiceReviewCommand::ConfirmWrite&&!self.service_review.message_confirmation_matches(self.composer.revision(),self.composer.body_text(),self.composer.confirming()||self.composer_token().is_none()){
