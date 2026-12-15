@@ -547,8 +547,23 @@ impl GitCapture {
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn configure_project_git(&mut self,binary:PathBuf,write:bool){self.live_binary=Some(binary);self.git_write_opt_in=write;}
     #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn can_unmap_project(&self)->bool{
+        self.project_scope.is_none()||(!self.index_inflight&&self.revision<u64::MAX&&self.index_receipt!=Some(IndexReceipt::Uncertain))
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn unmap_project(&mut self)->bool{
+        if !self.can_unmap_project(){return false;}
+        if self.project_scope.is_none(){return true;}
+        self.leave();self.path=None;self.project_scope=None;self.scope_write=false;self.index_receipt=None;self.switch_receipt=false;self.commit_receipt=false;
+        self.clear_snapshot();self.view=Display::empty(Panel::Changes,0);true
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn can_map_project(&self,root:&Path,scope:&str,write:bool)->bool{
+        self.live_binary.is_none()||(self.path.as_deref()==Some(root)&&self.project_scope.as_deref()==Some(scope)&&self.scope_write==write)||self.can_unmap_project()
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn map_project(&mut self,root:PathBuf,scope:String,write:bool){
-        if self.live_binary.is_none()||self.index_inflight{return;}
+        if self.live_binary.is_none()||self.index_inflight||!self.can_map_project(&root,&scope,write){return;}
         if self.path.as_ref()==Some(&root)&&self.project_scope.as_ref()==Some(&scope)&&self.scope_write==write{return;}
         self.leave();
         // Keep the old worker draining with its cancellation flag. Its
@@ -1259,6 +1274,17 @@ mod tests {
         assert!(apply(&mut c,GitCaptureCommand::ConfirmCommit));assert!(c.mutation_in_flight());
         let request=c.take().ok_or(Failure::Worker)?;
         assert!(request.commit_plan.is_some_and(|p|p.message=="Fix file"));Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]
+    fn mapped_git_unmap_requires_resolved_receipt_and_revokes_old_controls()->Result<(),Failure>{
+        let mut c=GitCapture::default();c.configure_project_git(PathBuf::from("/usr/bin/git"),true);
+        c.map_project(PathBuf::from("/first"),"w/p".into(),true);
+        inject(&mut c,parse(&raw(b""))?);let rev=c.revision;
+        c.index_receipt=Some(IndexReceipt::Uncertain);assert!(!c.unmap_project());
+        assert!(!c.can_map_project(Path::new("/second"),"w/q",true));
+        c.index_receipt=None;assert!(c.unmap_project());assert!(c.path.is_none());assert!(c.controls().is_empty());
+        assert!(!c.apply(rev,GitCaptureCommand::Load,Locale::En));Ok(())
     }
     #[test]
     fn startup_configuration_is_passive_and_requires_final_pair() -> io::Result<()> {
