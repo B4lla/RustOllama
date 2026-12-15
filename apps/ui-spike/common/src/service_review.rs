@@ -2016,7 +2016,7 @@ mod tests{
         let mut v=View::default();v.configure_credentials(dir.path().to_owned());
         assert!(v.action(Panel::Providers,Command::Read).is_some());
         assert!(v.action(Panel::Providers,Command::AuthPropose(4)).is_none());
-        let accounts=(1..=wire::PAGE_LIMIT).map(|i|Account{id:"codex".into(),epoch:u64::from(i),
+        let accounts=(1..=wire::PAGE_LIMIT).map(|i|Account{id:format!("codex-{i}"),epoch:u64::from(i),
             provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None}).collect();
         v.result=Some((Panel::Providers,Ok(Review::Credentials(Reply{version:wire::VERSION,sequence:1,
             state:State::Suspended as i32,accounts,more:true}))));
@@ -2024,7 +2024,7 @@ mod tests{
         assert!(v.action(Panel::Providers,Command::Apply).is_none());
         assert!(v.apply(Panel::Providers,0,Command::ProviderNext).0);
         assert!(!v.apply(Panel::Providers,0,Command::ProviderNext).0);
-        assert!(v.lines(Panel::Providers,Locale::En).iter().any(|r|r.contains("Selected account (inspection only): codex / 1")));
+        assert!(v.lines(Panel::Providers,Locale::En).iter().any(|r|r.contains("Selected account (inspection only): codex-1 / 1")));
         v.navigate(Panel::Providers,Panel::Library);
         assert!(v.provider_selected.is_none());
         assert!(v.action(Panel::Providers,Command::CredentialsNextPage).is_none());

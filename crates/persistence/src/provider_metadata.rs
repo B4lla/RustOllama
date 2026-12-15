@@ -428,7 +428,7 @@ impl Instance {
                     id,
                     epoch: uint(epoch)?,
                 },
-                provider,
+                provider: ProviderKind::parse(&p)?,
                 billing: BillingKind::parse(&b)?,
                 bound_ms: uint(bound)?,
                 revoked_ms: revoked.map(uint).transpose()?,
