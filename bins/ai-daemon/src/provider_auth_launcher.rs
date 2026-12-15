@@ -18,7 +18,7 @@ use ai_provider_gateway::{
         profile_journal::{AnchorStore, Journal, SelectionReview},
         wire_v2,
     },
-    credential_broker::host::{Service, StopRegistry},
+    credential_broker::host::{self, Service, StopRegistry, SystemClock},
     credential_vault::OsStore,
     lifecycle::process::{
         self, cgroup,
@@ -42,6 +42,7 @@ pub enum Error {
     Intent(crate::provider_auth_intents::Error),
     Authority(crate::canonical_auth::Error),
     Registry(process::Error),
+    Broker(host::Error),
     Denied,
 }
 impl From<io::Error> for Error {
@@ -572,13 +573,29 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
                 State::Aborted => return Ok(DriveOutcome::Aborted),
                 _ => {}
             }
-            if self.endpoint.pending_at(clock())?.is_some() {
-                let _ = self
-                    .review_product(terminal, broker, registry, &mut clock)
-                    .await?;
-            } else {
-                let _ = self.serve(1_000, &mut clock).await?;
+            // The product login owns the original broker for this cycle.
+            // Maintenance is never inside a cancellable IPC/terminal timeout.
+            broker
+                .maintain_once(&SystemClock, 0)
+                .await
+                .map_err(Error::Broker)?;
+            let result = async {
+                if self.endpoint.pending_at(clock())?.is_some() {
+                    self.review_product(terminal, broker, registry, &mut clock)
+                        .await
+                } else {
+                    self.serve(1_000, &mut clock).await
+                }
             }
+            .await;
+            // Deliver expirations and emergency stops even if the native
+            // operation failed. Preserve the original operation error and
+            // retain the login for explicit cleanup/reconciliation.
+            let maintained = broker
+                .maintain_once(&SystemClock, 0)
+                .await
+                .map_err(Error::Broker);
+            result.and(maintained)?;
         }
         match self.state() {
             State::Published => Ok(DriveOutcome::Published(
