@@ -468,6 +468,42 @@ impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
         if result.is_err() || maintained.is_err() { let _ = owner.suspend().await; }
         match (result, maintained) { (Ok(h), Ok(())) => Ok(h), (Err(e), _) | (_, Err(e)) => Err(e) }
     }
+    /// Local owner chooses a workspace-relative file. Import uses the
+    /// exact active native route and separate live classification, not IPC.
+    #[cfg(feature="codex-attachment-service")]
+    pub async fn import_local_attachment(
+        &mut self,owner:&mut ProductCredentials,decoder:&wire_v2::Decoder,
+        relative:&str,revision:u64,evidence:ai_domain::EvidenceId,terminal:&mut Terminal,
+        classify:impl FnMut(&ai_context_engine::Scope,&Path,&std::fs::Metadata)
+            ->ai_context_engine::retrieval::Admission,
+    )->Result<super::codex_files::ImportedText,HostError>{
+        self.gate(owner).await?;
+        let route=self.run.review_text_route(clock(),decoder).map_err(provider::Error::from)?;
+        let result=super::codex_files::ImportedText::import(&self.physical,route.clone(),relative,
+            revision,evidence,terminal,classify).await.map_err(|_|provider::Error::Binding)?;
+        self.gate(owner).await?;
+        if self.run.review_text_route(clock(),decoder).map_err(provider::Error::from)?!=route{
+            return Err(provider::Error::Binding.into());
+        }
+        Ok(result)
+    }
+    /// Prepare a whole verified text derivative and exact F09 read lease
+    /// from a retained import. The registry must belong to this conversation.
+    #[cfg(feature="codex-attachment-service")]
+    pub async fn prepare_local_attachment<'f>(
+        &mut self,owner:&mut ProductCredentials,decoder:&wire_v2::Decoder,
+        imported:&'f super::codex_files::ImportedText,
+        registry:&mut ai_context_engine::attachment_lifecycle::Registry,
+        classify:impl FnMut(&ai_context_engine::Scope,&Path,&std::fs::Metadata)
+            ->ai_context_engine::retrieval::Admission,
+    )->Result<(ai_context_engine::attachment_context::Prepared<'f>,ai_context_engine::attachment_lifecycle::Lease),HostError>{
+        self.gate(owner).await?;
+        let route=self.run.review_text_route(clock(),decoder).map_err(provider::Error::from)?;
+        let pair=imported.prepare(&self.physical,&route,registry,classify)
+            .map_err(|_|provider::Error::Binding)?;
+        self.gate(owner).await?;
+        Ok(pair)
+    }
     /// Cleanup still requires independent physical release evidence.
     pub fn into_run(self) -> (ActiveRun<'a, A, LinuxCodexAnchor>, PhysicalBoundary) { (self.run, self.physical) }
 }
