@@ -288,6 +288,8 @@ mod tests {
             .execute(&db.pool).await.unwrap();
         let before=db.maintenance_settings_status(42).await.unwrap();
         assert!(before.migration_pending());
+        assert!(db.owner_maintenance_schema_present().await.unwrap());
+        assert!(db.product_preferences().await.is_err());
         assert!(db.set_autostart_preference(false).await.is_err());
         let p=Preferences{autostart:false,tray:Some(true)};
         let review=db.preview_maintenance_settings(42,0,p).await.unwrap();

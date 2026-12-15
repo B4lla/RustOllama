@@ -4,8 +4,10 @@
 use serde::Deserialize;
 use std::{collections::BTreeSet, error::Error, fmt};
 
-pub const ROTATION_DAILY: usize = 7;
-pub const ROTATION_WEEKLY: usize = 4;
+// Use the same non-portable A4 policy as Settings; never maintain a
+// separate set of retention counts in the planner.
+pub const ROTATION_DAILY: usize = crate::maintenance_settings::POLICY.daily_backups as usize;
+pub const ROTATION_WEEKLY: usize = crate::maintenance_settings::POLICY.weekly_backups as usize;
 pub const MAX_ROTATION_ENTRIES: usize = 4096;
 pub const MAX_ROTATION_BYTES: usize = 1024 * 1024;
 const DAY_MS: u64 = 86_400_000;

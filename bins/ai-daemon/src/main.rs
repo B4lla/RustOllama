@@ -59,15 +59,28 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir] if cmd == "policy" => {
             let db = Instance::open(Path::new(dir)).await?;
-            let result = db.product_preferences().await;
+            let result=async{
+                if db.owner_maintenance_schema_present().await?{
+                    #[cfg(target_os="linux")]
+                    {
+                        let uid=ai_ipc::linux::local_uid()?;
+                        let status=db.maintenance_settings_status(uid).await.map_err(|_|std::io::Error::other("owner maintenance settings unavailable"))?;
+                        return Ok::<_,Box<dyn std::error::Error>>((status.owner.preferences.autostart,"owner",status.migration_pending()));
+                    }
+                    #[cfg(not(target_os="linux"))]
+                    return Err(std::io::Error::other("owner maintenance settings require platform authentication").into());
+                }
+                let prefs=db.product_preferences().await?;
+                Ok((prefs.autostart_requested,"legacy",false))
+            }.await;
             db.close().await;
-            let prefs = result?;
+            let (autostart_requested,autostart_source,migration_pending)=result?;
             println!("name={} distribution={} license={}", product::NAME, product::DISTRIBUTION, product::LICENSE);
             println!("codex={} claude={} local_git_default={}", product::CODEX_MODE, product::CLAUDE_MODE, product::LOCAL_GIT_DEFAULT);
             println!("api_budget_eur={} billable_api={} paid_fallback={} auto_push={}", product::ADDITIONAL_API_BUDGET_EUR, product::BILLABLE_API_ENABLED, product::AUTO_PAID_FALLBACK, product::AUTO_PUSH);
             println!("connectors={} external_write_confirmation={} history={}", product::CONNECTOR_POLICY, product::EXTERNAL_WRITE_CONFIRMATION, product::HISTORY_RETENTION);
             println!("backups_required={} target={} encryption_required={} exclude_secrets={} implementation=unavailable", product::BACKUPS_ENABLED_REQUIRED, product::BACKUP_TARGET, product::BACKUP_ENCRYPTION_REQUIRED, product::BACKUP_EXCLUDE_SECRETS);
-            println!("autostart_configurable={} autostart_requested={} autostart_activation=unavailable continue_tasks_required={}", product::AUTOSTART_CONFIGURABLE, prefs.autostart_requested, product::CONTINUE_ACTIVE_TASKS_ON_UI_CLOSE);
+            println!("autostart_configurable={} autostart_requested={} autostart_source={} migration_pending={} autostart_activation=unavailable continue_tasks_required={}", product::AUTOSTART_CONFIGURABLE, autostart_requested,autostart_source,migration_pending, product::CONTINUE_ACTIVE_TASKS_ON_UI_CLOSE);
         }
         [cmd, dir, value] if cmd == "set-autostart" => {
             let requested = match value.to_str() { Some("on") => true, Some("off") => false, _ => return Ok(false) };
