@@ -1,17 +1,108 @@
 //! Foreground product composition for one explicitly selected native Claude
 //! session. The actual launcher, native UI and authority remain independent.
 //! No unofficial authentication, automated terminal injection or API fallback.
-use super::{SharedProductCredentials,CredentialInventory,Error,LeasedStore,LinuxStore};
+use super::{ProductCredentials,SharedProductCredentials,CredentialInventory,Error,LeasedStore,LinuxStore,Started};
 use crate::{claude_observations,claude_runtime,claude_service::pinned,provider_auth_launcher::Terminal};
 use ai_domain::SessionId;
 use ai_persistence::ProviderAccountKey;
 use ai_provider_gateway::claude::manual::{
     authorization,config_review,
     linux_platform::AtomicLauncher,
+    journal::Journal,
+    native::{catalog::{self,Catalog,ExternalRecovery,ExternalReview,ProfileStatus},external},
     live_surface::{SessionClock,local_panel::Painter},
     dispatch::control::wire::worker::linux::broker::{NativeUi,Revocation},
 };
 use std::future::Future;
+
+pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary preview <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary run <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
+
+pub(super) enum NativeCli<'a>{
+    List,
+    Preview{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,mode:external::Mode},
+    Run{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,
+        mode:external::Mode,hash:&'a str},
+    Review,
+    Release(&'a str),
+}
+impl<'a> NativeCli<'a>{
+    pub(super) fn parse(args:&'a [std::ffi::OsString])->Option<Self>{
+        let digest=|raw:&'a std::ffi::OsStr|raw.to_str().filter(|s|s.len()==64&&
+            s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)));
+        match args{
+            [op] if op=="list"=>Some(Self::List),
+            [op] if op=="review"=>Some(Self::Review),
+            [op,token] if op=="release"=>Some(Self::Release(digest(token)?)),
+            [op,account,executable,workspace,mode] if op=="preview"=>{
+                let account=account.to_str()?;
+                ai_provider_gateway::AccountId::parse(account).ok()?;
+                let executable=std::path::Path::new(executable);
+                let workspace=std::path::Path::new(workspace);
+                if !executable.is_absolute()||!workspace.is_absolute(){return None;}
+                Some(Self::Preview{account,executable,workspace,mode:external::Mode::parse(mode.to_str()?)?})
+            }
+            [op,account,executable,workspace,mode,hash] if op=="run"=>{
+                let account=account.to_str()?;
+                ai_provider_gateway::AccountId::parse(account).ok()?;
+                let executable=std::path::Path::new(executable);
+                let workspace=std::path::Path::new(workspace);
+                if !executable.is_absolute()||!workspace.is_absolute(){return None;}
+                Some(Self::Run{account,executable,workspace,mode:external::Mode::parse(mode.to_str()?)?,hash:digest(hash)?})
+            }
+            _=>None,
+        }
+    }
+}
+/// Transfer only a clean suspended startup owner for native maintenance.
+/// This does not enable provider dispatch or bypass recovery.
+impl ProductCredentials{
+    fn into_shared_native_maintenance(self)->Result<SharedProductCredentials,Self>{
+        let summary=self.summary();
+        if summary.recovery_required||summary.available||summary.dispatch_held!=Some(false){return Err(self);}
+        let Self{state,instance,installation,witness_collection}=self;
+        match state{
+            Started::Suspended(broker)=>Ok(SharedProductCredentials{instance,installation,witness_collection,credentials:std::sync::Arc::new(tokio::sync::Mutex::new(broker))}),
+            state@Started::Recovery(_)=>Err(Self{state,instance,installation,witness_collection}),
+        }
+    }
+}
+pub(super) async fn run_native_cli(mut owner:ProductCredentials,action:NativeCli<'_>,terminal:&mut Terminal)
+    ->Result<(),std::io::Error>{
+    let denied=||std::io::Error::other("Claude native product operation refused; inspect any retained external fence before retrying");
+    owner.require_external_idle().await?;
+    let mut owner=owner.into_shared_native_maintenance().map_err(|_|denied())?;
+    match action{
+        NativeCli::List=>{
+            for row in owner.native_claude_profiles().await.map_err(|_|denied())?{
+                println!("account={} paths_available={} authorization=unverified",
+                    row.account.account.as_str().escape_default(),row.paths_available);
+            }
+        }
+        NativeCli::Preview{account,executable,workspace,mode}=>{
+            let hash=owner.preview_external_claude(account,executable,workspace,mode).await.map_err(|_|denied())?;
+            println!("external_only=true executed=false authorization=unverified sha256={hash}");
+        }
+        NativeCli::Run{account,executable,workspace,mode,hash}=>{
+            let end=owner.run_external_claude(account,executable,workspace,mode,hash,terminal,None)
+                .await.map_err(|_|denied())?;
+            let exit=end.direct.map_err(|_|denied())?;
+            println!("native_mode={:?} direct_exit_code={:?} external_fence=true process_tree_release=unverified authorization=unverified",
+                exit.mode,exit.code);
+            if !exit.completed()||end.broker_fault.is_some()||end.suspension_fault.is_some(){return Err(denied());}
+        }
+        NativeCli::Review=>{
+            let review=owner.review_external_claude().await.map_err(|_|denied())?;
+            println!("external_fence=true process_tree_release=unverified review_token={}",review.token);
+        }
+        NativeCli::Release(token)=>{
+            owner.release_external_claude(&ExternalReview{token:token.into()},terminal).await.map_err(|_|denied())?;
+            println!("external_fence_released=true operator_confirmed=true process_tree_release=unverified");
+        }
+    }
+    // No implicit enable or managed activation on return.
+    owner.suspend().await.map_err(|_|denied())?;
+    Ok(())
+}
 
 type Store=LeasedStore<LinuxStore>;
 type Hosted<L,V,A,U>=pinned::HostedPinnedService<L,V,A,U,Store>;
@@ -68,14 +159,32 @@ pub struct ClaudeEnd{
     pub quiescent:bool,
 }
 #[derive(Debug)]
-pub struct IdleRevokeFailure{
+pub struct IdleAccountFailure{
     pub error:crate::claude_accounts::Error,
     pub product_fault:Option<Error>,
     pub suspension_fault:Option<Error>,
 }
-impl IdleRevokeFailure{
+/// Compatibility name for existing idle revocation callers.
+pub type IdleRevokeFailure=IdleAccountFailure;
+impl IdleAccountFailure{
     fn new(error:crate::claude_accounts::Error)->Self{Self{error,product_fault:None,suspension_fault:None}}
     fn review()->Self{Self::new(crate::claude_accounts::Error::Review)}
+}
+/// Result of an explicitly unmanaged foreground invocation. A successful
+/// direct exit is not login, authorization or process-tree release.
+#[derive(Debug)]
+pub struct ExternalClaudeEnd{
+    pub direct:Result<external::DirectExit,external::RunError>,
+    pub broker_fault:Option<Error>,
+    pub suspension_fault:Option<Error>,
+    pub inventory_fault:bool,
+}
+#[derive(Debug)]
+pub enum ExternalClaudeError{
+    Denied,
+    Product(Error),
+    Catalog(catalog::Error),
+    Run(external::RunError),
 }
 fn switch_release_allowed(confirmed:bool,ended:bool,quiescent:bool,blocked:bool)->bool{
     confirmed&&ended&&quiescent&&!blocked
@@ -85,6 +194,137 @@ mod claude_service_error{
     pub type BrokerError=crate::claude_service::Error;
 }
 impl SharedProductCredentials{
+    async fn external_idle(&self)->Result<(),ExternalClaudeError>{
+        if std::sync::Arc::strong_count(&self.credentials)!=1{return Err(ExternalClaudeError::Denied);}
+        let mut broker=tokio::time::timeout(std::time::Duration::from_millis(250),self.credentials.lock())
+            .await.map_err(|_|ExternalClaudeError::Denied)?;
+        if broker.available()||broker.dispatch_held(){return Err(ExternalClaudeError::Denied);}
+        broker.maintain_once(&super::SystemClock,0).await.map_err(|e|ExternalClaudeError::Product(Error::Host(e)))?;
+        if broker.available()||broker.dispatch_held(){return Err(ExternalClaudeError::Denied);}
+        Ok(())
+    }
+    async fn native_catalog_identity(&self)->Result<(u32,ai_domain::OwnerId,Journal),ExternalClaudeError>{
+        self.external_idle().await?;
+        // Exclude retained managed owners and handoffs before acquiring
+        // the independent native journal. No second database or broker.
+        if std::sync::Arc::strong_count(&self.credentials)!=1{
+            return Err(ExternalClaudeError::Denied);
+        }
+        let uid=ai_ipc::linux::local_uid().map_err(|_|ExternalClaudeError::Denied)?;
+        let owner=self.instance.local_owner_id(uid).await
+            .map_err(|e|ExternalClaudeError::Product(Error::Store(e)))?
+            .ok_or(ExternalClaudeError::Denied)?;
+        let journal=Journal::open(self.instance.instance_directory())
+            .map_err(|_|ExternalClaudeError::Denied)?;
+        Ok((uid,owner,journal))
+    }
+    /// Read native profile metadata from the current product, not an
+    /// independently reopened SQLite database. Never claim authentication.
+    pub async fn native_claude_profiles(&mut self)->Result<Vec<ProfileStatus>,ExternalClaudeError>{
+        let (_,owner,journal)=self.native_catalog_identity().await?;
+        Catalog::open(journal,owner).and_then(|catalog|catalog.status())
+            .map_err(ExternalClaudeError::Catalog)
+    }
+    /// Review the exact executable without spawning or creating a fence.
+    pub async fn preview_external_claude(&mut self,account:&str,executable:&std::path::Path,
+        workspace:&std::path::Path,mode:external::Mode)->Result<String,ExternalClaudeError>{
+        use ai_provider_gateway::{AccountId,AccountKey,ProviderId};
+        let (_,owner,journal)=self.native_catalog_identity().await?;
+        let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude")
+            .map_err(|_|ExternalClaudeError::Denied)?,account:AccountId::parse(account)
+            .map_err(|_|ExternalClaudeError::Denied)?};
+        let workspace=ai_ipc::linux::checked_directory(workspace).map_err(|_|ExternalClaudeError::Denied)?;
+        let executable=std::fs::canonicalize(executable).map_err(|_|ExternalClaudeError::Denied)?;
+        let catalog=Catalog::open(journal,owner).map_err(ExternalClaudeError::Catalog)?;
+        let prepared=external::PreparedRun::new(catalog,key,&executable,&workspace,mode).map_err(ExternalClaudeError::Run)?;
+        Ok(prepared.sha256_hex())
+    }
+    /// Use the same reviewed external launcher as the offline CLI, with
+    /// the product's instance and credential owner retained. No managed
+    /// session is created, no automated login, no captured terminal data.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_external_claude(
+        &mut self,account:&str,executable:&std::path::Path,workspace:&std::path::Path,
+        mode:external::Mode,confirmed_hash:&str,terminal:&mut Terminal,
+        inventory:Option<&CredentialInventory>,
+    )->Result<ExternalClaudeEnd,ExternalClaudeError>{
+        use ai_provider_gateway::{AccountId,AccountKey,ProviderId};
+        let (_,owner,journal)=self.native_catalog_identity().await?;
+        let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude")
+            .map_err(|_|ExternalClaudeError::Denied)?,account:AccountId::parse(account)
+            .map_err(|_|ExternalClaudeError::Denied)?};
+        let workspace=ai_ipc::linux::checked_directory(workspace)
+            .map_err(|_|ExternalClaudeError::Denied)?;
+        let catalog=Catalog::open(journal,owner).map_err(ExternalClaudeError::Catalog)?;
+        let executable=std::fs::canonicalize(executable).map_err(|_|ExternalClaudeError::Denied)?;
+        let prepared=external::PreparedRun::new(catalog,key,&executable,&workspace,mode)
+            .map_err(ExternalClaudeError::Run)?;
+        if prepared.sha256_hex()!=confirmed_hash{return Err(ExternalClaudeError::Denied);}
+        let description=format!("Run unmanaged official Claude CLI: {:?}, account {}, executable {:?}, workspace {:?}, SHA256 {}. Verify subscription and billing in Claude Code. The external fence requires separate process-absence review; this is not registered activation.",
+            mode,account.escape_default(),executable,workspace,confirmed_hash);
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await
+            .map_err(|_|ExternalClaudeError::Denied)?{
+            return Err(ExternalClaudeError::Denied);
+        }
+        self.external_idle().await?;
+        let mut run=prepared.start(confirmed_hash).map_err(ExternalClaudeError::Run)?;
+        let mut broker_fault=None;
+        let mut suspension_fault=None;
+        let mut inventory_fault=false;
+        let mut ticks=tokio::time::interval(std::time::Duration::from_millis(100));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_maintenance=tokio::time::Instant::now();
+        let direct=loop{
+            match run.try_wait(){
+                Ok(Some(exit))=>break Ok(exit),
+                Err(e)=>break Err(e),
+                Ok(None)=>{}
+            }
+            if broker_fault.is_none()&&tokio::time::Instant::now()>=next_maintenance{
+                next_maintenance=tokio::time::Instant::now()+std::time::Duration::from_secs(1);
+                if let Err(e)=self.maintain_once().await{
+                    broker_fault=Some(e);
+                    suspension_fault=self.suspend().await.err();
+                }
+            }
+            if let Some(inventory)=inventory{
+                if inventory.serve_shared_once(self).await.is_err(){inventory_fault=true;}
+            }
+            ticks.tick().await;
+        };
+        // Keep the durable fence on all outcomes, including cancellation.
+        // No release or local F01 mutation is inferred from direct exit.
+        drop(run);
+        if broker_fault.is_none(){
+            if let Err(e)=self.maintain_once().await{
+                broker_fault=Some(e);suspension_fault=self.suspend().await.err();
+            }
+        }
+        Ok(ExternalClaudeEnd{direct,broker_fault,suspension_fault,inventory_fault})
+    }
+    /// Inspect the exact existing external fence after the child returns
+    /// or the product restarts. A token is not physical release evidence.
+    pub async fn review_external_claude(&mut self)->Result<ExternalReview,ExternalClaudeError>{
+        let (_,owner,journal)=self.native_catalog_identity().await?;
+        let recovery=ExternalRecovery::inspect(journal,owner).map_err(ExternalClaudeError::Catalog)?;
+        Ok(recovery.review().clone())
+    }
+    /// Explicit operator reconciliation only. Keep the same journal
+    /// lease during confirmation and recheck the exact reviewed token.
+    pub async fn release_external_claude(&mut self,review:&ExternalReview,terminal:&mut Terminal)
+        ->Result<(),ExternalClaudeError>{
+        let (_,owner,journal)=self.native_catalog_identity().await?;
+        let recovery=ExternalRecovery::inspect(journal,owner).map_err(ExternalClaudeError::Catalog)?;
+        if recovery.review()!=review{return Err(ExternalClaudeError::Denied);}
+        let description="Release unmanaged Claude fence only after independently checking that all Claude processes and background sessions have exited. This is operator confirmation, not physical proof.";
+        if !terminal.challenge(description,std::time::Duration::from_secs(20)).await
+            .map_err(|_|ExternalClaudeError::Denied)?{
+            return Err(ExternalClaudeError::Denied);
+        }
+        self.external_idle().await?;
+        let _catalog=recovery.release(&review.token).map_err(ExternalClaudeError::Catalog)?;
+        Ok(())
+    }
     /// Same owner, same registered account and canonical session. A bind
     /// failure retains the original owner/revocation pair for cleanup.
     #[allow(clippy::too_many_arguments)]
@@ -97,30 +337,75 @@ impl SharedProductCredentials{
             authority,observer,ui,revision).await?;
         Ok(ProductClaude{host,revocation,ended:false,feed_issued:false,ui_revoked:false,switch_blocked:false,account_revocation_attempted:false})
     }
+    /// Register an independently reviewed native login with the already
+    /// running product's sole F01/F18 owner. The catalog selection is
+    /// reconstructed from this instance, never from another profile root.
+    /// No official login flow is implemented here; CLI exit is not proof.
+    pub async fn register_idle_claude<A:authorization::Authority>(
+        &self,account:&str,session:&SessionId,scope:&ai_provider_gateway::Scope,
+        authority:A,terminal:&mut Terminal,mut native_clock:impl FnMut()->u64,
+    )->Result<ProviderAccountKey,IdleAccountFailure>{
+        use ai_provider_gateway::{AccountId,AccountKey,ProviderId};
+        use ai_provider_gateway::claude::manual::{journal::Journal,native::catalog::Catalog};
+        use crate::claude_accounts as accounts;
+        let denied=IdleAccountFailure::review;
+        let uid=ai_ipc::linux::local_uid().map_err(|_|denied())?;
+        let owner=self.instance.local_owner_id(uid).await.map_err(|e|
+            IdleAccountFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(denied)?;
+        if owner!=scope.owner{return Err(denied());}
+        let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|denied())?,
+            account:AccountId::parse(account).map_err(|_|denied())?};
+        let journal=Journal::open(self.instance.instance_directory()).map_err(|_|denied())?;
+        let catalog=Catalog::open(journal,owner).map_err(|e|
+            IdleAccountFailure::new(accounts::Error::Catalog(e)))?;
+        let mut selection=catalog.select(&key,scope,authority,||Ok(native_clock())).map_err(|e|
+            IdleAccountFailure::new(accounts::Error::Catalog(e)))?;
+        let description=format!("Register independently reviewed Claude account {} for local conversation {} / session {}.",
+            account.escape_default(),scope.conversation.as_str().escape_default(),session.as_str().escape_default());
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await.map_err(|_|denied())?{
+            return Err(denied());
+        }
+        // No shared broker lock is held during the human confirmation.
+        self.maintain_once().await.map_err(|e|IdleAccountFailure{
+            error:accounts::Error::Review,product_fault:Some(e),suspension_fault:None})?;
+        let mut broker=tokio::time::timeout(std::time::Duration::from_millis(250),self.credentials.lock())
+            .await.map_err(|_|denied())?;
+        let result=accounts::register(&self.instance,uid,session,&mut *broker,&mut selection,true,native_clock).await;
+        drop(broker);
+        match result{
+            Ok(key)=>Ok(key),
+            Err(error)=>{
+                let suspension_fault=if matches!(&error,accounts::Error::ReconciliationRequired){
+                    self.suspend().await.err()
+                }else{None};
+                Err(IdleAccountFailure{error,product_fault:None,suspension_fault})
+            }
+        }
+    }
     /// Revoke a registered idle Claude account using the existing native
     /// catalog lease and canonical revocation. No second SQLite instance,
     /// token inspection, logout or arbitrary account selection.
     pub async fn revoke_idle_claude(&self,account:&ProviderAccountKey,terminal:&mut Terminal)
-        ->Result<(),IdleRevokeFailure>{
+        ->Result<(),IdleAccountFailure>{
         use ai_provider_gateway::claude::manual::{journal::Journal,native::catalog::Catalog};
         use crate::claude_accounts::{self as accounts,RevokeReview};
-        let before=||IdleRevokeFailure::review();
+        let before=||IdleAccountFailure::review();
         if account.epoch!=1{return Err(before());}
         let uid=ai_ipc::linux::local_uid().map_err(|_|before())?;
         let owner=self.instance.local_owner_id(uid).await.map_err(|e|
-            IdleRevokeFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
+            IdleAccountFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
         let journal=Journal::open(self.instance.instance_directory()).map_err(|_|before())?;
         let catalog=Catalog::open(journal,owner).map_err(|e|
-            IdleRevokeFailure::new(accounts::Error::Catalog(e)))?;
+            IdleAccountFailure::new(accounts::Error::Catalog(e)))?;
         let saved=self.instance.provider_account(uid,account).await.map_err(|e|
-            IdleRevokeFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
+            IdleAccountFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
         if saved.provider!=ai_persistence::ProviderKind::Claude
             ||saved.billing!=ai_persistence::BillingKind::Subscription||saved.revoked_ms.is_some()
-            ||!catalog.accounts().map_err(|e|IdleRevokeFailure::new(accounts::Error::Catalog(e)))?
+            ||!catalog.accounts().map_err(|e|IdleAccountFailure::new(accounts::Error::Catalog(e)))?
                 .iter().any(|a|a.account.as_str()==account.id&&a.provider.as_str()=="claude"){
             return Err(before());
         }
-        let observed_ms=accounts::storage_now().map_err(IdleRevokeFailure::new)?;
+        let observed_ms=accounts::storage_now().map_err(IdleAccountFailure::new)?;
         let expires_ms=observed_ms.checked_add(30_000).ok_or_else(before)?;
         let description=format!("Revoke local authorization for idle Claude account {} epoch {}. This is not provider logout.",
             account.id.escape_default(),account.epoch);
@@ -131,7 +416,7 @@ impl SharedProductCredentials{
         let evidence=ai_domain::EvidenceId::parse(&format!("claude-revoke-{:032x}",u128::from_le_bytes(bytes)))
             .map_err(|_|before())?;
         let review=RevokeReview{account:account.clone(),observed_ms,expires_ms,evidence,confirmed:true};
-        self.maintain_once().await.map_err(|e|IdleRevokeFailure{error:accounts::Error::Review,product_fault:Some(e),suspension_fault:None})?;
+        self.maintain_once().await.map_err(|e|IdleAccountFailure{error:accounts::Error::Review,product_fault:Some(e),suspension_fault:None})?;
         let mut broker=tokio::time::timeout(std::time::Duration::from_millis(250),self.credentials.lock())
             .await.map_err(|_|before())?;
         let result=accounts::revoke_idle(&self.instance,uid,&catalog,&mut *broker,&review,
@@ -143,7 +428,7 @@ impl SharedProductCredentials{
                 let suspension_fault=if matches!(&error,accounts::Error::ReconciliationRequired){
                     self.suspend().await.err()
                 }else{None};
-                Err(IdleRevokeFailure{error,product_fault:None,suspension_fault})
+                Err(IdleAccountFailure{error,product_fault:None,suspension_fault})
             }
         }
     }
@@ -315,6 +600,20 @@ impl<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi> ProductCl
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn native_product_cli_requires_exact_mode_and_hash(){
+        use std::ffi::OsString;
+        let hash="a".repeat(64);
+        let mut args:Vec<OsString>=["run","account","/bin/claude","/workspace","auth-login",hash.as_str()]
+            .into_iter().map(OsString::from).collect();
+        assert!(matches!(NativeCli::parse(&args),Some(NativeCli::Run{mode:external::Mode::AuthLogin,..})));
+        args[4]="auth-login --console".into();
+        assert!(NativeCli::parse(&args).is_none());
+        args[4]="auth-status".into();args[5]="short".into();
+        assert!(NativeCli::parse(&args).is_none());
+        assert!(NativeCli::parse(&["release".into()]).is_none());
+        assert!(matches!(NativeCli::parse(&["review".into()]),Some(NativeCli::Review)));
+    }
     #[test]
     fn switching_requires_clean_explicit_release(){
         assert!(switch_release_allowed(true,true,true,false));
