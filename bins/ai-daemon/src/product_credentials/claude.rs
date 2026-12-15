@@ -306,16 +306,20 @@ pub(super) async fn native_profile_page(db:&ai_persistence::Instance,uid:u32,aft
 /// is retained. No second journal and no admission implied by path checks.
 fn fenced_native_profile_page(recovery:&ExternalRecovery,after:&str)
     ->Result<(Vec<ai_ipc::product_credentials::ClaudeProfile>,bool),ExternalClaudeError>{
+    let page=page_native_status(recovery.profile_status().map_err(ExternalClaudeError::Catalog)?,after);
+    recovery.revalidate().map_err(ExternalClaudeError::Catalog)?;
+    Ok(page)
+}
+fn page_native_status(rows:Vec<(ProfileStatus,bool)>,after:&str)
+    ->(Vec<ai_ipc::product_credentials::ClaudeProfile>,bool){
     use ai_ipc::product_credentials as wire;
-    let mut rows=recovery.profile_status().map_err(ExternalClaudeError::Catalog)?
-        .into_iter().filter(|(row,_)|row.account.account.as_str()>after).collect::<Vec<_>>();
+    let mut rows=rows.into_iter().filter(|(row,_)|row.account.account.as_str()>after).collect::<Vec<_>>();
     rows.sort_by(|(a,_),(b,_)|a.account.account.as_str().cmp(b.account.account.as_str()));
     let more=rows.len()>wire::PAGE_LIMIT as usize;
     let page=rows.into_iter().take(wire::PAGE_LIMIT as usize).map(|(row,private_paths_ready)|wire::ClaudeProfile{
         profile_id:row.account.account.as_str().into(),paths_available:row.paths_available,private_paths_ready,
     }).collect();
-    recovery.revalidate().map_err(ExternalClaudeError::Catalog)?;
-    Ok((page,more))
+    (page,more)
 }
 fn switch_release_allowed(confirmed:bool,ended:bool,quiescent:bool,blocked:bool)->bool{
     confirmed&&ended&&quiescent&&!blocked
@@ -462,6 +466,9 @@ impl SharedProductCredentials{
         mode:external::Mode,confirmed_hash:&str,terminal:&mut Terminal,
         inventory:Option<&CredentialInventory>,
     )->Result<ExternalClaudeEnd,ExternalClaudeError>{
+        if inventory.is_some_and(|reader|!std::sync::Arc::ptr_eq(&self.instance,&reader.instance)){
+            return Err(ExternalClaudeError::Denied);
+        }
         let prepared=self.prepare_external_claude(account,executable,workspace,mode,
             confirmed_hash,terminal,false).await?;
         let mut run=prepared.start(confirmed_hash).map_err(ExternalClaudeError::Run)?;
@@ -479,13 +486,31 @@ impl SharedProductCredentials{
             }
             if broker_fault.is_none()&&tokio::time::Instant::now()>=next_maintenance{
                 next_maintenance=tokio::time::Instant::now()+std::time::Duration::from_secs(1);
-                if let Err(e)=self.maintain_once().await{
-                    broker_fault=Some(e);
+                if let Err(e)=self.external_idle().await{
+                    broker_fault=Some(match e{ExternalClaudeError::Product(error)=>error,_=>Error::Denied});
                     suspension_fault=self.suspend().await.err();
                 }
             }
-            if let Some(inventory)=inventory{
-                if inventory.serve_shared_once(self).await.is_err(){inventory_fault=true;}
+            if let Some(inventory)=inventory.filter(|_|broker_fault.is_none()){
+                use ai_ipc::product_credentials as wire;
+                let instance=&self.instance;
+                let running=&run;
+                let served=inventory.serve_with(move |uid,request|async move{
+                    if wire::validate_request(&request).ok()==Some(wire::Operation::ClaudeProfiles){
+                        let mut reply=wire::Reply{version:wire::VERSION,sequence:request.sequence,
+                            state:wire::State::Unavailable as i32,..Default::default()};
+                        if ai_ipc::linux::local_uid().ok()!=Some(uid){return reply;}
+                        if let Ok(status)=running.profile_status(){
+                            let (rows,more)=page_native_status(status,&request.after_id);
+                            reply.claude_profiles=rows;reply.more=more;
+                            reply.state=wire::State::Suspended as i32;
+                        }
+                        return reply;
+                    }
+                    super::inventory_reply(instance,super::Summary{recovery_required:false,
+                        available:false,dispatch_held:Some(false)},uid,request).await
+                }).await;
+                if served.is_err(){inventory_fault=true;}
             }
             ticks.tick().await;
         };
@@ -493,8 +518,9 @@ impl SharedProductCredentials{
         // No release or local F01 mutation is inferred from direct exit.
         drop(run);
         if broker_fault.is_none(){
-            if let Err(e)=self.maintain_once().await{
-                broker_fault=Some(e);suspension_fault=self.suspend().await.err();
+            if let Err(e)=self.external_idle().await{
+                broker_fault=Some(match e{ExternalClaudeError::Product(error)=>error,_=>Error::Denied});
+                suspension_fault=self.suspend().await.err();
             }
         }
         Ok(ExternalClaudeEnd{direct,broker_fault,suspension_fault,inventory_fault})
