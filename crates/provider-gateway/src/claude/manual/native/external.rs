@@ -108,6 +108,12 @@ pub struct DirectExit{
 impl DirectExit{
     pub fn completed(&self)->bool{self.mode.completed(self.code)}
 }
+/// Redacted native diagnostic and its exact persistent fence. No raw JSON.
+#[derive(Debug)]
+pub struct DiagnosticExit{
+    pub report:status::Report,
+    pub fence:catalog::ExternalReview,
+}
 pub struct PreparedRun{
     catalog:Catalog,
     account:AccountKey,
@@ -125,7 +131,7 @@ impl PreparedRun{
     /// Official CLI JSON diagnostic only; not a native login or
     /// authorization proof. Same profile, hash and durable fence as run.
     /// No raw report, email, organization or stderr reaches the caller.
-    pub async fn diagnose(mut self,confirmed_hash:&str)->Result<status::Report,RunError>{
+    pub async fn diagnose(mut self,confirmed_hash:&str)->Result<DiagnosticExit,RunError>{
         if self.preview.mode!=Mode::AuthStatus{return Err(RunError::Native(Error::Account));}
         if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
             return Err(RunError::NotTerminal);
@@ -164,7 +170,7 @@ impl PreparedRun{
         self.preview.command_with_args(confirmed_hash,&["auth","status","--json"]).map_err(RunError::Native)?;
         // Child exit (or kill-on-drop) is not process-tree release. Never
         // remove the external fence here, including on timeout.
-        Ok(report)
+        Ok(DiagnosticExit{report,fence})
     }
     pub fn start(mut self,confirmed_hash:&str)->Result<ForegroundRun,RunError>{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
