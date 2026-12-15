@@ -8,6 +8,7 @@
 use super::{Artifact, Lease, State, EphemeralCleanup, BoundaryObserver, ReadVerifier,
     GraphAttestor, ContainedGit, Error, check_time, private_file, private_dir, tmpfs,
     same, directory, BUDGET};
+use super::super::graph::validate_repo;
 use crate::credential_broker::{Access, Grant, Hash, GitAction, Operation, Live, Node,
     git_adapter::{Repository, Request, HostObservation, Invocation, Prepared},
     host::{Clock, RegisteredRun, Service},
@@ -99,9 +100,31 @@ impl<B: BoundaryObserver> EphemeralCleanup<B> {
         Ok(self)
     }
 
+    fn https_preflight(&self, grant: &Grant, access: &Access, staging: Hash, root: &Path)
+        -> Result<(), Error>
+    {
+        if self.lease.grant != *grant { return Err(Error::Configuration); }
+        self.lease.preflight(access, staging, root)?;
+        let review = self.https.as_ref().ok_or(Error::Configuration)?;
+        review.check(&self.lease)?;
+        for pinned in self.lease.files.values() {
+            if pinned.file.metadata().map_err(|_| Error::Recovery)?.len() != 0 {
+                return Err(Error::Recovery);
+            }
+        }
+        // Fetch starts with a repository already on disk: reject includes,
+        // credential helper overrides, URL rewriting and nonlocal ODBs
+        // before any token is written or network process started.
+        if matches!(&access.operation, Operation::Git(op) if op.action == GitAction::Fetch) {
+            validate_repo(&root.join("repository.git"))?;
+        }
+        Ok(())
+    }
+
     fn provision(&mut self, grant: &Grant, access: &Access, staging: Hash,
         secret: &[u8], control: &Control) -> Result<Vec<String>, Error>
     {
+        self.https_preflight(grant, access, staging, &self.lease.staging_root)?;
         let review=self.https.take().ok_or(Error::Configuration)?;
         let lease=&mut self.lease;
         if lease.grant!=*grant || lease.access!=*access || lease.staging!=staging
@@ -140,7 +163,42 @@ impl<B: BoundaryObserver> EphemeralCleanup<B> {
         Ok(vec!["-c".into(),"credential.helper=".into(),"-c".into(),
             format!("credential.helper={command}"),"-c".into(),
             "credential.username=x-access-token".into(),"-c".into(),
-            "credential.useHttpPath=true".into()])
+            "credential.useHttpPath=true".into(),"-c".into(),
+            "core.hooksPath=/dev/null".into(),"-c".into(),
+            "http.extraHeader=".into()])
+    }
+
+    /// On any failed provision/launch, close the delivery gate before
+    /// attempting to truncate the secret. Never remove an unknown file
+    /// or claim the process is dead; even successful revocation leaves
+    /// the broker's durable hold and requires explicit reconciliation.
+    fn revoke_failed_delivery(&mut self) -> Result<(), Error> {
+        self.lease.state = State::Uncertain;
+        let lease = &self.lease;
+        lease.check_inventory(Instant::now()+BUDGET)?;
+        let marker = lease.files.get(&Artifact::SessionMarker).ok_or(Error::Recovery)?;
+        let credential = lease.files.get(&Artifact::Credential).ok_or(Error::Recovery)?;
+        let marker_ino = marker.file.metadata().map_err(|_| Error::Recovery)?.ino();
+        let credential_ino = credential.file.metadata().map_err(|_| Error::Recovery)?.ino();
+        let mut claimed = checked_open(&lease.root,Artifact::SessionMarker,
+            lease.uid,lease.mount.1,marker_ino,true).map_err(|_| Error::Recovery)?;
+        // A helper currently owns the lock: do not race its read or wait
+        // forever under the vault callback. Recovery must inspect the
+        // original process tree and copies outside this inventory.
+        fs2::FileExt::try_lock_exclusive(&claimed).map_err(|_| Error::Recovery)?;
+        match claimed.metadata().map_err(|_| Error::Recovery)?.len() {
+            0 => { claimed.write_all(b"1").map_err(|_| Error::Recovery)?;
+                claimed.flush().map_err(|_| Error::Recovery)?; }
+            1 => {},
+            _ => return Err(Error::Recovery),
+        }
+        let file = checked_open(&lease.root,Artifact::Credential,
+            lease.uid,lease.mount.1,credential_ino,true).map_err(|_| Error::Recovery)?;
+        file.set_len(0).map_err(|_| Error::Recovery)?;
+        if file.metadata().map_err(|_| Error::Recovery)?.len()!=0 {
+            return Err(Error::Recovery);
+        }
+        lease.check_inventory(Instant::now()+BUDGET)
     }
 }
 
@@ -157,11 +215,28 @@ impl<B: BoundaryObserver> VaultGitSupervisor
         if !target.matches(prepared.access(),*staging) || control.stop_requested()
             || control.deadline_ms()>prepared.deadline_ms()
         { return Err(LaunchError::Unavailable); }
-        let mut scoped=self.verifier.attestor.cleanup_mut()
-            .provision(grant,prepared.access(),*staging,secret,&control)
-            .map_err(|_| LaunchError::Uncertain)?;
+        // Review the target and all observers before opening the delivery
+        // gate. A provision failure is ambiguous, not a second attempt.
+        let root = target.review.cwd.clone();
+        crate::credential_broker::host::contained_git::PostconditionVerifier::preflight(
+            &self.verifier, prepared.access(), *staging, &root)
+            .map_err(|_| LaunchError::Unavailable)?;
+        let provision = self.verifier.attestor.cleanup_mut()
+            .provision(grant,prepared.access(),*staging,secret,&control);
+        let mut scoped = match provision {
+            Ok(args) => args,
+            Err(_) => {
+                let _ = self.verifier.attestor.cleanup_mut().revoke_failed_delivery();
+                return Err(LaunchError::Uncertain);
+            }
+        };
         scoped.extend(args.iter().cloned());
-        self.launch_exact(grant,prepared.access(),*staging,&scoped,prepared.deadline_ms(),control)
+        let launched = self.launch_exact(grant,prepared.access(),*staging,&scoped,
+            prepared.deadline_ms(),control);
+        if launched.is_err() {
+            let _ = self.verifier.attestor.cleanup_mut().revoke_failed_delivery();
+        }
+        launched
     }
 }
 impl<B: BoundaryObserver> ContainedGit<ReadVerifier<GraphAttestor<EphemeralCleanup<B>>>> {
@@ -176,6 +251,8 @@ impl<B: BoundaryObserver> ContainedGit<ReadVerifier<GraphAttestor<EphemeralClean
         { return Err(Error::Configuration); }
         super::super::super::PostconditionVerifier::preflight(&self.verifier,
             &target.access,target.staging,&target.review.cwd)?;
+        self.verifier.attestor.cleanup_ref().https_preflight(&grant, &target.access,
+            target.staging, &target.review.cwd)?;
         RegisteredRun::start_vault_git(service,clock,grant,peer,live,repo,request,host,self).await
     }
 }
@@ -210,6 +287,17 @@ fn checked_open(root:&Path,kind:Artifact,uid:u32,dev:u64,ino:u64,write:bool)->io
     Ok(file)
 }
 
+fn consume_token(mut file: File) -> io::Result<Buffer> {
+    let mut secret=Buffer(Vec::new());
+    let read = (&mut file).take((MAX_SECRET+1) as u64).read_to_end(&mut secret.0);
+    // Remove readable bytes BEFORE emitting anything to Git; retain the
+    // empty original inode for exact cleanup. The caller holds the lock.
+    file.set_len(0)?;
+    read?;
+    if file.metadata()?.len()!=0 || !token_valid(&secret.0) { return Err(invalid()); }
+    Ok(secret)
+}
+
 /// Private helper entry point. Store/erase never persist or remove data:
 /// only the owning supervisor may clear the pinned inventory. Get claims
 /// the marker once under a file lock before reading any credential bytes.
@@ -227,10 +315,15 @@ pub fn helper_main()->io::Result<()> {
     if !safe_path(root)||!path.ends_with(".git")||
         !path.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'-'|b'_'|b'.'))
     { return Err(invalid()); }
-    match args[7].as_str() {
-        "store"|"erase"=>return Ok(()),
-        "get"=>{},
-        _=>return Err(invalid()),
+    let action = args[7].as_str();
+    if !matches!(action,"get"|"store"|"erase") { return Err(invalid()); }
+    // Git can send a password back on store/erase. Drain bounded input
+    // without printing, persisting or retaining it; closing stdin without
+    // reading can otherwise break the credential protocol.
+    if action != "get" {
+        let mut ignored = Buffer(Vec::new());
+        io::stdin().lock().take((MAX_REQUEST+1) as u64).read_to_end(&mut ignored.0)?;
+        return if ignored.0.len() <= MAX_REQUEST { Ok(()) } else { Err(invalid()) };
     }
     let dir=directory(root).map_err(|_|invalid())?;
     let meta=dir.metadata()?;
@@ -245,10 +338,8 @@ pub fn helper_main()->io::Result<()> {
     if claimed.metadata()?.len()!=0 {return Err(invalid());}
     claimed.write_all(b"1")?;
     claimed.flush()?;
-    let file=checked_open(root,Artifact::Credential,uid,dev,cred,false)?;
-    let mut secret=Buffer(Vec::new());
-    file.take((MAX_SECRET+1) as u64).read_to_end(&mut secret.0)?;
-    if !token_valid(&secret.0){return Err(invalid());}
+    let file=checked_open(root,Artifact::Credential,uid,dev,cred,true)?;
+    let secret=consume_token(file)?;
     let mut out=io::stdout().lock();
     out.write_all(b"username=x-access-token\npassword=")?;
     out.write_all(&secret.0)?;
@@ -266,6 +357,19 @@ mod tests{
         assert!(!request_matches(good,"example/other.git"));
         assert!(!request_matches(b"protocol=http\nhost=github.com\npath=example/project.git\n\n","example/project.git"));
         assert!(!request_matches(b"protocol=https\nhost=github.com\npath=example/project.git\nhost=evil.example\n\n","example/project.git"));
+    }
+    #[test]
+    fn consumed_token_leaves_original_inode_empty() -> io::Result<()> {
+        let temp=tempfile::tempfile()?;
+        let mut writer=temp.try_clone()?;
+        writer.write_all(b"fixture-token")?;
+        writer.flush()?;
+        use std::io::{Seek,SeekFrom};
+        writer.seek(SeekFrom::Start(0))?;
+        let token=consume_token(writer)?;
+        assert_eq!(token.0,b"fixture-token");
+        assert_eq!(temp.metadata()?.len(),0);
+        Ok(())
     }
     #[test]
     fn token_and_shell_path_are_restricted(){

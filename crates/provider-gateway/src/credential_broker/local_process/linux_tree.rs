@@ -432,8 +432,20 @@ pub fn gate_main() -> io::Result<()> {
     checked_binary(&program, expected, Instant::now() + Duration::from_secs(3))?;
     // The same reviewed helper PID is replaced, and children inherit the
     // cgroup. No shell, credential arguments, inherited stdio or env.
-    Err(std::process::Command::new(&program).args(&args).env_clear()
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).exec())
+    let mut command = std::process::Command::new(&program);
+    command.args(&args).env_clear()
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // Fixed non-secret environment for the reviewed Git binary only.
+    // No implicit terminal password prompt, system/global config or lazy
+    // fetch fallback. Repository-local config must still be reviewed.
+    if program.file_name().and_then(|name| name.to_str()) == Some("git") {
+        command.env("GIT_TERMINAL_PROMPT","0")
+            .env("GIT_CONFIG_NOSYSTEM","1")
+            .env("GIT_CONFIG_GLOBAL","/dev/null")
+            .env("GIT_NO_LAZY_FETCH","1")
+            .env("GIT_NO_REPLACE_OBJECTS","1");
+    }
+    Err(command.exec())
 }
 fn release_matches(frame: &[u8;40], handle: Hash) -> bool {
     &frame[..8] == RELEASE && frame[8..] == handle

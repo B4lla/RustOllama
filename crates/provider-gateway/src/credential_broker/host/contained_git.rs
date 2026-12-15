@@ -126,8 +126,8 @@ pub trait PostconditionVerifier {
         Ok(())
     }
 
-    fn verify(&mut self, completed: &Completed)
-        -> impl std::future::Future<Output = Result<Postcondition, Error>> + '_;
+    fn verify<'a>(&'a mut self, completed: &'a Completed)
+        -> impl std::future::Future<Output = Result<Postcondition, Error>> + 'a;
 }
 
 /// Only naturally successful completion with positive group emptiness is

@@ -1,5 +1,5 @@
 //! Physical cleanup of an explicitly registered, principal-local ephemeral
-//! credential directory. Linux only. No secret is read, logged or copied;
+//! credential directory. Linux only. Cleanup does not read or log secrets;
 //! persistent OS vault entries, GCM caches and arbitrary paths are untouched.
 //! A trusted host must provision a private tmpfs, exclusive writer/reader
 //! policy, credentials confined to this inventory, and disable swap/dumps

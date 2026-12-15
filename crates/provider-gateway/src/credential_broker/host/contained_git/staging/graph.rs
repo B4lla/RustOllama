@@ -121,7 +121,7 @@ fn safe_config(bytes: &[u8]) -> bool {
     }
     bare && format
 }
-fn validate_repo(repo: &Path) -> Result<(), Error> {
+pub(super) fn validate_repo(repo: &Path) -> Result<(), Error> {
     let deadline = Instant::now() + IO_BUDGET;
     let _ = directory(repo)?;
     require_local_objects(repo)?;
@@ -315,6 +315,7 @@ impl<C: CleanupAttestor> GraphAttestor<C> {
         if self.review.is_some() { Ok(()) } else { Err(Error::Recovery) }
     }
     pub(super) fn cleanup_mut(&mut self) -> &mut C { &mut self.cleanup }
+    pub(super) fn cleanup_ref(&self) -> &C { &self.cleanup }
 }
 
 #[cfg(test)]
