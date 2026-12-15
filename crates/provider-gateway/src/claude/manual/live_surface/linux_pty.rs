@@ -24,6 +24,12 @@ impl Size{
 pub struct Slave{fd:OwnedFd}
 impl Slave{
     pub fn into_owned_fd(self)->OwnedFd{self.fd}
+    /// Snapshot the exact slave's kernel identity without retaining a duplicate.
+    pub fn identity(&self)->Result<crate::claude::manual::os_identity::TerminalIdentity,Error>{
+        let file=File::from(self.fd.try_clone().map_err(|_|Error::Configure)?);
+        let m=file.metadata().map_err(|_|Error::Configure)?;
+        crate::claude::manual::os_identity::TerminalIdentity::from_metadata(&m).map_err(|_|Error::Configure)
+    }
     /// Consume the slave into three independent owned stdio descriptors.
     /// The caller must attach them only inside the trusted contained launcher.
     /// This does not acquire a controlling tty, spawn or authorize a process.

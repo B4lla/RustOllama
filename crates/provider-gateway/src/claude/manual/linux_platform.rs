@@ -9,6 +9,7 @@ use super::linux_cgroup::{Custody,Population};
 use super::live_surface::{Clock,Phase,WriteProgress,local_panel::{Key,Panel,Painter,LocalAction,LocalResult},
     linux_pty::{Master,Pair,Size,Slave}};
 use super::native::Prepared;
+use super::os_identity::{self,TerminalIdentity};
 use super::supervisor::{BackendError,Isolation,Launch,Observation};
 use super::terminal_access::{self as terminal,Binding};
 use std::{os::fd::BorrowedFd,path::PathBuf};
@@ -37,7 +38,7 @@ pub trait AtomicLauncher {
 }
 
 struct Active<C:Clock+Clone>{
-    review:Review,group:Custody,proof:Option<SpawnProof>,binding:Option<Binding>,
+    review:Review,group:Custody,proof:Option<SpawnProof>,binding:Option<Binding>,tty:TerminalIdentity,
     panel:Option<Panel<Master<C>,C>>,resume_attempted:bool,resume_acknowledged:bool,stop_attempted:bool,
 }
 /// Exactly one live reservation, no automatic reselect. The trusted local
@@ -121,8 +122,9 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
         // does not expose a child. On later failure the master is dropped.
         let (master,slave)=Pair::allocate(self.clock.clone(),self.size)
             .map_err(|_|BackendError::Unavailable)?.split();
+        let tty=slave.identity().map_err(|_|BackendError::Unavailable)?;
         let group=Custody::create(&self.parent,review,journal).map_err(|_|BackendError::UnknownEffect)?;
-        self.active=Some(Active{review:review.clone(),group,proof:None,binding:None,panel:None,
+        self.active=Some(Active{review:review.clone(),group,proof:None,binding:None,tty,panel:None,
             resume_attempted:false,resume_acknowledged:false,stop_attempted:false});
         // Recheck after filesystem/receipt effects, before the one launch.
         review.verified.check(self.now()).map_err(|_|BackendError::UnknownEffect)?;
@@ -135,6 +137,11 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
             binding.surface==isolation.evidence{return Err(BackendError::UnknownEffect);}
         a.group.bind_spawn(review,&proof.process).map_err(|_|BackendError::UnknownEffect)?;
         a.proof=Some(proof.clone());
+        // Retain the proven process for cleanup even when tty/suspension
+        // observation fails. Do not let an asserted proof grant input.
+        os_identity::verify_terminal(&proof.process,prepared.executable(),a.tty,true)
+            .map_err(|_|BackendError::UnknownEffect)?;
+        a.group.verify_member(review,&proof.process).map_err(|_|BackendError::UnknownEffect)?;
         a.binding=Some(binding.clone());
         let (rows,cols)=self.size.dimensions();
         a.panel=Some(Panel::new(binding,master,self.clock.clone(),rows,cols)
@@ -155,12 +162,18 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
         if !matches!(a.panel.as_ref().map(Panel::status),Some(s) if s.phase==Phase::Sealed){
             return Err(BackendError::UnknownEffect);
         }
+        os_identity::verify_terminal(&proof.process,prepared.executable(),a.tty,true)
+            .map_err(|_|BackendError::UnknownEffect)?;
+        a.group.verify_member(&proof.review,&proof.process).map_err(|_|BackendError::UnknownEffect)?;
         a.resume_attempted=true;
         let ack=self.launcher.resume(prepared,proof,isolation)?;
         if ack.review!=proof.review||ack.process!=proof.process||
             ack.observed_target!=proof.observed_target||ack.evidence==proof.evidence{
             return Err(BackendError::UnknownEffect);
         }
+        a.group.verify_member(&proof.review,&proof.process).map_err(|_|BackendError::UnknownEffect)?;
+        os_identity::verify_terminal(&proof.process,prepared.executable(),a.tty,false)
+            .map_err(|_|BackendError::UnknownEffect)?;
         a.group.verify_member(&proof.review,&proof.process).map_err(|_|BackendError::UnknownEffect)?;
         a.resume_acknowledged=true;
         Ok(ack)
@@ -184,6 +197,9 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
         if a.binding.as_ref()!=Some(binding)||!a.resume_acknowledged||a.stop_attempted{
             return Err(BackendError::Unavailable);
         }
+        a.group.verify_member(&binding.review,&binding.process).map_err(|_|BackendError::UnknownEffect)?;
+        os_identity::verify_terminal(&binding.process,binding.review.verified.target.executable(),a.tty,false)
+            .map_err(|_|BackendError::UnknownEffect)?;
         a.group.verify_member(&binding.review,&binding.process).map_err(|_|BackendError::UnknownEffect)?;
         a.panel.as_mut().ok_or(BackendError::Unavailable)?.grant(binding,until_ms)
             .map_err(|_|BackendError::UnknownEffect)

@@ -69,6 +69,31 @@ pub fn group_sample(path: &Path) -> Result<GroupSample, Error> {
     { let _ = path; Err(Error::Unsupported) }
 }
 
+/// Physical slave identity sampled before ownership is transferred. No
+/// descriptor is kept here: retaining a slave would prevent normal PTY EOF.
+#[cfg(target_os="linux")]
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct TerminalIdentity{device:u64,inode:u64,rdev:u64}
+#[cfg(target_os="linux")]
+impl TerminalIdentity{
+    pub(in crate::claude::manual) fn from_metadata(m:&std::fs::Metadata)->Result<Self,Error>{
+        use std::os::unix::fs::{FileTypeExt,MetadataExt};
+        if !m.file_type().is_char_device()||m.rdev()==0||m.rdev()>u64::from(u32::MAX){
+            return Err(Error::Invalid);
+        }
+        Ok(Self{device:m.dev(),inode:m.ino(),rdev:m.rdev()})
+    }
+}
+/// Verify a live process owns the dedicated session/foreground group and
+/// that its controlling tty and all three stdio descriptors refer to the
+/// exact previously allocated slave. This is observation, not a launch or
+/// a proof that a process never executed before being stopped.
+#[cfg(target_os="linux")]
+pub fn verify_terminal(expected:&ProcessRef,executable:&Path,tty:TerminalIdentity,
+    require_stopped:bool)->Result<(),Error>{
+    linux::verify_terminal(expected,executable,tty,require_stopped)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -95,7 +120,21 @@ mod linux {
         std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?.parse().map_err(|_| Error::Invalid)
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct Stat { pid: u32, state: ProcessState, start: u64 }
+    struct Stat { pid: u32, state: ProcessState, start: u64,
+        stopped:bool,pgrp:u32,session:u32,tty_nr:i32,tpgid:i32 }
+    impl Stat{
+        fn terminal_matches(&self,tty:TerminalIdentity,require_stopped:bool)->bool{
+            self.state!=ProcessState::ZombieOrDead&&(!require_stopped||self.stopped)&&
+                self.pgrp==self.pid&&self.session==self.pid&&
+                u32::try_from(self.tpgid).ok()==Some(self.pid)&&
+                self.tty_nr!=0&&u64::from(self.tty_nr as u32)==tty.rdev
+        }
+    }
+    fn signed(bytes:&[u8])->Result<i32,Error>{
+        let digits=bytes.strip_prefix(b"-").unwrap_or(bytes);
+        if digits.is_empty()||!digits.iter().all(u8::is_ascii_digit){return Err(Error::Invalid);}
+        std::str::from_utf8(bytes).map_err(|_|Error::Invalid)?.parse().map_err(|_|Error::Invalid)
+    }
     fn stat(bytes: &[u8]) -> Result<Stat, Error> {
         // comm can contain spaces, non-UTF8, parentheses and newline.
         // Only parse the numeric prefix and tail after the final ')'.
@@ -106,16 +145,23 @@ mod linux {
         let pid = u32::try_from(number(&bytes[..open-1])?).map_err(|_| Error::Invalid)?;
         let tail = bytes.get(close+2..).ok_or(Error::Invalid)?;
         let mut parts = tail.split(|b| b.is_ascii_whitespace()).filter(|p| !p.is_empty());
-        let state = match parts.next().ok_or(Error::Invalid)? {
+        let raw_state=parts.next().ok_or(Error::Invalid)?;
+        let state = match raw_state {
             b"R" | b"S" | b"D" | b"I" => ProcessState::RunningOrSleeping,
             b"Z" | b"X" | b"x" => ProcessState::ZombieOrDead,
             [b'T' | b't' | b'P' | b'K' | b'W'] => ProcessState::Other,
             _ => return Err(Error::Invalid),
         };
-        // Field 3 is state, 22 is starttime (ticks since boot).
-        let start = number(parts.nth(18).ok_or(Error::Invalid)?)?;
+        // proc stat fields 4–8: ppid, pgrp, session, tty_nr, tpgid.
+        let _ppid=number(parts.next().ok_or(Error::Invalid)?)?;
+        let pgrp=u32::try_from(number(parts.next().ok_or(Error::Invalid)?)?).map_err(|_|Error::Invalid)?;
+        let session=u32::try_from(number(parts.next().ok_or(Error::Invalid)?)?).map_err(|_|Error::Invalid)?;
+        let tty_nr=signed(parts.next().ok_or(Error::Invalid)?)?;
+        let tpgid=signed(parts.next().ok_or(Error::Invalid)?)?;
+        // Field 22 is starttime, after 13 intervening fields.
+        let start = number(parts.nth(13).ok_or(Error::Invalid)?)?;
         if pid == 0 || start == 0 { return Err(Error::Invalid); }
-        Ok(Stat { pid, state, start })
+        Ok(Stat { pid, state, start,stopped:matches!(raw_state,b"T"|b"t"),pgrp,session,tty_nr,tpgid })
     }
     fn boot() -> Result<Vec<u8>, Error> {
         let bytes = read(Path::new("/proc/sys/kernel/random/boot_id"), 64)?;
@@ -171,6 +217,36 @@ mod linux {
         Ok(Sample { process: ProcessRef { pid, start_identity: fingerprint(&boot_before, &ns, pid, second.start)? },
             state: second.state })
     }
+    pub(super) fn verify_terminal(expected:&ProcessRef,exe:&Path,tty:TerminalIdentity,
+        require_stopped:bool)->Result<(),Error>{
+        if expected.pid==0||expected.start_identity==0{return Err(Error::Invalid);}
+        let root=PathBuf::from("/proc").join(expected.pid.to_string());
+        let before=sample(expected.pid,Some(exe))?;
+        if &before.process!=expected{return Err(Error::Changed);}
+        for _ in 0..2{
+            let process=stat(&read(&root.join("stat"),PROC_LIMIT)?)?;
+            if process.pid!=expected.pid||!process.terminal_matches(tty,require_stopped){
+                return Err(Error::Changed);
+            }
+            // proc fd symlinks refer to the actual opened files. Compare
+            // device/inode as well as character device number, not names.
+            for fd in ["0","1","2"]{
+                let m=fs::metadata(root.join("fd").join(fd)).map_err(io_error)?;
+                if TerminalIdentity::from_metadata(&m)?!=tty{return Err(Error::Changed);}
+            }
+        }
+        let after=sample(expected.pid,Some(exe))?;
+        if &after.process!=expected||after.state==ProcessState::ZombieOrDead{return Err(Error::Changed);}
+        let final_stat=stat(&read(&root.join("stat"),PROC_LIMIT)?)?;
+        if final_stat.pid!=expected.pid||!final_stat.terminal_matches(tty,require_stopped){
+            return Err(Error::Changed);
+        }
+        // Correlate final stat with the same boot/namespace/start identity.
+        if fingerprint(&boot()?,&namespace(&root)?,expected.pid,final_stat.start)?!=expected.start_identity{
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
     fn populated(bytes: &[u8]) -> Result<bool, Error> {
         let text = std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
         let mut found = None;
@@ -216,6 +292,24 @@ mod linux {
             let s = stat(&fixture(b"weird ) \xff\n name", b'S', 314)).unwrap();
             assert_eq!(s.pid, 42); assert_eq!(s.start, 314);
             assert_eq!(s.state, ProcessState::RunningOrSleeping);
+        }
+        #[test]
+        fn terminal_requires_exact_session_group_device_and_stopped_state(){
+            let tty=TerminalIdentity{device:1,inode:2,rdev:34817};
+            let sample=|state:char,pgrp:u32,session:u32,device:i32,tpgid:i32|{
+                let raw=format!("42 (claude) {state} 1 {pgrp} {session} {device} {tpgid} {} 314 0",
+                    vec!["0";13].join(" "));
+                stat(raw.as_bytes()).unwrap()
+            };
+            assert!(sample('T',42,42,34817,42).terminal_matches(tty,true));
+            assert!(sample('t',42,42,34817,42).terminal_matches(tty,true));
+            assert!(!sample('S',42,42,34817,42).terminal_matches(tty,true));
+            assert!(sample('S',42,42,34817,42).terminal_matches(tty,false));
+            assert!(!sample('Z',42,42,34817,42).terminal_matches(tty,false));
+            assert!(!sample('T',41,42,34817,42).terminal_matches(tty,true));
+            assert!(!sample('T',42,41,34817,42).terminal_matches(tty,true));
+            assert!(!sample('T',42,42,34818,42).terminal_matches(tty,true));
+            assert!(!sample('T',42,42,34817,-1).terminal_matches(tty,true));
         }
         #[test]
         fn stat_rejects_bad_pid_start_and_truncation() {
