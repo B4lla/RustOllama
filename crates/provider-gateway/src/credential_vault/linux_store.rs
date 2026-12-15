@@ -181,7 +181,7 @@ fn digest_key(key: &anchor::Key) -> Hash {
     let mut h = Sha256::new();
     h.update(b"rustollama.linux.application.anchor.v1");
     h.update(key.installation());
-    h.update([match key.kind() { anchor::Kind::Authority => 1, anchor::Kind::Vault => 2 }]);
+    h.update([key.kind().tag()]);
     let owner = key.owner().as_str().as_bytes();
     h.update((owner.len() as u64).to_be_bytes());
     h.update(owner);

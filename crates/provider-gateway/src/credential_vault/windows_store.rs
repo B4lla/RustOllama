@@ -208,10 +208,7 @@ fn anchor_key_digest(key: &anchor::Key) -> Hash {
     let mut hash = Sha256::new();
     hash.update(b"rustollama.windows.application.anchor.v1");
     hash.update(key.installation());
-    hash.update([match key.kind() {
-        anchor::Kind::Authority => 1,
-        anchor::Kind::Vault => 2,
-    }]);
+    hash.update([key.kind().tag()]);
     let owner = key.owner().as_str().as_bytes();
     hash.update((owner.len() as u64).to_be_bytes());
     hash.update(owner);

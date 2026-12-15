@@ -11,6 +11,15 @@ use sha2::{Digest, Sha256};
 pub enum Kind {
     Authority,
     Vault,
+    CodexProfiles,
+    CodexRegistry,
+}
+impl Kind {
+    /// Stable namespace tags; existing authority/vault stamps remain valid.
+    pub fn tag(self) -> u8 {
+        match self { Self::Authority => 1, Self::Vault => 2,
+            Self::CodexProfiles => 3, Self::CodexRegistry => 4 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,10 +95,7 @@ impl Binding {
         let mut h = Sha256::new();
         h.update(b"rustollama.credential.anchor.v1");
         h.update(self.key.installation);
-        h.update([match self.key.kind {
-            Kind::Authority => 1,
-            Kind::Vault => 2,
-        }]);
+        h.update([self.key.kind.tag()]);
         let owner = self.key.owner.as_str().as_bytes();
         h.update((owner.len() as u64).to_be_bytes());
         h.update(owner);

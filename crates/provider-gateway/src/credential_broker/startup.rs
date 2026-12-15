@@ -180,6 +180,24 @@ impl Configuration {
         Self::new(pool, owner, installation, Arc::new(witness), lease)
     }
 
+    /// Same independent OS witness for the broker and Codex journals.
+    /// No default collection or fallback to a local application file.
+    #[cfg(all(target_os = "linux", feature = "linux-credential-store"))]
+    pub fn linux_anchor_store(owner: OwnerId, installation: Hash, collection: &str,
+        boundary_verified: bool) -> Result<Arc<dyn anchor::Store>, Error> {
+        let witness = crate::credential_vault::linux_store::LinuxApplicationAnchor::open(
+            owner, installation, collection, boundary_verified).map_err(|_| Error::Anchor)?;
+        Ok(Arc::new(witness))
+    }
+    #[cfg(all(windows, feature = "windows-credential-store"))]
+    pub fn windows_anchor_store(owner: OwnerId, installation: Hash,
+        boundary_verified: bool) -> Result<Arc<dyn anchor::Store>, Error> {
+        if !boundary_verified { return Err(Error::Invalid); }
+        let witness = crate::credential_vault::windows_store::WindowsApplicationAnchor::new(
+            owner, installation).map_err(|_| Error::Anchor)?;
+        Ok(Arc::new(witness))
+    }
+
     /// Application-backup witness only; caller authenticates the local
     /// session and verifies the persistent independent collection boundary.
     #[cfg(all(target_os = "linux", feature = "linux-credential-store"))]
