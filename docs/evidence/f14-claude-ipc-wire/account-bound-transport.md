@@ -1,0 +1,7 @@
+# Account-bound local IPC (wire v2)
+
+Every frame now carries the exact selected owner, logical Claude account and worker epoch. The server compares this with its own dispatcher before consuming sequence or invoking native approval. Every response includes the same server-derived binding, and the client rejects any mismatch, including a first session whose epoch differs. No account is chosen by a wire request, and the identifiers are not credentials. The process-pinned socket/pipe and independent human approval remain required.
+
+Linux Session::connect and Windows Session::from_open_pipe now require a ConnectionBinding from the trusted launcher. The Linux Service exposes connection_binding for this purpose; both clients expose the local can_request predicate and binding for the future native selector. The new connection must be constructed after an explicit account switch. Old v1 clients are intentionally incompatible: update client and server together; legacy frames without binding are malformed. No reconnect, automatic retry or prompt path.
+
+Added three regression tests covering foreign selection, first-session epoch, poisoned responses and local button enablement; existing wire fixtures updated to v2. Tests not executed, build not attempted. No native launcher, authentication, UI widget, new dependencies or SQL. The binding is correlation, not an OS SID/UID or billing assertion.

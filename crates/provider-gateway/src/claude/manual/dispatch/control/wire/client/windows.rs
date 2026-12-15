@@ -1,7 +1,7 @@
 //! Native Windows named-pipe client for a trusted local human UI. The
 //! launcher/provisioner owns secure pipe creation and peer-token checks.
 //! This adapter never opens an arbitrary path or inherits an unverified pipe.
-use super::{Client,Operation,Snapshot,MAX_FRAME};
+use super::{Client,ConnectionBinding,Operation,Snapshot,MAX_FRAME};
 use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained};
 use std::time::Duration;
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{NamedPipeClient,PipeEnd,PipeMode},time::timeout};
@@ -26,12 +26,14 @@ impl<B:Security> Session<B>{
     }
     /// Accept only a handle opened by a trusted local launcher. Verify
     /// before the first byte; no automatic reconnect or provider login.
-    pub fn from_open_pipe(pipe:NamedPipeClient,daemon:ProcessRef,security:B)->Result<Self,Error>{
+    pub fn from_open_pipe(pipe:NamedPipeClient,daemon:ProcessRef,security:B,binding:ConnectionBinding)->Result<Self,Error>{
         let daemon=WindowsRetained::open(&daemon,None).map_err(|_|Error::Peer)?;
-        let mut session=Self{pipe,client:Client::new(),daemon,security};
+        let mut session=Self{pipe,client:Client::new(binding),daemon,security};
         session.verify()?;Ok(session)
     }
     pub fn snapshot(&self)->Option<&Snapshot>{self.client.snapshot()}
+    pub fn binding(&self)->&ConnectionBinding{self.client.binding()}
+    pub fn can_request(&self,operation:Operation)->bool{self.client.can_request(operation)}
     /// Consuming exchange closes on cancellation or ambiguity. No replay.
     pub async fn exchange(mut self,operation:Operation)->Result<Self,Error>{
         self.verify()?;

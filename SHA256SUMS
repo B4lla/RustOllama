@@ -21,7 +21,7 @@ ccfbbaec074911eeca4ec7e4ce904d865ce9dced76c3a288ce38f58112e0cab4  README.md
 7994cde97af4afb746c92e9473a00878850c323d95d2802a8e755d5c0400513a  bins/ai-daemon/Cargo.toml
 31d30a59b549d3780f306ec5dffedb1e7190f27e70a3e1f7c129becbff3cb87d  bins/ai-daemon/src/catalog.rs
 dbad138f8d9f9719873ddb5cbcd642387e0d5b01b2dc3bca4b7c5dded0fd81b2  bins/ai-daemon/src/claude_profiles.rs
-acfad9671e3841710acf1c30969f3e59d89b31bbd4c9e99530b7644946f42cdb  bins/ai-daemon/src/claude_service.rs
+092d871d08572c5bfe2bf91ea011a9e70352a8a8bad3f79229046ee7070fd378  bins/ai-daemon/src/claude_service.rs
 e89f351399a7e159303e436f2ec9c78818f7c31483ea4e19c2b6b18dddd1fe12  bins/ai-daemon/src/diagnostic.rs
 20134ac83c52661942acbbb43967b700ae8db18d3093cdf8eced165fab95e393  bins/ai-daemon/src/history.rs
 383f539bf0ba0a2238544814aeecd7a5940de36c5d64d75a42c8cd9c92e32b6d  bins/ai-daemon/src/lib.rs
@@ -227,15 +227,15 @@ ff84a2e6dccbb4ca73e3dc7fcd79cf5ad95bf802c4201b9231a7df3585ae25b1  crates/provide
 a882c9982551f930353729b1018e82173fef4653d6f81635f4b0e21cfa659ac0  crates/provider-gateway/src/claude/manual/config_review.rs
 09d9722c3e5bb1b2add30f1c5dedb4e625ab1236004ef7af40a7aba0f6d1b184  crates/provider-gateway/src/claude/manual/dispatch.rs
 afe244b7b29091a2bb02eb9b9fd64697cbdca9e3db8fb025c047f8ef54ca4a03  crates/provider-gateway/src/claude/manual/dispatch/control.rs
-03fe1c1ac39c603c6d329108e38e270c8c361edc64b590c06186b364bd40b773  crates/provider-gateway/src/claude/manual/dispatch/control/wire.rs
-cecf2b85ca0c4460db9bdcbad0b35b46b17f57d13e58fbf2811123127674422c  crates/provider-gateway/src/claude/manual/dispatch/control/wire/client.rs
-ff0f242730d64e5ad4c732d4939e80a5d11c58ec91bffca2f967c80aa6da2e05  crates/provider-gateway/src/claude/manual/dispatch/control/wire/client/linux.rs
-70d4a344a8af38dc5b178b5ab5c9a08f81a79d7dbeda5dbde9f8eb64124aeeb6  crates/provider-gateway/src/claude/manual/dispatch/control/wire/client/windows.rs
+878cc4cedd7f85ab0dc6fc66339b10045726f1ec30ebc6e67985711a1270e0aa  crates/provider-gateway/src/claude/manual/dispatch/control/wire.rs
+afa700416a7e42367a25348bcbe837bd2a83846893b213e8f41cda9cf2b7c1bb  crates/provider-gateway/src/claude/manual/dispatch/control/wire/client.rs
+167e4cc40fccdd0d47625e6aff4de3c412c351f9ac463c14f9513c4b2201bc3e  crates/provider-gateway/src/claude/manual/dispatch/control/wire/client/linux.rs
+0a747c1db26913982fe39fea22589d6024f4fb9c57a284beb50d4d65e27edfb7  crates/provider-gateway/src/claude/manual/dispatch/control/wire/client/windows.rs
 fb31eba07c1ee056fbe0abea9f40851c056d5b7168b597b4bcd07b995cf9cc21  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker.rs
 b56c5b541c2cc5841c1b376fe402e88b08abb0d3136bccba49de43b4c2f0f0f1  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker/linux.rs
 ae6bb74ef41f2c4d4391f999ec8225f934c9a9d437e50ab53e14cf831b3fbd9d  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker/linux/broker.rs
 8883a67af844a3f37169b6c01c4995ff3b18168b4d0bdd868a7aa7fe274da31c  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker/windows.rs
-3fd2ffda369c97e8fede3d02106d29a2f40a7b30ab98438a35143ed88f358b73  crates/provider-gateway/src/claude/manual/dispatch/tests.rs
+997c24b50c55081e983a7b59bd9b5227e0d3939367de416ec50619f9029ff9e6  crates/provider-gateway/src/claude/manual/dispatch/tests.rs
 71395fa854a0df1c346f5a1a8c55e4c2e4096ddf8774db7f395d2d09c15f263f  crates/provider-gateway/src/claude/manual/host.rs
 214bda2fec6803e478b9c88c4d3b0fccb13a60985a3ea93b9278ecf4d2867898  crates/provider-gateway/src/claude/manual/journal.rs
 72fb48956c144bef27eb81bc2620f8bdd71127011e6de6a2d5a3c7c774a54ba1  crates/provider-gateway/src/claude/manual/journal/lifecycle.rs
@@ -659,3 +659,4 @@ d3bd05a881266982c8219813fc8cd83b1c4ac940e03d817c24b364722bde09c2  scripts/valida
 648b84a934c158c0d85e73688e2dd26b493f01787f584924875c2d9e647ede95  crates/provider-gateway/src/claude/manual/native/status.rs
 ac46f07453dcf1471b384a9e731498c8ab929a16e7348f35754b95a7ad0e17c1  docs/evidence/f14-claude-ipc-wire/external-auth-diagnostics.md
 e39e708ece5b365c7f7aebe42328e12b1ec3f08a34bf2c5f460bef2a0a47ab1f  docs/evidence/f14-claude-ipc-wire/live-profile-selector.md
+e1e0002bcd58d479ec8f904772a57d23fe48d8c7ad1d52bf81fe6fa2487a025a  docs/evidence/f14-claude-ipc-wire/account-bound-transport.md

@@ -2,7 +2,7 @@
 //! automatic reconnect, credential exchange or model-accessible input.
 //! The caller must acquire the expected daemon process identity from its
 //! trusted launcher, not a wire field or a PID typed by an untrusted client.
-use super::{Client,Operation,Snapshot,MAX_FRAME};
+use super::{Client,ConnectionBinding,Operation,Snapshot,MAX_FRAME};
 use super::super::worker::linux::SOCKET_NAME;
 use crate::claude::manual::{ProcessRef,os_identity::pidfd::Retained};
 use ai_ipc::linux::{checked_directory,local_uid};
@@ -26,7 +26,7 @@ fn socket_stamp(path:&Path,uid:u32)->Result<(u64,u64,i64,i64),Error>{
 impl Session{
     /// Same UID and the exact observed PID/start identity are prerequisites,
     /// not substitutes for the independent native human approval broker.
-    pub async fn connect(dir:&Path,daemon:ProcessRef)->Result<Self,Error>{
+    pub async fn connect(dir:&Path,daemon:ProcessRef,binding:ConnectionBinding)->Result<Self,Error>{
         let dir=checked_directory(dir).map_err(|_|Error::Path)?;
         let uid=local_uid().map_err(|_|Error::Peer)?;
         let path=dir.join(SOCKET_NAME);
@@ -41,9 +41,11 @@ impl Session{
         }
         if socket_stamp(&path,uid)?!=before{return Err(Error::Path);}
         daemon.require_alive(None).map_err(|_|Error::Peer)?;
-        Ok(Self{stream,client:Client::new(),daemon})
+        Ok(Self{stream,client:Client::new(binding),daemon})
     }
     pub fn snapshot(&self)->Option<&Snapshot>{self.client.snapshot()}
+    pub fn binding(&self)->&ConnectionBinding{self.client.binding()}
+    pub fn can_request(&self,operation:Operation)->bool{self.client.can_request(operation)}
     /// One complete request/reply under one deadline, including all partial
     /// reads/writes. Any transport, protocol or peer error consumes and drops
     /// self. Never retry a potentially executed effect automatically.

@@ -99,6 +99,10 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
     pub fn quiescent(&self)->bool{self.endpoint.quiescent()}
     pub fn stopping(&self)->bool{self.stopping}
     pub fn selected_account(&self)->&AccountId{&self.selected.account}
+    /// Expected identity for the local UI's authenticated transport, not a credential.
+    pub fn connection_binding(&self)->wire::ConnectionBinding{
+        wire::ConnectionBinding::new(self.selected.scope.owner.clone(),self.selected.account.clone(),self.selected.epoch.clone())
+    }
     /// Trusted local selector only; reports fresh directory availability, never login.
     pub fn profile_statuses(&self)->Vec<ProfileStatus>{self.inventory.status()}
     pub fn pending_account(&self)->Option<&AccountId>{

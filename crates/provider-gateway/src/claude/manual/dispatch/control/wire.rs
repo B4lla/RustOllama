@@ -7,11 +7,11 @@ use super::{Control,Error as ControlError,Principal,SessionKey,Snapshot,Stage};
 use super::super::Host;
 use super::super::super::{AttemptId,EpochId,Verified};
 use super::super::super::supervisor::Preview;
-use ai_domain::EvidenceId;
-use crate::{AccountKey,Scope};
+use ai_domain::{EvidenceId,OwnerId};
+use crate::{AccountId,AccountKey,Scope};
 use serde::{Deserialize,Serialize};
 
-pub const VERSION:u16=1;
+pub const VERSION:u16=2;
 pub const MAX_FRAME:usize=4096;
 const MAX_RECEIPTS:usize=256;
 const MAX_REVIEW_MS:u64=120_000;
@@ -21,7 +21,32 @@ const APPROVAL_WAIT_MS:u64=15_000;
 pub enum Error { Frame,Version,Sequence,Session,Denied,Expired,Clock,Closed,Limit,Busy,Uncertain }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Envelope { version:u16, sequence:u64, action:Command }
+struct Envelope { version:u16, sequence:u64, binding:WireBinding, action:Command }
+/// Expected local account/worker identity, supplied by the trusted UI
+/// launcher. These identifiers correlate a request, never authorize it.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ConnectionBinding{
+    owner:OwnerId,account:AccountId,epoch:EpochId,
+}
+impl ConnectionBinding{
+    pub fn new(owner:OwnerId,account:AccountId,epoch:EpochId)->Self{
+        Self{owner,account,epoch}
+    }
+    pub fn account(&self)->&AccountId{&self.account}
+    pub fn epoch(&self)->&EpochId{&self.epoch}
+}
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct WireBinding{owner:String,account:String,epoch:String}
+impl From<&ConnectionBinding> for WireBinding{
+    fn from(b:&ConnectionBinding)->Self{
+        Self{owner:b.owner.as_str().into(),account:b.account.as_str().into(),epoch:b.epoch.as_str().into()}
+    }
+}
+fn current_binding<H:Host>(control:&Control<H>)->ConnectionBinding{
+    let key=control.dispatcher.selected();
+    ConnectionBinding::new(key.owner.clone(),key.account.clone(),control.epoch.clone())
+}
 #[derive(Deserialize)]
 #[serde(tag="op",rename_all="snake_case",deny_unknown_fields)]
 enum Command {
@@ -66,7 +91,7 @@ impl From<Snapshot> for WireSnapshot{
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Response{version:u16,sequence:u64,snapshot:WireSnapshot}
+struct Response{version:u16,sequence:u64,binding:WireBinding,snapshot:WireSnapshot}
 #[derive(Clone,PartialEq,Eq)]
 pub enum Action{Open,Confirm(SessionKey),Resume(SessionKey)}
 /// Private broker-only view of the exact reviewed target. Never serialized
@@ -193,7 +218,7 @@ impl Connection{
         if status_poll_failed{
             snapshot.human_input_observed=false;snapshot.can_confirm=false;snapshot.can_resume=false;
         }
-        let bytes=serde_json::to_vec(&Response{version:VERSION,sequence,snapshot:snapshot.into()})
+        let bytes=serde_json::to_vec(&Response{version:VERSION,sequence,binding:WireBinding::from(&current_binding(control)),snapshot:snapshot.into()})
             .map_err(|_|Error::Uncertain)?;
         if bytes.len()>MAX_FRAME{return Err(Error::Limit);}
         Ok(bytes)
@@ -260,6 +285,9 @@ impl Connection{
         if raw.is_empty()||raw.len()>MAX_FRAME{return Err(Error::Frame);}
         let msg:Envelope=serde_json::from_slice(raw).map_err(|_|Error::Frame)?;
         if msg.version!=VERSION{return Err(Error::Version);}
+        // Never allow a stale selector to open/confirm/resume against another
+        // account or epoch, even when the daemon PID/socket has not changed.
+        if msg.binding!=WireBinding::from(&current_binding(control)){return Err(Error::Session);}
         let expected=self.last_sequence.checked_add(1).ok_or(Error::Limit)?;
         if msg.sequence!=expected{return Err(Error::Sequence);}
         self.last_sequence=expected;

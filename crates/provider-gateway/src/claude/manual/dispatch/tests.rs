@@ -313,7 +313,7 @@ mod ipc_wire{
         (f._d,c,connection,auth,f.state)
     }
     fn message(seq:u64,action:serde_json::Value)->Vec<u8>{
-        serde_json::to_vec(&serde_json::json!({"version":1,"sequence":seq,"action":action})).unwrap()
+        serde_json::to_vec(&serde_json::json!({"version":2,"sequence":seq,"binding":{"owner":"owner","account":"account","epoch":"wire-epoch"},"action":action})).unwrap()
     }
     fn call(c:&mut Controller,conn:&mut w::Connection,a:&mut Auth,seq:u64,action:serde_json::Value)
         ->Result<serde_json::Value,w::Error>{
@@ -327,15 +327,27 @@ mod ipc_wire{
     fn exact_protocol_and_no_client_authorization_fields(){
         let (_d,mut c,mut conn,mut a,state)=setup_wire();
         for input in [
-            br#"{"version":1,"sequence":1,"action":{"op":"open","evidence":"fake"}}"#.as_slice(),
-            br#"{"version":1,"sequence":1,"action":{"op":"status","prompt":"fixture"}}"#,
-            br#"{"version":1,"sequence":1,"action":{"op":"open"},"now":2}"#,
-            br#"{"version":1,"sequence":1,"sequence":2,"action":{"op":"status"}}"#,
-            br#"{"version":1,"sequence":1,"action":{"op":"run","command":"fixture"}}"#,
-            br#"{"version":1,"sequence":1,"action":{"op":"recover"}}"#,
+            br#"{"version":2,"binding":{"owner":"owner","account":"account","epoch":"wire-epoch"},"sequence":1,"action":{"op":"open","evidence":"fake"}}"#.as_slice(),
+            br#"{"version":2,"binding":{"owner":"owner","account":"account","epoch":"wire-epoch"},"sequence":1,"action":{"op":"status","prompt":"fixture"}}"#,
+            br#"{"version":2,"binding":{"owner":"owner","account":"account","epoch":"wire-epoch"},"sequence":1,"action":{"op":"open"},"now":2}"#,
+            br#"{"version":2,"binding":{"owner":"owner","account":"account","epoch":"wire-epoch"},"sequence":1,"sequence":2,"action":{"op":"status"}}"#,
+            br#"{"version":2,"binding":{"owner":"owner","account":"account","epoch":"wire-epoch"},"sequence":1,"action":{"op":"run","command":"fixture"}}"#,
+            br#"{"version":2,"binding":{"owner":"owner","account":"account","epoch":"wire-epoch"},"sequence":1,"action":{"op":"recover"}}"#,
         ]{assert_eq!(conn.handle(&mut c,&mut a,input),Err(w::Error::Frame));}
         assert_eq!(conn.handle(&mut c,&mut a,&vec![0;w::MAX_FRAME+1]),Err(w::Error::Frame));
-        assert_eq!(conn.handle(&mut c,&mut a,br#"{"version":2,"sequence":1,"action":{"op":"status"}}"#),Err(w::Error::Version));
+        assert_eq!(conn.handle(&mut c,&mut a,br#"{"version":1,"binding":{"owner":"owner","account":"account","epoch":"wire-epoch"},"sequence":1,"action":{"op":"status"}}"#),Err(w::Error::Version));
+        assert_eq!(a.count,0);assert_eq!(state.borrow().prepare,0);
+    }
+    #[test]
+    fn wrong_selection_rejected_before_human_approval_or_effect(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();
+        for field in ["owner","account","epoch"]{
+            let mut msg:serde_json::Value=serde_json::from_slice(&message(1,serde_json::json!({"op":"open"}))).unwrap();
+            msg["binding"][field]=serde_json::json!("foreign");
+            assert_eq!(conn.handle(&mut c,&mut a,&serde_json::to_vec(&msg).unwrap()),Err(w::Error::Session));
+        }
+        let out=call(&mut c,&mut conn,&mut a,1,serde_json::json!({"op":"status"})).unwrap();
+        assert_eq!(out["binding"],serde_json::json!({"owner":"owner","account":"account","epoch":"wire-epoch"}));
         assert_eq!(a.count,0);assert_eq!(state.borrow().prepare,0);
     }
     #[test]

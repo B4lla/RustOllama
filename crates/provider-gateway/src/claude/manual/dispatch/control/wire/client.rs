@@ -2,7 +2,7 @@
 //! no raw terminal IO or approval fields. Host owns authenticated transport,
 //! write/read deadlines and connection closure on any ambiguous delivery.
 //! Sampled states are display hints, not permission or execution evidence.
-use super::{Error,Response,WireKey,WireStage,MAX_FRAME,VERSION};
+use super::{ConnectionBinding,Error,Response,WireBinding,WireKey,WireStage,MAX_FRAME,VERSION};
 use super::super::{SessionKey,Snapshot,Stage};
 use serde::Serialize;
 
@@ -14,21 +14,32 @@ enum Command{
     Status{},Open{},Confirm{session:WireKey},Resume{session:WireKey},Stop{session:WireKey},
 }
 #[derive(Serialize)]
-struct Request{version:u16,sequence:u64,action:Command}
+struct Request{version:u16,sequence:u64,binding:WireBinding,action:Command}
 struct Pending{sequence:u64,operation:Operation,session:Option<SessionKey>}
 pub struct Client{
     next_sequence:u64,pending:Option<Pending>,snapshot:Option<Snapshot>,
-    last_session:Option<SessionKey>,closed:bool,
+    last_session:Option<SessionKey>,binding:ConnectionBinding,closed:bool,
 }
-impl Default for Client{fn default()->Self{Self::new()}}
 impl Client{
-    pub fn new()->Self{Self{next_sequence:1,pending:None,snapshot:None,last_session:None,closed:false}}
+    pub fn new(binding:ConnectionBinding)->Self{Self{next_sequence:1,pending:None,snapshot:None,last_session:None,binding,closed:false}}
+    pub fn binding(&self)->&ConnectionBinding{&self.binding}
     pub fn closed(&self)->bool{self.closed}
     /// Never expose cached actionable state after disconnect or ambiguous IO.
     pub fn snapshot(&self)->Option<&Snapshot>{
         if self.closed||self.pending.is_some(){None}else{self.snapshot.as_ref()}
     }
     pub fn close(&mut self){self.closed=true;self.pending=None;self.snapshot=None;}
+    /// Local UI enablement only; server still checks every action and human consent.
+    pub fn can_request(&self,operation:Operation)->bool{
+        if self.closed||self.pending.is_some(){return false;}
+        match operation{
+            Operation::Status=>true,
+            Operation::Open=>self.snapshot().is_some_and(|s|s.stage==Stage::Idle&&s.session.is_none()),
+            Operation::Confirm=>self.snapshot().is_some_and(|s|s.can_confirm),
+            Operation::Resume=>self.snapshot().is_some_and(|s|s.can_resume),
+            Operation::Stop=>self.snapshot().is_some_and(|s|s.can_stop),
+        }
+    }
     /// Returns exactly one length-prefixed bounded request. The caller must
     /// close on partial/failed delivery and never resend this frame.
     pub fn request(&mut self,operation:Operation)->Result<Vec<u8>,Error>{
@@ -45,7 +56,7 @@ impl Client{
             _=>return Err(Error::Busy),
         };
         let next=self.next_sequence.checked_add(1).ok_or(Error::Limit)?;
-        let payload=serde_json::to_vec(&Request{version:VERSION,sequence:self.next_sequence,action}).map_err(|_|Error::Frame)?;
+        let payload=serde_json::to_vec(&Request{version:VERSION,sequence:self.next_sequence,binding:WireBinding::from(&self.binding),action}).map_err(|_|Error::Frame)?;
         if payload.is_empty()||payload.len()>MAX_FRAME{return Err(Error::Frame);}
         let mut frame=Vec::with_capacity(payload.len()+4);
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());frame.extend_from_slice(&payload);
@@ -74,6 +85,7 @@ impl Client{
         let reply:Response=serde_json::from_slice(&frame[4..]).map_err(|_|Error::Frame)?;
         if reply.version!=VERSION{return Err(Error::Version);}
         if reply.sequence!=pending.sequence{return Err(Error::Sequence);}
+        if reply.binding!=WireBinding::from(&self.binding){return Err(Error::Session);}
         let raw=reply.snapshot;
         let stage=match raw.stage{
             WireStage::Idle=>Stage::Idle,WireStage::Review=>Stage::Review,
@@ -82,6 +94,7 @@ impl Client{
             WireStage::Uncertain=>Stage::Uncertain,WireStage::RecoveryRequired=>Stage::RecoveryRequired,
         };
         let session=raw.session.map(WireKey::parse).transpose()?;
+        if session.as_ref().is_some_and(|key|key.epoch()!=self.binding.epoch()){return Err(Error::Session);}
         if self.snapshot.as_ref().is_some_and(|s|raw.sampled_at_ms<s.sampled_at_ms){return Err(Error::Clock);}
         if raw.disconnected{return Err(Error::Closed);}
         if (stage==Stage::Idle&&session.is_some())||
@@ -118,8 +131,11 @@ impl Client{
 mod tests{
     use super::*;
     use serde_json::{json,Value};
+    use ai_domain::OwnerId;
+    use crate::{AccountId,claude::manual::EpochId};
+    fn binding()->ConnectionBinding{ConnectionBinding::new(OwnerId::parse("owner").unwrap(),AccountId::parse("account").unwrap(),EpochId::parse("epoch").unwrap())}
     fn response(seq:u64,stage:&str,key:Value,now:u64)->Vec<u8>{
-        let raw=serde_json::to_vec(&json!({"version":1,"sequence":seq,"snapshot":{
+        let raw=serde_json::to_vec(&json!({"version":2,"sequence":seq,"binding":WireBinding::from(&binding()),"snapshot":{
             "session":key,"stage":stage,"sampled_at_ms":now,
             "preview_expires_at_ms":if stage=="review"{Some(20)}else{None},
             "human_input_observed":stage=="interactive","can_confirm":stage=="review",
@@ -129,14 +145,14 @@ mod tests{
     }
     fn key(serial:u64)->Value{json!({"epoch":"epoch","serial":serial})}
     fn ready()->Client{
-        let mut c=Client::new();c.request(Operation::Status).unwrap();
+        let mut c=Client::new(binding());c.request(Operation::Status).unwrap();
         c.accept(&response(1,"idle",Value::Null,1)).unwrap();c
     }
     #[test]
     fn typed_ordered_lifecycle_never_sends_raw_input(){
         let mut c=ready();let req=c.request(Operation::Open).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&req[4..]).unwrap(),
-            json!({"version":1,"sequence":2,"action":{"op":"open"}}));
+            json!({"version":2,"sequence":2,"binding":WireBinding::from(&binding()),"action":{"op":"open"}}));
         assert!(c.snapshot().is_none());assert_eq!(c.request(Operation::Status),Err(Error::Busy));
         c.accept(&response(2,"review",key(1),2)).unwrap();
         assert_eq!(c.request(Operation::Resume),Err(Error::Busy));
@@ -164,6 +180,29 @@ mod tests{
         let mut c=ready();c.request(Operation::Status).unwrap();
         let mut bad=response(2,"idle",Value::Null,2);bad.push(0);
         assert_eq!(c.accept(&bad),Err(Error::Frame));assert!(c.closed());
+    }
+    #[test]
+    fn foreign_account_or_worker_reply_poison_client(){
+        for field in ["account","epoch","owner"]{
+            let mut c=ready();c.request(Operation::Status).unwrap();
+            let original=response(2,"idle",Value::Null,2);
+            let mut raw:Value=serde_json::from_slice(&original[4..]).unwrap();
+            raw["binding"][field]=json!("foreign");
+            let body=serde_json::to_vec(&raw).unwrap();
+            let mut frame=(body.len() as u32).to_be_bytes().to_vec();frame.extend(body);
+            assert_eq!(c.accept(&frame),Err(Error::Session));
+            assert!(c.closed());assert!(!c.can_request(Operation::Open));
+        }
+    }
+    #[test]
+    fn first_session_cannot_claim_another_epoch_and_actions_follow_snapshot(){
+        let mut c=Client::new(binding());
+        assert!(!c.can_request(Operation::Open));assert!(c.can_request(Operation::Status));
+        c.request(Operation::Status).unwrap();assert!(!c.can_request(Operation::Status));
+        c.accept(&response(1,"idle",Value::Null,1)).unwrap();assert!(c.can_request(Operation::Open));
+        c.request(Operation::Open).unwrap();
+        assert_eq!(c.accept(&response(2,"review",json!({"epoch":"foreign","serial":1}),2)),Err(Error::Session));
+        assert!(c.closed());
     }
     #[test]
     fn released_session_serial_cannot_be_reused(){
