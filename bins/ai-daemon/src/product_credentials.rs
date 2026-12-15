@@ -366,6 +366,18 @@ impl ProductCredentials {
             Arc::clone(db),expected,now,
         ).await
     }
+    /// Check the exact native subscription broker on each product cycle,
+    /// including during the independent terminal review. Never infer
+    /// authorization merely from the product-wide enabled flag.
+    async fn codex_gate(&mut self,key:&ai_provider_gateway::AccountKey)
+        ->Result<(),crate::codex_provider::runtime_host::HostError>{
+        use crate::codex_provider::Error as RuntimeError;
+        self.maintain_once().await.map_err(|_|RuntimeError::Binding)?;
+        let (_,broker)=self.ready_parts().map_err(|_|RuntimeError::Binding)?;
+        let now=SystemClock.now_ms().map_err(|_|RuntimeError::Binding)?;
+        crate::canonical_auth::check_native_broker(broker,key,now).await
+            .map_err(|_|RuntimeError::Binding.into())
+    }
     /// Drive the product's exact admitted Codex owner with the real local
     /// terminal confirmation adapter. The caller retains the ActiveRun,
     /// its independent physical authority and all cleanup obligations.
@@ -379,10 +391,10 @@ impl ProductCredentials {
     where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
           S:ai_provider_gateway::codex::profile_journal::AnchorStore,
     {
-        use crate::codex_provider::Error as RuntimeError;
-        self.maintain_once().await.map_err(|_|RuntimeError::Binding)?;
-        let (db,_)=self.ready_parts().map_err(|_|RuntimeError::Binding)?;
-        runtime.drive_active_terminal(db,run,decoder,terminal,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+        let db=self.instance_handle();
+        let key=run.segment().thread.binding().selection().account.clone();
+        runtime.drive_active_terminal_guarded(&db,run,decoder,terminal,
+            ||SystemClock.now_ms().unwrap_or(u64::MAX),async ||self.codex_gate(&key).await).await
     }
     /// Complete the exact native turn and optionally store all reviewed
     /// completed assistant messages using the existing canonical transaction.
@@ -395,10 +407,95 @@ impl ProductCredentials {
     where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
           S:ai_provider_gateway::codex::profile_journal::AnchorStore,
     {
-        use crate::codex_provider::Error as RuntimeError;
-        self.maintain_once().await.map_err(|_|RuntimeError::Binding)?;
-        let (db,_)=self.ready_parts().map_err(|_|RuntimeError::Binding)?;
-        runtime.finish_terminal(db,run,decoder,store_text,terminal,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+        let db=self.instance_handle();
+        let key=run.segment().thread.binding().selection().account.clone();
+        runtime.finish_terminal_guarded(&db,run,decoder,store_text,terminal,
+            ||SystemClock.now_ms().unwrap_or(u64::MAX),async ||self.codex_gate(&key).await).await
+    }
+    /// Foreground product supervisor for one already admitted turn.
+    /// Keep the native owner and broker borrowed for the whole loop.
+    /// Stop is latched at safe boundaries; never cancel native I/O or a
+    /// durable write with a racing select. No retry or implicit new turn.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn supervise_codex_turn<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&mut ai_provider_gateway::codex::wire_v2::Decoder,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+        inventory:Option<&CredentialInventory>,store_text:bool,
+        stop:impl std::future::Future<Output=()>,
+        exit_review:impl FnOnce(&ai_provider_gateway::lifecycle::process::ExitScope,
+            ai_provider_gateway::lifecycle::process::DirectExit,u64)
+            ->Result<ai_provider_gateway::lifecycle::process::ExitReview,ai_provider_gateway::lifecycle::process::Error>,
+    )->Result<CodexTurnEnd,CodexSupervisorFailure>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_provider::{Error as RuntimeError,runtime_host::HostError};
+        use ai_provider_gateway::codex::Outcome;
+        use std::{cell::Cell,future::poll_fn,task::Poll,time::Duration};
+        let db=self.instance_handle();
+        runtime.claim_supervision(&db,run).map_err(CodexSupervisorFailure::not_claimed)?;
+        let key=run.segment().thread.binding().selection().account.clone();
+        let stopped=Cell::new(false);
+        let inventory_fault=Cell::new(false);
+        tokio::pin!(stop);
+        let mut gate=async ||->Result<(),HostError>{
+            // Poll once, not a blocking wait, and retain the stop future
+            // across all cycles. Even during review no new action after stop.
+            if stopped.get()||poll_fn(|cx|Poll::Ready(std::future::Future::poll(stop.as_mut(),cx).is_ready())).await{
+                stopped.set(true);return Err(RuntimeError::Busy.into());
+            }
+            self.codex_gate(&key).await?;
+            if let Some(inventory)=inventory{
+                // A disconnected or malformed read-only peer must never
+                // terminate an otherwise healthy native run.
+                if inventory.serve_once(self).await.is_err(){inventory_fault.set(true);}
+            }
+            if poll_fn(|cx|Poll::Ready(std::future::Future::poll(stop.as_mut(),cx).is_ready())).await{
+                stopped.set(true);return Err(RuntimeError::Busy.into());
+            }
+            Ok(())
+        };
+        let result=async{
+            let mut ticks=tokio::time::interval(Duration::from_millis(20));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop{
+                ticks.tick().await;
+                runtime.drive_active_terminal_guarded(&db,run,decoder,terminal,
+                    ||SystemClock.now_ms().unwrap_or(u64::MAX),&mut gate).await?;
+                if let Some(outcome)=run.terminal(){
+                    // A terminal receipt is not a storage grant. Unknown
+                    // outcome cannot become a successful local terminal.
+                    if outcome==Outcome::Unknown{return Err(RuntimeError::ReconciliationRequired.into());}
+                    // Interrupt ACK can arrive after terminal. Continue
+                    // native polling only until its outstanding reply drains.
+                    if run.native_reply_pending(){continue;}
+                    let saved=runtime.finish_terminal_guarded(&db,run,decoder,
+                        store_text&&outcome==Outcome::Completed,terminal,
+                        ||SystemClock.now_ms().unwrap_or(u64::MAX),&mut gate).await?;
+                    return Ok::<_,HostError>(match saved{
+                        Some(history)=>CodexTurnEnd::Published{history,inventory_fault:inventory_fault.get()},
+                        None=>CodexTurnEnd::ReviewDeclined{inventory_fault:inventory_fault.get()},
+                    });
+                }
+            }
+        }.await;
+        drop(gate);
+        if let Ok(end)=result{return Ok(end);}
+        let cause=result.err();
+        // Always attempt both fences and physical cleanup; preserve both
+        // failures rather than overwriting the original cause. Direct
+        // child exit is NOT evidence that the durable hold is released.
+        runtime.fence_supervision();
+        let broker_error=self.suspend().await.err();
+        let physical=runtime.stop_owned(run,true,||SystemClock.now_ms().unwrap_or(u64::MAX),exit_review).await;
+        match (stopped.get(),broker_error,physical){
+            (true,None,Ok(exit))=>Ok(CodexTurnEnd::Stopped{exit,inventory_fault:inventory_fault.get()}),
+            (_,broker,physical)=>Err(CodexSupervisorFailure{
+                cause,broker,physical:Some(physical),stop_requested:stopped.get(),inventory_fault:inventory_fault.get(),
+            }),
+        }
     }
     /// Same-account continuation on the exact retained native thread.
     #[allow(clippy::too_many_arguments)]
@@ -959,6 +1056,25 @@ impl ServiceSignals {
     }
 }
 /// Bounded, read-only exchange driven by the existing product supervisor.
+/// A published turn still needs explicit physical checkpoint/retirement.
+pub enum CodexTurnEnd{
+    Published{history:crate::codex_provider::ImportedHistory,inventory_fault:bool},
+    ReviewDeclined{inventory_fault:bool},
+    Stopped{exit:ai_provider_gateway::lifecycle::process::DirectExit,inventory_fault:bool},
+}
+#[derive(Debug)]
+pub struct CodexSupervisorFailure{
+    pub cause:Option<crate::codex_provider::runtime_host::HostError>,
+    pub broker:Option<Error>,
+    pub physical:Option<Result<ai_provider_gateway::lifecycle::process::DirectExit,crate::codex_provider::runtime_host::HostError>>,
+    pub stop_requested:bool,
+    pub inventory_fault:bool,
+}
+impl CodexSupervisorFailure{
+    fn not_claimed(cause:crate::codex_provider::runtime_host::HostError)->Self{
+        Self{cause:Some(cause),broker:None,physical:None,stop_requested:false,inventory_fault:false}
+    }
+}
 pub struct CredentialInventory{
     instance:Arc<Instance>,
     listener:linux::Listener,

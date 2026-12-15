@@ -150,6 +150,26 @@ impl<'a> HostedRuntime<'a> {
         self.worker = Some(worker);
         Ok(())
     }
+    /// A supervisor may close both IPC surfaces before attempting
+    /// physical cleanup; this never publishes a terminal or releases a hold.
+    #[cfg(feature="linux-product-credentials")]
+    pub(crate) fn fence_supervision(&mut self){self.seal();}
+    #[cfg(feature="linux-product-credentials")]
+    pub(crate) fn claim_supervision<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&ActiveRun<'_,A,S>,
+    )->Result<(),HostError>{
+        let selected=&run.segment().thread.binding().selection().account;
+        if self.closed||self.reconcile||self.published_terminal||self.mode()!=Mode::Active
+            ||run.status()!=pg::lifecycle::process::managed::OwnerStatus::Active
+            ||run.lease().run!=self.expected.run
+            ||run.segment().generation!=self.expected.runtime_generation
+            ||selected.provider.as_str()!="codex"||selected.account.as_str()!=self.expected.account.id
+            ||self.history.as_ref().is_none_or(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        self.pin_worker(run.worker())?;
+        Ok(())
+    }
     fn seal(&mut self) {
         self.reconcile = true;
         drop(self.history.take());
@@ -444,7 +464,7 @@ impl<'a> HostedRuntime<'a> {
         let terminal = live.receipt().is_some_and(|r| r.terminal().is_some());
         // poll_pinned has its own internal bounded read. Do not externally
         // cancel it with a select/timeout; interrupted I/O is uncertain.
-        let poll = if terminal {
+        let poll = if terminal && !run.native_reply_pending() {
             None
         } else {
             match poll_recorded(db, uid, &self.expected, run, decoder, 20, &mut clock).await {
@@ -548,8 +568,20 @@ impl<'a> HostedRuntime<'a> {
         run: &mut ActiveRun<'_, A,S>,
         decoder: &mut Decoder,
         terminal: &mut crate::provider_auth_launcher::Terminal,
-        mut clock: impl FnMut()->u64,
+        clock: impl FnMut()->u64,
     ) -> Result<ActiveTick,HostError> {
+        self.drive_active_terminal_guarded(db,run,decoder,terminal,clock,async ||Ok(())).await
+    }
+    /// Product-only gate is checked before observing, while awaiting
+    /// human approval and immediately before consuming the exact intent.
+    /// The caller can service the same broker/inventory or latch shutdown.
+    #[cfg(feature="canonical-provider-host")]
+    pub async fn drive_active_terminal_guarded<A: Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&mut Decoder,
+        terminal:&mut crate::provider_auth_launcher::Terminal,mut clock:impl FnMut()->u64,
+        mut gate:impl AsyncFnMut()->Result<(),HostError>,
+    )->Result<ActiveTick,HostError>{
+        if let Err(e)=gate().await{self.seal();return Err(e);}
         let mut observed=self.observe_active(db,run,decoder,&mut clock).await?;
         let Some(intent)=self.pending_active().cloned() else{return Ok(observed);};
         let now=clock();
@@ -596,8 +628,9 @@ impl<'a> HostedRuntime<'a> {
                 biased;
                 result=&mut review=>break result.unwrap_or(false),
                 _=timer.tick()=>{
+                    if let Err(e)=gate().await{self.seal();return Err(e);}
                     let next=self.observe_active(db,run,decoder,&mut clock).await?;
-                    observed=merge_observed(observed,next)?;
+                    observed=match merge_observed(observed,next){Ok(v)=>v,Err(e)=>{self.seal();return Err(e);}};
                 }
             }
         };
@@ -607,8 +640,10 @@ impl<'a> HostedRuntime<'a> {
         }
         // A final complete sample checks custody and any queued withdrawal
         // before consuming the independently reviewed effect.
+        if let Err(e)=gate().await{self.seal();return Err(e);}
         let next=self.observe_active(db,run,decoder,&mut clock).await?;
-        observed=merge_observed(observed,next)?;
+        observed=match merge_observed(observed,next){Ok(v)=>v,Err(e)=>{self.seal();return Err(e);}};
+        if let Err(e)=gate().await{self.seal();return Err(e);}
         if self.pending_active()!=Some(&intent)||clock()>=deadline{
             self.reject_active(&intent)?;
             return Ok(observed);
@@ -665,8 +700,17 @@ impl<'a> HostedRuntime<'a> {
     pub async fn finish_terminal<A:Authority,S:AnchorStore>(
         &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
         store_text:bool,terminal:&mut crate::provider_auth_launcher::Terminal,
-        mut clock:impl FnMut()->u64,
+        clock:impl FnMut()->u64,
     )->Result<Option<ImportedHistory>,HostError>{
+        self.finish_terminal_guarded(db,run,decoder,store_text,terminal,clock,async ||Ok(())).await
+    }
+    #[cfg(feature="canonical-provider-host")]
+    pub async fn finish_terminal_guarded<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
+        store_text:bool,terminal:&mut crate::provider_auth_launcher::Terminal,
+        mut clock:impl FnMut()->u64,mut gate:impl AsyncFnMut()->Result<(),HostError>,
+    )->Result<Option<ImportedHistory>,HostError>{
+        if let Err(e)=gate().await{self.seal();return Err(e);}
         let uid=linux::local_uid()?;
         if self.history.as_ref().is_some_and(|h|!h.same_instance(db)){return Err(Error::Scope.into());}
         let seq=db.model_run_sequence(uid,&self.expected.session,&self.expected.run).await
@@ -697,6 +741,7 @@ impl<'a> HostedRuntime<'a> {
         if !terminal.challenge(&description,Duration::from_millis(remaining.min(30_000))).await.unwrap_or(false){
             return Ok(None);
         }
+        if let Err(e)=gate().await{self.seal();return Err(e);}
         let reviewed=clock();
         if reviewed>=plan.expires_ms()||db.model_run_sequence(uid,&self.expected.session,&self.expected.run).await
             .map_err(Error::from)?!=Some(seq){return Err(Error::Binding.into());}
