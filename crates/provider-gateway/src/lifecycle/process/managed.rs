@@ -3,7 +3,7 @@
 //! journal authority, arbitrary JSON-RPC or alternate model/account.
 use super::{DirectExit, Error as ProcessError, Process, ReadProgress, admission::ReadyProcess};
 use crate::lifecycle::{
-    AccessReview, Lease, Observation, Pool, State, WorkerId,
+    AccessReview, Digest, Lease, Observation, Pool, State, WorkerId,
     dispatch::{
         CodexDispatch, Error as DispatchError, NativeLink,
         transport::{
@@ -115,6 +115,99 @@ fn reject(mut process: Process, pool: &mut Pool, now: u64, error: Error) -> Reje
     }
     let _ = process.emergency_stop(owned);
     Rejected { error, process }
+}
+
+/// Opaque snapshot of the exact admitted text destination. This is not a
+/// credential, a network grant or proof of the physical HTTP endpoint.
+/// It is issued only from a live, revalidated native thread.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TextRoute {
+    segment: Segment,
+    lease: Lease,
+    connection: codex::ConnectionId,
+    native: codex::NativeThreadRef,
+    release: Digest,
+    profile: Digest,
+    account: AccountSnapshot,
+    negotiated: Negotiated,
+    auto: bool,
+}
+impl TextRoute {
+    pub fn binding(&self) -> &crate::Binding {
+        self.segment.thread.binding()
+    }
+    pub fn lease(&self) -> &Lease {
+        &self.lease
+    }
+    pub fn segment(&self) -> &Segment {
+        &self.segment
+    }
+    pub fn connection(&self) -> &codex::ConnectionId {
+        &self.connection
+    }
+    pub fn native(&self) -> &codex::NativeThreadRef {
+        &self.native
+    }
+    pub fn release(&self) -> Digest {
+        self.release
+    }
+    pub fn profile(&self) -> Digest {
+        self.profile
+    }
+    pub fn account(&self) -> &AccountSnapshot {
+        &self.account
+    }
+    pub fn negotiated(&self) -> &Negotiated {
+        &self.negotiated
+    }
+    pub fn auto_compaction(&self) -> bool {
+        self.auto
+    }
+}
+
+/// A read-only parked checkpoint snapshot, not a maintenance lease.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RetainedRoute {
+    pub retention: super::reuse::Retention,
+    pub native: codex::NativeThreadRef,
+    pub mapping: crate::lifecycle::sessions::NativeRef,
+    pub account: AccountSnapshot,
+    pub negotiated: Negotiated,
+    pub release: Digest,
+}
+/// Point-in-time observations from the current authenticated native run.
+/// The route is host-side only; project a redacted view before crossing IPC.
+pub struct LiveUsage {
+    route: TextRoute,
+    pub phase: codex::Phase,
+    pub tokens: Option<crate::telemetry::TokenSnapshot>,
+    pub quota: Option<wire_v2::quota::Snapshot>,
+    pub refresh_available: bool,
+    pub interrupt_available: bool,
+    pub text_available: bool,
+    native_turn: Option<codex::NativeTurnRef>,
+    receipt: Option<crate::lifecycle::dispatch::TurnReceipt>,
+    public_text: Vec<wire_v2::events::PublicText>,
+    omitted_public_text: usize,
+}
+impl LiveUsage {
+    pub fn route(&self) -> &TextRoute {
+        &self.route
+    }
+    /// A confirmed active turn only; absent before ACK or after completion.
+    pub fn native_turn(&self) -> Option<&codex::NativeTurnRef> {
+        self.native_turn.as_ref()
+    }
+    /// Acknowledged turn, including terminal in the same read. Host-only.
+    pub fn receipt(&self) -> Option<&crate::lifecycle::dispatch::TurnReceipt> {
+        self.receipt.as_ref()
+    }
+    pub fn public_text(&self) -> &[wire_v2::events::PublicText] {
+        &self.public_text
+    }
+    pub fn omitted_public_text(&self) -> usize {
+        self.omitted_public_text
+    }
 }
 
 pub struct ActiveRun<'a, A: Authority, S: AnchorStore> {
@@ -295,6 +388,43 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     pub fn retained(&self) -> bool {
         self.status() == OwnerStatus::Retained
     }
+    /// Require the actual retained process and published checkpoint claim.
+    pub fn review_retained_route(
+        &mut self,
+        now: u64,
+        decoder: &wire_v2::Decoder,
+    ) -> Result<RetainedRoute, Error> {
+        if !self.retained() {
+            return Err(Error::State);
+        }
+        self.pool.advance(now).map_err(ProcessError::from)?;
+        if !self.retained() {
+            return Err(Error::State);
+        }
+        let process = self.process.as_mut().ok_or(Error::State)?;
+        process.check_group()?;
+        let parked = process.parked.as_ref().ok_or(Error::State)?;
+        if process.closed
+            || process.interrupted_io
+            || process.connection.as_ref() != Some(parked.session.connection())
+            || decoder.release() != process.start.release
+            || parked.segment != self.segment
+            || parked.previous != self.lease
+            || !matches!(process.child.try_wait(), Ok(None))
+        {
+            return Err(Error::State);
+        }
+        let retention = parked.retention();
+        self.host.verify_retained(&retention)?;
+        Ok(RetainedRoute {
+            retention,
+            native: parked.session.native_thread().ok_or(Error::State)?.clone(),
+            mapping: parked.mapping.clone(),
+            account: self.account.clone(),
+            negotiated: self.negotiated.clone(),
+            release: process.start.release,
+        })
+    }
 
     pub async fn open_thread(
         &mut self,
@@ -364,6 +494,194 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
             self.segment.policy_revision,
         )?;
         Ok(())
+    }
+
+    /// Resolve the exact native route after fresh independent authentication.
+    /// Supports observation during a running turn, not new turn admission.
+    fn review_native_route(
+        &mut self,
+        now: u64,
+        decoder: &wire_v2::Decoder,
+    ) -> Result<TextRoute, Error> {
+        if self.status() != OwnerStatus::Active {
+            return Err(Error::State);
+        }
+        let process = self.process.as_mut().ok_or(Error::State)?;
+        let transport = self.transport.as_mut().ok_or(Error::State)?;
+        process.revalidate_pinned_auth(self.pool, transport, now, decoder, &mut self.host)?;
+        if !transport.native_bound()
+            || !matches!(
+                transport.phase(),
+                codex::Phase::ThreadReady | codex::Phase::Running
+            )
+        {
+            return Err(Error::State);
+        }
+        let proof = transport.verified_native(
+            self.pool,
+            now,
+            &self.account,
+            &self.negotiated,
+            self.segment.policy_revision,
+        )?;
+        Ok(TextRoute {
+            segment: self.segment.clone(),
+            lease: self.lease.clone(),
+            connection: process.connection.clone().ok_or(Error::State)?,
+            native: proof.native().clone(),
+            release: process.start.release,
+            profile: process.start.profile_root,
+            account: self.account.clone(),
+            negotiated: self.negotiated.clone(),
+            auto: proof.auto_compaction().is_some(),
+        })
+    }
+
+    /// Resolve a live route for external text review. No retained, busy,
+    /// completed or historically unverified turn may admit new content.
+    pub fn review_text_route(
+        &mut self,
+        now: u64,
+        decoder: &wire_v2::Decoder,
+    ) -> Result<TextRoute, Error> {
+        let route = self.review_native_route(now, decoder)?;
+        let transport = self.transport.as_ref().ok_or(Error::State)?;
+        if transport.phase() != codex::Phase::ThreadReady
+            || !transport.history_ready()
+            || transport.pending().is_some()
+            || transport.approval_unresolved()
+            || transport.terminal().is_some()
+        {
+            return Err(Error::State);
+        }
+        Ok(route)
+    }
+
+    /// No new provider request, only observations accepted by the pinned
+    /// decoder. A stale/expired quota is omitted; never substitute zero.
+    pub fn review_live_usage(
+        &mut self,
+        now: u64,
+        decoder: &wire_v2::Decoder,
+    ) -> Result<LiveUsage, Error> {
+        let route = self.review_native_route(now, decoder)?;
+        let transport = self.transport.as_ref().ok_or(Error::State)?;
+        let phase = transport.phase();
+        let refresh_available = phase == codex::Phase::ThreadReady
+            && transport.pending().is_none()
+            && !transport.approval_unresolved()
+            && transport.terminal().is_none()
+            && route.binding().capabilities().rate_windows == ai_domain::Support::Supported;
+        Ok(LiveUsage {
+            route,
+            phase,
+            tokens: transport
+                .telemetry()
+                .tokens()
+                .filter(|t| t.observed_ms <= now)
+                .cloned(),
+            quota: transport.codex_quota(now).cloned(),
+            refresh_available,
+            interrupt_available: phase == codex::Phase::Running
+                && transport.pending().is_none()
+                && !transport.approval_unresolved()
+                && transport.terminal().is_none()
+                && transport.native_turn().is_some(),
+            text_available: phase == codex::Phase::ThreadReady
+                && transport.history_ready()
+                && transport.pending().is_none()
+                && !transport.approval_unresolved()
+                && transport.terminal().is_none()
+                && transport.turn_receipt().is_none(),
+            native_turn: transport.native_turn().cloned(),
+            receipt: transport.turn_receipt().cloned(),
+            public_text: transport.public_text().to_vec(),
+            omitted_public_text: transport.omitted_public_text(),
+        })
+    }
+
+    /// An explicit quota refresh for the reviewed account only. The caller
+    /// polls the existing owner for the result, not a second transport.
+    pub async fn refresh_reviewed_quota(
+        &mut self,
+        route: &TextRoute,
+        decoder: &wire_v2::Decoder,
+        timeout_ms: u64,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        let usage = self.review_live_usage(clock(), decoder)?;
+        if usage.route() != route || !usage.refresh_available {
+            return Err(Error::State);
+        }
+        self.read_quota(decoder, timeout_ms, clock).await
+    }
+
+    /// Keep a reviewed text payload pinned to the original run, native
+    /// connection, account, model, history, policy and auto-compaction mode.
+    /// The caller still owns the content authorization; no retry or fallback.
+    pub async fn send_reviewed_text(
+        &mut self,
+        route: &TextRoute,
+        text: &str,
+        decoder: &wire_v2::Decoder,
+        timeout_ms: u64,
+        clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        self.send_reviewed_text_until(route, text, u64::MAX, decoder, timeout_ms, clock)
+            .await
+    }
+
+    /// The content-review deadline follows the request into the physical
+    /// transport, including the auto-compaction route. It may only narrow
+    /// the pre-existing lease and auto-compaction deadlines.
+    pub async fn send_reviewed_text_until(
+        &mut self,
+        route: &TextRoute,
+        text: &str,
+        review_expires_ms: u64,
+        decoder: &wire_v2::Decoder,
+        timeout_ms: u64,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        let now = clock();
+        if now >= review_expires_ms || &self.review_text_route(now, decoder)? != route {
+            return Err(Error::State);
+        }
+        let process = self.process.as_mut().ok_or(Error::State)?;
+        let transport = self.transport.as_mut().ok_or(Error::State)?;
+        if route.auto_compaction() {
+            Ok(process
+                .send_text_auto_pinned_until(
+                    self.pool,
+                    transport,
+                    text,
+                    &self.account,
+                    &self.negotiated,
+                    self.segment.policy_revision,
+                    review_expires_ms,
+                    decoder,
+                    &mut self.host,
+                    timeout_ms,
+                    clock,
+                )
+                .await?)
+        } else {
+            Ok(process
+                .send_text_pinned_until(
+                    self.pool,
+                    transport,
+                    text,
+                    &self.account,
+                    &self.negotiated,
+                    self.segment.policy_revision,
+                    review_expires_ms,
+                    decoder,
+                    &mut self.host,
+                    timeout_ms,
+                    clock,
+                )
+                .await?)
+        }
     }
 
     pub async fn send_text(
