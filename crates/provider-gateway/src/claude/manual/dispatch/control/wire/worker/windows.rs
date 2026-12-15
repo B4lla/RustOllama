@@ -2,7 +2,8 @@
 //! remote/TCP fallback. Only a trusted OS provisioner may supply handles;
 //! product activation requires an independent concrete SID/DACL verifier.
 use super::{Authority,Error as WorkerError,Host,Principal,Progress,Worker};
-use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained};
+use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained,
+    native::catalog::windows::principal::{Principal as NativePrincipal,PeerPin}};
 use std::{future::Future,io::{self,Read,Write},task::{Context,Poll,Waker}};
 use tokio::net::windows::named_pipe::{NamedPipeServer,PipeEnd,PipeMode};
 
@@ -26,7 +27,7 @@ pub trait Security{
 }
 /// Actual unbuffered nonblocking pipe adapter, consumed by the shared worker.
 /// There is no constructor accepting raw/unverified handles for general use.
-pub struct Stream{pipe:NamedPipeServer,client:WindowsRetained}
+pub struct Stream{pipe:NamedPipeServer,client:WindowsRetained,token:PeerPin}
 impl Read for Stream{
     fn read(&mut self,out:&mut [u8])->io::Result<usize>{
         self.client.require_alive(None).map_err(|_|io::ErrorKind::PermissionDenied)?;
@@ -56,17 +57,25 @@ fn check_shape(pipe:&NamedPipeServer)->Result<(),Error>{
 /// provisioned, independently verified handle; never reconnect an old peer.
 pub struct Endpoint<H:Host,A:Authority,B:Security>{
     worker:Worker<H,A,Stream>,waiting:Option<NamedPipeServer>,security:B,closed:bool,
+    native:Option<NativePrincipal>,
 }
 impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
     pub fn new(worker:Worker<H,A,Stream>,security:B)->Self{
-        Self{worker,waiting:None,security,closed:false}
+        Self{worker,waiting:None,security,closed:false,native:None}
     }
     /// Takes ownership only after the actual security/shape check.
     /// No default ServerOptions::create path is exposed.
     pub fn arm(&mut self,pipe:NamedPipeServer)->Result<(),Error>{
         if self.closed{return Err(Error::Closed);}
         if self.waiting.is_some()||!self.worker.quiescent(){return Err(Error::Busy);}
+        let native=NativePrincipal::current().map_err(|_|Error::Security)?;
+        if native.owner()!=super::super::current_binding(&self.worker.control).owner(){
+            return Err(Error::Security);
+        }
         check_shape(&pipe)?;self.security.verify_listener(&pipe)?;
+        native.recheck().map_err(|_|Error::Security)?;
+        if let Some(old)=&self.native{old.recheck().map_err(|_|Error::Security)?;}
+        self.native=Some(native);
         self.waiting=Some(pipe);Ok(())
     }
     pub fn quiescent(&self)->bool{self.worker.quiescent()}
@@ -79,13 +88,18 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         self.worker.shutdown().map_err(Error::Worker)
     }
     fn check_peer(&mut self)->Result<(),Error>{
+        if self.closed{return Ok(());}
+        if let Some(native)=&self.native{native.recheck().map_err(|_|Error::Security)?;}
         let Some(peer)=self.worker.peer.as_ref() else{return Ok(());};
+        let native=self.native.as_ref().ok_or(Error::Security)?;
+        if native.owner()!=&peer.connection.principal.owner{return Err(Error::Security);}
         let process=peer.stream.client.process();
         peer.stream.client.require_alive(None).map_err(|_|Error::Security)?;
         self.security.revalidate(&peer.stream.pipe,&peer.connection.principal)?;
         if self.security.client_process(&peer.stream.pipe,&peer.connection.principal)?!=*process{
             return Err(Error::Security);
         }
+        native.recheck_peer(&peer.stream.token).map_err(|_|Error::Security)?;
         peer.stream.client.require_alive(None).map_err(|_|Error::Security)
     }
     /// Trusted in-process events only. No raw terminal byte wire command.
@@ -127,12 +141,18 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         check_shape(&pipe)?;
         self.security.verify_listener(&pipe)?;
         let principal=self.security.admit(&pipe)?;
+        let native=self.native.as_ref().ok_or(Error::Security)?;
+        if native.owner()!=&principal.owner{return Err(Error::Security);}
         let process=self.security.client_process(&pipe,&principal)?;
         let client=WindowsRetained::open(&process,None).map_err(|_|Error::Security)?;
         self.security.revalidate(&pipe,&principal)?;
         if self.security.client_process(&pipe,&principal)?!=process{return Err(Error::Security);}
+        let token=native.pin_process(&process).map_err(|_|Error::Security)?;
         client.require_alive(None).map_err(|_|Error::Security)?;
-        self.worker.attach(Stream{pipe,client},principal).map_err(Error::Worker)?;
+        self.security.revalidate(&pipe,&principal)?;
+        if self.security.client_process(&pipe,&principal)?!=process{return Err(Error::Security);}
+        native.recheck_peer(&token).map_err(|_|Error::Security)?;
+        self.worker.attach(Stream{pipe,client,token},principal).map_err(Error::Worker)?;
         Ok(progress)
     }
 }

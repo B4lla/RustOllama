@@ -2,7 +2,8 @@
 //! launcher/provisioner owns secure pipe creation and peer-token checks.
 //! This adapter never opens an arbitrary path or inherits an unverified pipe.
 use super::{Client,ConnectionBinding,Operation,Snapshot,MAX_FRAME};
-use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained};
+use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained,
+    native::catalog::windows::principal::{Principal as NativePrincipal,PeerPin}};
 use std::time::Duration;
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{NamedPipeClient,PipeEnd,PipeMode},time::timeout};
 
@@ -13,7 +14,8 @@ pub enum Error{Security,Shape,Peer,Io,Timeout,Protocol(super::Error)}
 pub trait Security{
     fn verify_server(&mut self,pipe:&NamedPipeClient,daemon:&ProcessRef)->Result<(),Error>;
 }
-pub struct Session<B:Security>{pipe:NamedPipeClient,client:Client,daemon:WindowsRetained,security:B}
+pub struct Session<B:Security>{pipe:NamedPipeClient,client:Client,daemon:WindowsRetained,security:B,
+    native:NativePrincipal,token:PeerPin}
 impl<B:Security> Session<B>{
     /// Move this authenticated transport into the local desktop lifecycle.
     pub fn into_desktop(self)->super::desktop::Desktop<Self>{super::desktop::Desktop::new(self)}
@@ -24,13 +26,18 @@ impl<B:Security> Session<B>{
         }
         self.daemon.require_alive(None).map_err(|_|Error::Peer)?;
         self.security.verify_server(&self.pipe,self.daemon.process())?;
+        if self.native.owner()!=self.client.binding().owner(){return Err(Error::Security);}
+        self.native.recheck_peer(&self.token).map_err(|_|Error::Security)?;
         self.daemon.require_alive(None).map_err(|_|Error::Peer)
     }
     /// Accept only a handle opened by a trusted local launcher. Verify
     /// before the first byte; no automatic reconnect or provider login.
     pub fn from_open_pipe(pipe:NamedPipeClient,daemon:ProcessRef,security:B,binding:ConnectionBinding)->Result<Self,Error>{
+        let native=NativePrincipal::current().map_err(|_|Error::Security)?;
+        if native.owner()!=binding.owner(){return Err(Error::Security);}
         let daemon=WindowsRetained::open(&daemon,None).map_err(|_|Error::Peer)?;
-        let mut session=Self{pipe,client:Client::new(binding),daemon,security};
+        let token=native.pin_process(daemon.process()).map_err(|_|Error::Security)?;
+        let mut session=Self{pipe,client:Client::new(binding),daemon,security,native,token};
         session.verify()?;Ok(session)
     }
     pub fn snapshot(&self)->Option<&Snapshot>{self.client.snapshot()}

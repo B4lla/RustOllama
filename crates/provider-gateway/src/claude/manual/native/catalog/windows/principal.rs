@@ -77,6 +77,11 @@ impl Principal{
     /// Validate the OS token of a separately authenticated process reference
     /// (not a caller-supplied PID or discovery of a pipe peer).
     pub fn verify_process(&self,expected:&ProcessRef)->Result<(),Error>{
+        self.pin_process(expected).map(|_|())
+    }
+    /// Capture the exact peer token generation on admission. The native
+    /// pipe adapter still independently verifies the OS-reported peer PID.
+    pub fn pin_process(&self,expected:&ProcessRef)->Result<PeerPin,Error>{
         self.recheck()?;
         if expected.pid==0||expected.start_identity==0{return Err(Error::Identity);}
         let process=w::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION|co::PROCESS::SYNCHRONIZE,
@@ -95,9 +100,18 @@ impl Principal{
         if peer.sid!=self.token.sid||peer.session!=self.token.session||
             peer.authentication!=self.token.authentication{return Err(Error::Identity);}
         identity()?;
-        self.recheck()
+        self.recheck()?;
+        Ok(PeerPin{process:expected.clone(),token:peer})
+    }
+    pub fn recheck_peer(&self,pin:&PeerPin)->Result<(),Error>{
+        let fresh=self.pin_process(&pin.process)?;
+        if fresh.token!=pin.token{return Err(Error::Identity);}
+        Ok(())
     }
 }
+/// Private token snapshot tied to an already authenticated ProcessRef.
+/// No raw SID, logon LUID or token handle leaves the identity gate.
+pub struct PeerPin{process:ProcessRef,token:Token}
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests{
@@ -117,6 +131,13 @@ mod tests{
         let w::TokenInfo::SessionId(session)=token.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::SessionId).unwrap()
             else{panic!("unexpected token kind");};
         if *session==0{assert!(Principal::current().is_err());}
-        else if let Ok(p)=Principal::current(){assert!(p.recheck().is_ok());}
+        else if let Ok(p)=Principal::current(){
+            assert!(p.recheck().is_ok());
+            let expected=crate::claude::manual::os_identity::sample(std::process::id()).unwrap().process;
+            let peer=p.pin_process(&expected).unwrap();
+            assert!(p.recheck_peer(&peer).is_ok());
+            let mut foreign=expected;foreign.start_identity^=1;
+            assert!(p.pin_process(&foreign).is_err());
+        }
     }
 }

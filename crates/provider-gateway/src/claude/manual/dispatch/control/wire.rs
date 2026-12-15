@@ -32,6 +32,7 @@ impl ConnectionBinding{
     pub fn new(owner:OwnerId,account:AccountId,epoch:EpochId)->Self{
         Self{owner,account,epoch}
     }
+    pub fn owner(&self)->&OwnerId{&self.owner}
     pub fn account(&self)->&AccountId{&self.account}
     pub fn epoch(&self)->&EpochId{&self.epoch}
 }
