@@ -107,6 +107,27 @@ impl Guard{
         guard.transition(Phase::Provisioning,Phase::Idle)?;
         Ok(guard)
     }
+    /// A valid Provisioning record cannot have admitted a fixed launch.
+    /// Do not treat Pending, torn bytes or missing files as Provisioning.
+    #[cfg(feature="claude-windows-local-access-lab")]
+    pub(super) fn open_provisioning(root:&Path)->Result<Self,Error>{
+        let state=read(root)?.ok_or(Error::Missing)?;
+        if state.phase!=Phase::Provisioning{return Err(Error::Uncertain);}
+        let file=journal::private_options().read(true).write(true)
+            .open(root.join(NAME)).map_err(|_|Error::Io)?;
+        let mut guard=Self{root:root.to_owned(),file,state};
+        guard.check()?;Ok(guard)
+    }
+    #[cfg(feature="claude-windows-local-access-lab")]
+    pub(super) fn provisioning_stamp(&self)->[u8;32]{self.state.nonce}
+    #[cfg(feature="claude-windows-local-access-lab")]
+    pub(super) fn resume_provisioning(&mut self,expected:[u8;32],flush:impl FnOnce()->Result<(),Error>)
+        ->Result<(),Error>{
+        self.check()?;
+        if self.state.phase!=Phase::Provisioning||self.state.nonce!=expected{return Err(Error::Uncertain);}
+        flush()?;
+        self.transition(Phase::Provisioning,Phase::Idle)
+    }
     pub(super) fn open_idle(root:&Path)->Result<Self,Error>{
         let state=read(root)?.ok_or(Error::Missing)?;
         if state.phase!=Phase::Idle{return Err(Error::Busy);}
@@ -215,6 +236,23 @@ mod tests{
         assert!(Guard::provision(&root,||Err(Error::Uncertain)).is_err());
         assert_eq!(check_idle(&root),Err(Error::Uncertain));
         assert!(Guard::open_idle(&root).is_err());
+    }
+    #[cfg(feature="claude-windows-local-access-lab")]
+    #[test]
+    fn interrupted_provision_requires_exact_record_and_successful_barrier(){
+        let dir=tempfile::tempdir().unwrap();
+        let root=std::fs::canonicalize(dir.path()).unwrap();
+        assert!(Guard::provision(&root,||Err(Error::Io)).is_err());
+        let mut guard=Guard::open_provisioning(&root).unwrap();
+        let stamp=guard.provisioning_stamp();
+        let mut other=stamp;other[0]^=1;
+        assert!(guard.resume_provisioning(other,||Ok(())).is_err());
+        assert!(guard.resume_provisioning(stamp,||Err(Error::Io)).is_err());
+        assert_eq!(check_idle(&root),Err(Error::Uncertain));
+        guard.resume_provisioning(stamp,||Ok(())).unwrap();
+        drop(guard);
+        assert!(check_idle(&root).is_ok());
+        assert!(Guard::open_provisioning(&root).is_err());
     }
     #[test]
     fn pending_survives_owner_drop(){

@@ -194,6 +194,20 @@ impl LocalAccess{
         self.principal.recheck()?;
         Ok((binding,w::GetTickCount64()))
     }
+    pub(super) fn confirm_maintenance_recovery(&mut self,operation:&str,token:&str)->Result<(),Error>{
+        if self.native_only||self.volume.is_none()||self.foreground||
+            !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
+            return Err(Error::Identity);
+        }
+        if !matches!(operation,"RESUME PROVISION"|"DISCARD STAGING")||
+            token.len()!=64||!token.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){
+            return Err(Error::Identity);
+        }
+        self.principal.recheck()?;
+        println!("Offline maintenance: store={:?}. No session or credential files will be removed.",self.root);
+        prompt_exact("To confirm the exact interrupted maintenance operation, enter",&format!("{operation} {token}"))?;
+        self.principal.recheck()
+    }
     pub(super) fn confirm_restart(&mut self,review:&ExternalReview)->Result<(),Error>{
         if !self.foreground{return Err(Error::Identity);}
         require_normal_console()?;self.principal.recheck()?;

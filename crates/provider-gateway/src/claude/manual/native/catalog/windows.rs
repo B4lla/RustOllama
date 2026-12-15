@@ -711,6 +711,96 @@ impl<A:Access+Send+'static> WindowsCatalog<A>{
     }
 }
 
+/// Recovery of existing offline maintenance operations. The caller must
+/// retain the product lease. These paths never release a Pending session,
+/// promote staged content, or accept an invalid committed catalogue.
+#[cfg(feature="claude-windows-local-access-lab")]
+pub struct MaintenanceRecovery;
+#[cfg(feature="claude-windows-local-access-lab")]
+impl MaintenanceRecovery{
+    fn open(root:&Path,access:&mut local_access::LocalAccess)->Result<(Journal,OwnerId),Error>{
+        let root=canonical(root,false)?;
+        let owner=access.owner()?;
+        store(access,&root,&owner)?;
+        let journal=Journal::open_existing(&root).map_err(|_|Error::Busy)?;
+        super::available(&journal)?;
+        if checked_file(&root,&root.join(EXTERNAL))?{return Err(Error::Busy);}
+        store(access,&root,&owner)?;
+        journal.check_root().map_err(|_|Error::Uncertain)?;
+        Ok((journal,owner))
+    }
+    /// Resume only an exact, intact Provisioning record. It has never
+    /// admitted a fixed foreground launch. An interrupted or failed
+    /// volume barrier is repeated before publishing Idle.
+    pub fn resume_provisioning(root:&Path,mut access:local_access::LocalAccess)->Result<(),Error>{
+        let (journal,owner)=Self::open(root,&mut access)?;
+        let root=journal.root().to_owned();
+        if checked_file(&root,&root.join(super::STAGING))?{return Err(Error::Uncertain);}
+        let committed=super::read_catalog(&root)?;
+        super::decode_catalog(&root,&owner,committed.as_deref())?;
+        let mut guard=super::fixed_fence::Guard::open_provisioning(&root)?;
+        let stamp=guard.provisioning_stamp();
+        let mut hash=Sha256::new();
+        hash.update(b"rustollama-resume-windows-provision-v1");
+        hash.update(stamp);
+        for value in [owner.as_str(),root.to_str().ok_or(Error::Path)?]{
+            hash.update((value.len() as u64).to_le_bytes());hash.update(value.as_bytes());
+        }
+        if let Some(raw)=&committed{hash.update([1]);hash.update(super::fingerprint(raw));}
+        else{hash.update([0]);}
+        let token=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        access.confirm_maintenance_recovery("RESUME PROVISION",&token)?;
+        let mut recheck=||->Result<(),Error>{
+            journal.check_root().map_err(|_|Error::Uncertain)?;
+            super::available(&journal)?;
+            if checked_file(&root,&root.join(EXTERNAL))?||
+                checked_file(&root,&root.join(super::STAGING))?||
+                super::read_catalog(&root)?!=committed{return Err(Error::Uncertain);}
+            store(&mut access,&root,&owner)
+        };
+        recheck()?;
+        drop(recheck);
+        guard.resume_provisioning(stamp,||access.flush_store(&root))?;
+        drop(guard);
+        store(&mut access,&root,&owner)?;
+        Catalog::open(journal,owner)?;
+        Ok(())
+    }
+    pub fn staging_review(root:&Path,mut access:local_access::LocalAccess)->Result<super::DiscardReview,Error>{
+        let (journal,owner)=Self::open(root,&mut access)?;
+        super::fixed_fence::check_idle(journal.root())?;
+        let recovery=super::StagingRecovery::inspect(journal,owner)?;
+        Ok(recovery.review().clone())
+    }
+    /// Reuse existing StagingRecovery and its exact staged/committed
+    /// byte review. Install the existing durable journal callback so
+    /// removal cannot be reported successful without a volume barrier.
+    pub fn discard_staging(root:&Path,mut access:local_access::LocalAccess,token:&str)->Result<(),Error>{
+        let (mut journal,owner)=Self::open(root,&mut access)?;
+        let root=journal.root().to_owned();
+        super::fixed_fence::check_idle(&root)?;
+        let review=super::review_discard(&journal,&owner)?;
+        if token!=review.token{return Err(Error::Identity);}
+        access.confirm_maintenance_recovery("DISCARD STAGING",token)?;
+        store(&mut access,&root,&owner)?;
+        if checked_file(&root,&root.join(EXTERNAL))?{return Err(Error::Busy);}
+        super::fixed_fence::check_idle(&root)?;
+        if super::review_discard(&journal,&owner)?!=review{return Err(Error::Uncertain);}
+        let callback_owner=owner.clone();
+        let access=std::sync::Mutex::new(access);
+        journal.require_windows_flush(move|root|{
+            let mut access=access.lock().map_err(|_|super::journal::Error::Io)?;
+            store(&mut *access,root,&callback_owner).map_err(|_|super::journal::Error::Io)?;
+            access.flush_store(root).map_err(|_|super::journal::Error::Io)?;
+            store(&mut *access,root,&callback_owner).map_err(|_|super::journal::Error::Io)
+        }).map_err(|_|Error::Uncertain)?;
+        let recovery=super::StagingRecovery::inspect(journal,owner)?;
+        if recovery.review()!=&review{return Err(Error::Uncertain);}
+        recovery.discard(token)?;
+        Ok(())
+    }
+}
+
 /// Separate recovery owner, never clears a marker on normal child exit.
 pub struct WindowsRecovery<A:Access>{journal:Journal,owner:OwnerId,access:A,review:ExternalReview}
 impl<A:Access> WindowsRecovery<A>{
