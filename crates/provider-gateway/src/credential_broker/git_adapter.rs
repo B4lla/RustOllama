@@ -358,7 +358,7 @@ pub(super) fn prepare(
         access: d.access().clone(),
         invocation,
         account: host.account.clone(),
-        deadline_ms: d.deadline_ms(),
+        deadline_ms: d.deadline_ms().min(host.valid_until_ms),
         max_result_bytes: d.access().limits.max_result_bytes,
     })
 }

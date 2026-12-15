@@ -153,6 +153,51 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         Ok(Self::assembled(service, dispatch, supervisor, registered))
     }
 
+    /// Explicit vault-backed Git read route. The durable Use intent
+    /// remains held until exact terminal publication or reconciliation.
+    pub async fn start_vault_git(
+        service: Arc<Mutex<Service<B>>>,
+        clock: &impl Clock,
+        grant: Grant,
+        peer: Node,
+        live: &Live,
+        repository: &git_adapter::Repository,
+        request: &git_adapter::Request,
+        host: &git_adapter::HostObservation,
+        mut supervisor: S,
+    ) -> Result<Self, Error>
+    where S: supervised::VaultGitSupervisor {
+        let mut authority = service.lock().await;
+        let (dispatch, now) = Self::begin(&mut authority, clock, grant, peer, live).await?;
+        let launch = authority.launch_vault_git(now, &dispatch, live, repository, request,
+            host, &mut supervisor).await;
+        let registered = Self::register(&mut authority, now, grant, launch, &supervisor).await?;
+        drop(authority);
+        Ok(Self::assembled(service, dispatch, supervisor, registered))
+    }
+
+    /// Explicit vault-backed push, never a fallback for read operations.
+    pub async fn start_vault_push(
+        service: Arc<Mutex<Service<B>>>,
+        clock: &impl Clock,
+        grant: Grant,
+        peer: Node,
+        live: &Live,
+        repository: &git_adapter::Repository,
+        plan: &git_adapter::PushPlan,
+        host: &git_adapter::PushObservation,
+        mut supervisor: S,
+    ) -> Result<Self, Error>
+    where S: supervised::VaultPushSupervisor {
+        let mut authority = service.lock().await;
+        let (dispatch, now) = Self::begin(&mut authority, clock, grant, peer, live).await?;
+        let launch = authority.launch_vault_push(now, &dispatch, live, repository, plan,
+            host, &mut supervisor).await;
+        let registered = Self::register(&mut authority, now, grant, launch, &supervisor).await?;
+        drop(authority);
+        Ok(Self::assembled(service, dispatch, supervisor, registered))
+    }
+
     /// Only the already authenticated official provider session. No API
     /// credentials or alternate provider may be substituted by a collector.
     pub async fn start_native(

@@ -1052,6 +1052,78 @@ impl DurableBroker {
         )
     }
 
+    /// Vault-backed Git CLI only. Persist BOTH journals before borrowing
+    /// any secret, then claim it exactly once using the same Dispatch.
+    /// No fallback to the ordinary local-session Git supervisor.
+    pub(crate) async fn launch_vault_git<B: OsStore>(
+        &mut self,
+        vault: &mut DurableVault<B>,
+        now: u64,
+        d: &Dispatch,
+        live: &Live,
+        repository: &super::git_adapter::Repository,
+        request: &super::git_adapter::Request,
+        host: &super::git_adapter::HostObservation,
+        slot_deadline: u64,
+        supervisor: &mut impl super::supervised::VaultGitSupervisor,
+    ) -> Result<super::supervised::Ticket, JournalError> {
+        self.same_live(&d.grant())?;
+        self.broker.revalidate(now, d, live)?;
+        let prepared = super::git_adapter::prepare(now, d, repository, request, host)
+            .map_err(|_| JournalError::Broker(Error::Denied))?;
+        if !matches!(prepared.invocation(), super::git_adapter::Invocation::Git { .. }) {
+            return Err(JournalError::Broker(Error::Denied));
+        }
+        let deadline = self.limit_flight(now, d, slot_deadline.min(prepared.deadline_ms()))?;
+        let (stop, control) = super::supervised::StopSource::pair(now, deadline);
+        let mut launched = None;
+        self.use_vault_secret_inner(vault, now, d, live, |secret| {
+            if control.stop_requested() { return Err(()); }
+            let result = supervisor.launch_with_secret(&d.grant(), &prepared, secret, control);
+            let ok = result.as_ref().is_ok_and(|handle| valid(*handle));
+            launched = Some(result);
+            if ok { Ok(()) } else { Err(()) }
+        }).await?;
+        // The vault may revalidate the live observation during its Use
+        // intent; never extend the original tighter monotonic deadline.
+        self.limit_flight(now, d, deadline)?;
+        self.register_flight(now, d, deadline, super::supervised::Expected::Git,
+            launched.ok_or(JournalError::Recovery)?, stop)
+    }
+
+    /// The vault-backed push route uses the same durable credential Use
+    /// protocol, and still accepts only the separately checked PushTerminal.
+    pub(crate) async fn launch_vault_push<B: OsStore>(
+        &mut self,
+        vault: &mut DurableVault<B>,
+        now: u64,
+        d: &Dispatch,
+        live: &Live,
+        repository: &super::git_adapter::Repository,
+        plan: &super::git_adapter::PushPlan,
+        host: &super::git_adapter::PushObservation,
+        slot_deadline: u64,
+        supervisor: &mut impl super::supervised::VaultPushSupervisor,
+    ) -> Result<super::supervised::Ticket, JournalError> {
+        self.same_live(&d.grant())?;
+        self.broker.revalidate(now, d, live)?;
+        let prepared = super::git_adapter::prepare_push(now, d, repository, plan, host)
+            .map_err(|_| JournalError::Broker(Error::Denied))?;
+        let deadline = self.limit_flight(now, d, slot_deadline.min(prepared.deadline_ms()))?;
+        let (stop, control) = super::supervised::StopSource::pair(now, deadline);
+        let mut launched = None;
+        self.use_vault_secret_inner(vault, now, d, live, |secret| {
+            if control.stop_requested() { return Err(()); }
+            let result = supervisor.launch_with_secret(&d.grant(), &prepared, secret, control);
+            let ok = result.as_ref().is_ok_and(|handle| valid(*handle));
+            launched = Some(result);
+            if ok { Ok(()) } else { Err(()) }
+        }).await?;
+        self.limit_flight(now, d, deadline)?;
+        self.register_flight(now, d, deadline, super::supervised::Expected::Push(prepared),
+            launched.ok_or(JournalError::Recovery)?, stop)
+    }
+
     pub(crate) async fn launch_connector<B: OsStore>(
         &mut self,
         vault: &mut DurableVault<B>,

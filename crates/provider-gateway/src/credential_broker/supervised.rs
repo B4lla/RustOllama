@@ -32,6 +32,31 @@ pub trait PushSupervisor {
         control: Control,
     ) -> Result<Hash, LaunchError>;
 }
+/// Vault-backed HTTPS clone/fetch. Separate from an already logged-in
+/// local Git mechanism. The borrowed secret is available only within
+/// the persisted Use intent; never pass it in argv, env, logs or IPC.
+/// The principal must own a private, scoped, one-shot delivery mechanism
+/// and include every temporary copy in physical cleanup/recovery.
+pub trait VaultGitSupervisor {
+    fn launch_with_secret(
+        &mut self,
+        grant: &Grant,
+        prepared: &git_adapter::Prepared,
+        secret: &[u8],
+        control: Control,
+    ) -> Result<Hash, LaunchError>;
+}
+/// Mutation remains a separately reviewed path with the exact push lease.
+/// No fallback to a local session, API call, or another credential.
+pub trait VaultPushSupervisor {
+    fn launch_with_secret(
+        &mut self,
+        grant: &Grant,
+        prepared: &git_adapter::PreparedPush,
+        secret: &[u8],
+        control: Control,
+    ) -> Result<Hash, LaunchError>;
+}
 pub trait ConnectorSupervisor {
     /// Secret is borrowed for local launch only. The supervisor must never
     /// place it in arguments, environment, logs, SQLite or worker messages.

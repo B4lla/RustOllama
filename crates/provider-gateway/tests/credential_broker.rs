@@ -4623,6 +4623,62 @@ mod durable_vault_tests {
         }
     }
 
+    impl c::supervised::VaultGitSupervisor for RegisteredGitFixture {
+        fn launch_with_secret(&mut self, grant: &c::Grant, prepared: &c::git_adapter::Prepared,
+            secret: &[u8], control: c::supervised::Control)
+            -> Result<c::Hash, c::supervised::LaunchError> {
+            assert_eq!(secret, b"fixture-only-secret");
+            c::supervised::GitSupervisor::launch(self, grant, prepared, control)
+        }
+    }
+
+    #[tokio::test]
+    async fn vault_git_registered_hold_closes_only_after_terminal_or_reconciliation() {
+        use c::host::{RegisteredRun, Stopper};
+        for drop_run in [false, true] {
+            let p = pool().await;
+            let anchor = AnchorFixture::default();
+            let mut h = anchored_service(&p, &anchor, Store::default()).await;
+            let (mut a, repo, req, mut host) = git_target();
+            a.job.deadline_ms = 20_000;
+            a.limits.effect_ms = 10_000;
+            let mut l = live(&a);
+            l.valid_until_ms = 20_000;
+            host.valid_until_ms = 20_000;
+            let mut s = slot(&a);
+            s.expires_ms = 20_000;
+            h.create(1, s, secret(), true).await.unwrap();
+            let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+            let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+            let shared = h.shared();
+            let registry = shared.lock().await.stop_registry();
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            let mut run = RegisteredRun::start_vault_git(
+                shared.clone(), &HostClock(3), g, a.node, &l, &repo, &req, &host,
+                RegisteredGitFixture { inner: GitLaunch::default(), signal: None, sender },
+            ).await.unwrap();
+            assert!(shared.lock().await.reconciliation_required());
+            if drop_run {
+                drop(run);
+                assert!(*receiver.borrow());
+                let mut h = shared.lock().await;
+                assert!(h.dispatch_held());
+                let plan = h.plan_registered_recovery(4).await.unwrap();
+                assert_eq!(plan.grant(), g);
+                h.reconcile_registered(5, plan, ev("recovery"), true, true, false).await.unwrap();
+                assert!(!h.reconciliation_required());
+            } else {
+                run.collect().await.unwrap();
+                let receipt = run.finish(&HostClock(5), &l, ev("done")).await.unwrap();
+                let mut h = shared.lock().await;
+                assert!(!h.reconciliation_required());
+                assert!(registry.clone().request_stop(&g).is_err());
+                assert_eq!(h.publish(6, receipt, a.node, &l).await.unwrap(),
+                    br#"{"version":1,"action":"git_fetch","status":"completed"}"#);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn registered_git_finishes_or_signals_on_drop_without_releasing_hold() {
         use c::host::{RegisteredRun, Stopper};

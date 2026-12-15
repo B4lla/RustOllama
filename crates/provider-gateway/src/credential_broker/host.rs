@@ -523,6 +523,50 @@ impl<B: OsStore> Service<B> {
         Ok(result?)
     }
 
+    /// Vault-backed Git clone/fetch with a scoped local delivery
+    /// supervisor. No generic secret-returning host API.
+    pub async fn launch_vault_git(
+        &mut self,
+        now: u64,
+        d: &Dispatch,
+        live: &Live,
+        repo: &git_adapter::Repository,
+        request: &git_adapter::Request,
+        host: &git_adapter::HostObservation,
+        supervisor: &mut impl supervised::VaultGitSupervisor,
+    ) -> Result<supervised::Ticket, Error> {
+        self.verify().await?;
+        self.admit(now, d.access())?;
+        let deadline = self.vault.current_deadline(&d.access().credential, now)
+            .ok_or(JournalError::Vault)?;
+        let result = self.broker.launch_vault_git(&mut self.vault, now, d, live,
+            repo, request, host, deadline, supervisor).await;
+        self.signal_registered_stops();
+        Ok(result?)
+    }
+
+    /// Vault-backed push. The broker still checks the exact lease,
+    /// confirmation, credential generation and remote terminal separately.
+    pub async fn launch_vault_push(
+        &mut self,
+        now: u64,
+        d: &Dispatch,
+        live: &Live,
+        repo: &git_adapter::Repository,
+        plan: &git_adapter::PushPlan,
+        host: &git_adapter::PushObservation,
+        supervisor: &mut impl supervised::VaultPushSupervisor,
+    ) -> Result<supervised::Ticket, Error> {
+        self.verify().await?;
+        self.admit(now, d.access())?;
+        let deadline = self.vault.current_deadline(&d.access().credential, now)
+            .ok_or(JournalError::Vault)?;
+        let result = self.broker.launch_vault_push(&mut self.vault, now, d, live,
+            repo, plan, host, deadline, supervisor).await;
+        self.signal_registered_stops();
+        Ok(result?)
+    }
+
     pub async fn launch_connector(
         &mut self,
         now: u64,
