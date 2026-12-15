@@ -217,11 +217,23 @@ impl ProductCredentials {
         if broker.dispatch_held() {
             return Err(Error::Denied);
         }
-        let now = SystemClock.now_ms().map_err(Error::Host)?;
-        broker
-            .set_available(now, true, true)
-            .await
-            .map_err(Error::Host)?;
+        broker.maintain_once(&SystemClock, 0).await.map_err(Error::Host)?;
+        let result = match SystemClock.now_ms() {
+            Ok(now) => broker.set_available(now, true, true).await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            let _ = broker.suspend_registered(&SystemClock).await;
+            return Err(Error::Host(error));
+        }
+        if let Err(error) = broker.maintain_once(&SystemClock, 0).await {
+            let _ = broker.suspend_registered(&SystemClock).await;
+            return Err(Error::Host(error));
+        }
+        if !broker.available() || broker.dispatch_held() {
+            let _ = broker.suspend_registered(&SystemClock).await;
+            return Err(Error::Denied);
+        }
         Ok(())
     }
     /// Explicit shutdown fence. Even an anchor failure may queue emergency
@@ -433,10 +445,8 @@ impl ProductCredentials {
             let _ = self.suspend().await;
             return Err(crate::provider_auth_launcher::Error::Denied);
         }
-        let mut login = self.launch_codex(prepared, scope, &mut journal.journal, &mut journal.anchor,
-            decoder, authority, group, terminal, clock).await?;
-        login.physical = Some(physical);
-        Ok(login)
+        self.launch_codex_checked(prepared, scope, &mut journal.journal, &mut journal.anchor,
+            decoder, authority, group, terminal, clock, Some(physical)).await
     }
 }
 /// Concrete product lifecycle operations. The supplied journal must belong
@@ -600,15 +610,37 @@ impl ProductCredentials {
         H: ai_provider_gateway::lifecycle::process::onboarding::Host,
         S: ai_provider_gateway::codex::profile_journal::AnchorStore,
     {
+        self.launch_codex_checked(prepared, scope, journal, store, decoder, authority,
+            group, terminal, clock, None).await
+    }
+
+    async fn launch_codex_checked<'a, H, S>(
+        &'a mut self,
+        prepared: ai_provider_gateway::lifecycle::process::onboarding::Prepared,
+        scope: ai_provider_gateway::Scope,
+        journal: &'a mut ai_provider_gateway::codex::profile_journal::Journal,
+        store: &'a mut S,
+        decoder: &ai_provider_gateway::codex::wire_v2::Decoder,
+        authority: &'a mut H,
+        group: ai_provider_gateway::lifecycle::process::cgroup::Group,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+        clock: impl FnMut() -> u64,
+        physical: Option<codex_physical::PhysicalBoundary>,
+    ) -> Result<ProductCodexLogin<'a, H, S>, crate::provider_auth_launcher::Error>
+    where
+        H: ai_provider_gateway::lifecycle::process::onboarding::Host,
+        S: ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
         use crate::provider_auth_launcher::{Error as LaunchError, HostedLogin};
         let (instance, broker) = self.ready_parts().map_err(|_| LaunchError::Denied)?;
         broker.maintain_once(&SystemClock, 0).await.map_err(LaunchError::Broker)?;
         let result = HostedLogin::launch_product(
             instance.as_ref(), prepared, scope, journal, store, decoder,
             authority, broker, group, terminal, clock,
+            || physical.as_ref().is_none_or(|b| b.check().is_ok()),
         ).await;
         match result {
-            Ok(hosted) => Ok(ProductCodexLogin { hosted, broker, physical: None }),
+            Ok(hosted) => Ok(ProductCodexLogin { hosted, broker, physical }),
             Err(error) => {
                 // A failed launch may have changed native state. Fence the
                 // broker and retain the original failure, never auto-retry.
@@ -642,14 +674,21 @@ where
         clock: impl FnMut() -> u64,
     ) -> Result<crate::provider_auth_launcher::DriveOutcome, crate::provider_auth_launcher::Error> {
         use crate::provider_auth_launcher::Error as LaunchError;
+        // A failed boundary closes admission, but the retained login must
+        // still be able to receive independently reviewed Cancel/Abort.
         if self.physical.as_ref().is_some_and(|b| b.check().is_err()) {
             let _ = self.broker.suspend_registered(&SystemClock).await;
-            return Err(LaunchError::Denied);
         }
-        let result = self.hosted.drive_product(terminal, self.broker, registry, max_ticks, clock).await;
+        let physical = &self.physical;
+        let result = self.hosted.drive_product(terminal, self.broker, registry, max_ticks, clock,
+            || physical.as_ref().is_none_or(|b| b.check().is_ok())).await;
         if self.physical.as_ref().is_some_and(|b| b.check().is_err()) {
             let _ = self.broker.suspend_registered(&SystemClock).await;
-            return result.and(Err(LaunchError::Denied));
+            return match result {
+                Ok(crate::provider_auth_launcher::DriveOutcome::Aborted) => Ok(crate::provider_auth_launcher::DriveOutcome::Aborted),
+                Ok(_) => Err(LaunchError::Denied),
+                Err(error) => Err(error),
+            };
         }
         result
     }
