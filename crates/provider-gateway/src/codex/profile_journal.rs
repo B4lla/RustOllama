@@ -1549,6 +1549,28 @@ impl Journal {
         }
         Ok(key)
     }
+    /// Metadata-only review for selection in the canonical daemon. No
+    /// admission, reservation, process launch or provider request.
+    pub fn review_idle_selection(
+        &self,
+        store: &mut impl AnchorStore,
+        now: u64,
+        review: &SelectionReview,
+    ) -> Result<(), Error> {
+        self.require_published(store)?;
+        let key = self.check_selection(now, review)?;
+        let p = self.state.profiles.get(&key).ok_or(Error::State)?;
+        if p.status != Status::Ready
+            || p.hold.is_some()
+            || self.state.scoped.contains_key(&key)
+            || self.state.parked.contains_key(&key)
+            || self.state.retained_active.contains_key(&key)
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
     /// Switch the current Codex conversation to a different explicit
     /// account, without copying any old native state or messages.
     /// Stage Book first, then append+publish; never expose the new segment
