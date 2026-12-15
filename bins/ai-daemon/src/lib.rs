@@ -20,3 +20,6 @@ pub mod connector_installation;
 
 #[cfg(feature = "marketplace-custody-lab")]
 pub mod connector_custody;
+
+#[cfg(feature = "marketplace-mcp-lab")]
+pub mod connector_lifecycle;
