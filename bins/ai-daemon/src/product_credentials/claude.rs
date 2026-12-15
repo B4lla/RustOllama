@@ -24,6 +24,7 @@ pub struct ProductClaude<L:AtomicLauncher,V:Painter,A:authorization::Authority,U
     host:Hosted<L,V,A,U>,
     revocation:Revoker<U>,
     ended:bool,
+    feed_issued:bool,
 }
 #[derive(Debug)]
 pub struct ClaudeEnd{
@@ -48,10 +49,20 @@ impl SharedProductCredentials{
     )->Result<ProductClaude<L,V,A,U>,pinned::HostedOpenError<Registered<L,V,A,U>,Revoker<U>>>{
         let (host,revocation)=self.open_claude(request,account,session,clock,launcher,painter,
             authority,observer,ui,revision).await?;
-        Ok(ProductClaude{host,revocation,ended:false})
+        Ok(ProductClaude{host,revocation,ended:false,feed_issued:false})
     }
 }
 impl<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi> ProductClaude<L,V,A,U>{
+    /// Issue one local observation publisher/receiver pair for this exact
+    /// registered owner before the foreground loop starts. The trusted
+    /// native reviewer retains the publisher; supervise consumes the feed.
+    /// No account transfer, automated native read or external IPC.
+    pub fn review_feed(&mut self)->Result<(claude_observations::ReviewPublisher,claude_observations::ReviewFeed),claude_runtime::Error>{
+        if self.ended||self.feed_issued{return Err(claude_runtime::Error::Denied);}
+        let pair=self.host.review_feed()?;
+        self.feed_issued=true;
+        Ok(pair)
+    }
     /// Do not hold the broker mutex across the native terminal, observation
     /// or input lifetime. The registered service itself rechecks the exact
     /// F01/F18 account/session on each tick and physical gesture.
