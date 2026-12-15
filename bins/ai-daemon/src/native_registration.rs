@@ -624,6 +624,7 @@ mod tests {
         };
         let registry = Registry::initialize(&db).await?;
         assert!(Registry::initialize(&db).await.is_err());
+        assert!(registry.ensure_fresh(&key).is_ok());
         let path = registry.path(&key)?;
         let r = Record {
             version: 1,
@@ -653,6 +654,7 @@ mod tests {
         drop(registry);
         let reopened = Registry::open(&db).await?;
         assert!(reopened.read(&key)? == r);
+        assert!(reopened.ensure_fresh(&key).is_err());
         let mut changed = bytes.clone();
         changed.push(b' ');
         io(fs::write(&path, &changed))?;
@@ -665,6 +667,9 @@ mod tests {
         io(fs::rename(&path, &alias))?;
         io(symlink(&alias, &path))?;
         assert!(reopened.read(&key).is_err());
+        assert!(reopened.ensure_fresh(&key).is_err());
+        io(fs::remove_file(&alias))?;
+        assert!(reopened.ensure_fresh(&key).is_err());
         drop(reopened);
         db.close().await;
         Ok(())
