@@ -103,6 +103,14 @@ impl<H:driver::Host> driver::Host for Host<'_,H>{
     fn prepare_launch(&mut self,start:&Start,now:u64)->Result<driver::Launch,driver::Error>{self.inner.prepare_launch(start,now)}
     fn thread_plan(&mut self,lease:&Lease,segment:&Segment,connection:&codex::ConnectionId,now:u64)
         ->Result<driver::ThreadPlan,driver::Error>{self.inner.thread_plan(lease,segment,connection,now)}
+    fn thread_plan_resume(&mut self,lease:&Lease,segment:&Segment,connection:&codex::ConnectionId,
+        expected:&NativeLink,raw:&str,now:u64)->Result<driver::ThreadPlan,driver::Error>{
+        self.inner.thread_plan_resume(lease,segment,connection,expected,raw,now)
+    }
+    fn review_resumed_history(&mut self,segment:&Segment,lease:&Lease,expected:&NativeLink,
+        observed:&wire_v2::history::Snapshot,now:u64)->Result<(),driver::Error>{
+        self.inner.review_resumed_history(segment,lease,expected,observed,now)
+    }
     fn native_link(&mut self,segment:&Segment,lease:&Lease,native:&codex::NativeThreadRef,evidence:&EvidenceId,now:u64)
         ->Result<NativeLink,driver::Error>{self.inner.native_link(segment,lease,native,evidence,now)}
     fn persist_event(&mut self,evidence:EvidenceId)->Result<(),WireError>{self.inner.persist_event(evidence)}

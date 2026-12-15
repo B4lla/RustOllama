@@ -127,6 +127,30 @@ pub trait Host: startup::Host {
     fn prepare_launch(&mut self, start: &Start, now: u64) -> Result<Launch, Error>;
     fn thread_plan(&mut self, lease: &Lease, segment: &Segment,
         connection: &codex::ConnectionId, now: u64) -> Result<ThreadPlan, Error>;
+    /// On the anchored resume path the driver supplies the exact private
+    /// reference from the previous checkpoint, rather than expecting the
+    /// UI/host to reconstruct it. Keep the existing plan review and do
+    /// not overwrite a conflicting independently reviewed reference.
+    fn thread_plan_resume(&mut self,lease:&Lease,segment:&Segment,connection:&codex::ConnectionId,
+        expected:&NativeLink,raw:&str,now:u64)->Result<ThreadPlan,Error>{
+        let mut plan=self.thread_plan(lease,segment,connection,now)?;
+        if !plan.review.history_verified||!plan.review.configuration_verified
+            ||!plan.review.ordinary_subscription_verified{return Err(Error::Review);}
+        if let Some((id,wire))=&plan.review.resume{
+            if id!=&expected.protocol||wire!=raw{return Err(Error::Review);}
+        }else{
+            plan.review.resume=Some((expected.protocol.clone(),raw.to_owned()));
+        }
+        Ok(plan)
+    }
+    /// Review the actual bounded provider history against the previous
+    /// checkpoint, not merely the fact that the pager reached its end.
+    /// Must compare authoritative history and ownership; never infer
+    /// a match from the presence of a snapshot.
+    fn review_resumed_history(&mut self,_segment:&Segment,_lease:&Lease,_expected:&NativeLink,
+        _observed:&wire_v2::history::Snapshot,_now:u64)->Result<(),Error>{
+        Err(Error::Review)
+    }
     fn native_link(&mut self, segment: &Segment, lease: &Lease,
         native: &codex::NativeThreadRef, evidence: &EvidenceId, now: u64)
         -> Result<NativeLink, Error>;
@@ -224,15 +248,22 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
     decoder: &mut wire_v2::Decoder, clock: &impl Clock, connection: &codex::ConnectionId,
     resumed: bool, text: &str, timeout: u64, physical: &mut session_monitor::Driver,
     profile: &mut PhysicalProfile, workspace:&std::path::Path,
-    saved_wire:Option<&str>,
+    saved_wire:Option<&str>,existing_link:Option<&NativeLink>,
 ) -> Result<Report, Error> {
     physical.check(clock.now_ms()?)?;
     profile.check_live(clock.now_ms()?)?;
-    let plan = host.thread_plan(active.lease(), active.segment(), connection, clock.now_ms()?)?;
-    // The host may not substitute a different raw thread in a resume RPC.
-    // The persisted raw reference was read before acquiring the run hold.
-    if saved_wire.is_some_and(|raw|plan.review.resume.as_ref().is_none_or(|(_,wire)|wire!=raw)){
-        return Err(Error::Review);
+    let now=clock.now_ms()?;
+    let plan=match (existing_link,saved_wire){
+        (Some(link),Some(raw))=>host.thread_plan_resume(active.lease(),active.segment(),connection,link,raw,now)?,
+        (_,None)=>host.thread_plan(active.lease(),active.segment(),connection,now)?,
+        (None,Some(_))=>return Err(Error::Review),
+    };
+    // This check is mandatory even if a host overrides the default.
+    match (existing_link,plan.review.resume.as_ref()){
+        (Some(link),Some((id,raw))) if id==&link.protocol
+            &&saved_wire.is_none_or(|saved|saved==raw)=>{},
+        (None,None)=>{},
+        _=>return Err(Error::Review),
     }
     profile.check_thread_plan(&plan.review)?;
     // Match the exact working directory used for the gated child. A
@@ -271,6 +302,11 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
             wait_pending(active, host, decoder, clock, timeout).await?;
         }
         if !active.history_ready() { return Err(Error::Review); }
+        let history=active.history().ok_or(Error::Review)?;
+        let expected=existing_link.ok_or(Error::Review)?;
+        host.review_resumed_history(active.segment(),active.lease(),expected,history,clock.now_ms()?)?;
+        physical.check(clock.now_ms()?)?;
+        profile.check_live(clock.now_ms()?)?;
     }
 
     if host.wants_quota() && active.segment().thread.binding().capabilities().rate_windows==ai_domain::Support::Supported {
@@ -350,7 +386,8 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
     }
     let account: AccountSnapshot = request.selection.snapshot.clone();
     let negotiated = request.negotiated.clone();
-    let resume_native = request.existing_link.as_ref().map(|l| l.protocol.clone());
+    let resume_link=request.existing_link.clone();
+    let resume_native = resume_link.as_ref().map(|l| l.protocol.clone());
     let resumed = resume_native.is_some();
     let saved_wire=if let Some(link)=&request.existing_link{
         let head=journal.require_published(store).map_err(|_|Error::Recovery)?;
@@ -419,7 +456,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         .map_err(|rejected| Error::Managed(rejected.error))?;
     if request.capture_response { active.enable_chat_capture()?; }
     let report = match drive_active(&mut active, host, decoder, clock, &request.connection,
-        resumed, &text, request.timeout_ms, &mut physical, &mut physical_profile,&workspace,saved_wire.as_deref()).await {
+        resumed, &text, request.timeout_ms, &mut physical, &mut physical_profile,&workspace,saved_wire.as_deref(),resume_link.as_ref()).await {
         Ok(report) => report,
         Err(error) => {
             let _ = active.stop(|| stamp(clock), |s, d, n| host.review_exit(s, d, n)).await;

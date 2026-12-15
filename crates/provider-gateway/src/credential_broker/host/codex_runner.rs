@@ -231,6 +231,20 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
             return Err(error);
         }
     };
-    let receipt = registered.finish_native(clock, &live, &proof, intent.completion_evidence).await?;
+    let receipt=match registered.finish_native(clock,&live,&proof,intent.completion_evidence).await{
+        Ok(receipt)=>receipt,
+        Err(error)=>{
+            // finish_native consumes the registration. Do not retry
+            // completion or publish F01 output after an ambiguous error.
+            // Recheck the broker and leave the exact grant interrupted
+            // (or the service fail-closed if it cannot prove the state).
+            let mut authority=service.lock().await;
+            match clock.now_ms(){
+                Ok(now)=>{if authority.interrupt(now,&grant).await.is_err(){authority.fail_closed();}}
+                Err(_)=>authority.fail_closed(),
+            }
+            return Err(error.into());
+        }
+    };
     Ok(Completed { report, receipt })
 }
