@@ -359,13 +359,29 @@ impl Instance {
     )->Result<()>{
         if previous==run||native.is_empty(){return Err(StoreError::ProviderTransition);}
         self.create_codex_model_run(uid,scope,run,correlation,account,revision,capability_hash,
-            expires_ms,Some((previous,native)),clock).await
+            expires_ms,Some((previous,native,None)),clock).await
+    }
+    /// Reuse the normal transactional successor admission after an exact
+    /// completed maintenance receipt. A caller must independently verify
+    /// the retained or restored physical checkpoint and segment generation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_post_compaction_codex_model_run(
+        &self,uid:u32,scope:&crate::BrowserSessionScope,previous:&RunId,native:&str,
+        checkpoint:[u8;32],generation:u64,run:&RunId,correlation:&CorrelationId,
+        account:&crate::ProviderAccountKey,revision:u64,capability_hash:[u8;32],
+        expires_ms:u64,clock:impl FnMut()->Result<u64>,
+    )->Result<()>{
+        if previous==run||native.is_empty()||checkpoint==[0;32]||generation==0{
+            return Err(StoreError::ProviderTransition);
+        }
+        self.create_codex_model_run(uid,scope,run,correlation,account,revision,capability_hash,
+            expires_ms,Some((previous,native,Some((checkpoint,generation)))),clock).await
     }
     #[allow(clippy::too_many_arguments)]
     async fn create_codex_model_run(
         &self,uid:u32,scope:&crate::BrowserSessionScope,run:&RunId,correlation:&CorrelationId,
         account:&crate::ProviderAccountKey,revision:u64,capability_hash:[u8;32],expires_ms:u64,
-        successor:Option<(&RunId,&str)>,mut clock:impl FnMut()->Result<u64>,
+        successor:Option<(&RunId,&str,Option<([u8;32],u64)>)>,mut clock:impl FnMut()->Result<u64>,
     )->Result<()>{
         if account.epoch!=1||revision==0||capability_hash==[0;32]{return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;
@@ -377,11 +393,13 @@ impl Instance {
         }
         let now=guarded_clock_in_tx(&mut tx,&mut clock).await?;
         if now>=expires_ms{return Err(StoreError::ProviderTransition);}
-        let slot:i64=if let Some((previous,native))=successor{
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_session_binding p JOIN run_session b USING(owner_id,session_id) JOIN run r ON r.owner_id=b.owner_id AND r.run_id=b.run_id JOIN provider_turn_binding t ON t.owner_id=b.owner_id AND t.session_id=b.session_id AND t.run_id=b.run_id WHERE p.owner_id=?1 AND p.session_id=?2 AND p.account_id=?3 AND p.epoch=?4 AND p.capability_revision=?5 AND p.thread_ref=?6 AND b.run_id=?7 AND r.state='completed' AND r.created_ms<?8 AND r.last_ms<=?8 AND NOT EXISTS(SELECT 1 FROM run_session x JOIN run y USING(owner_id,run_id) WHERE x.owner_id=b.owner_id AND x.session_id=b.session_id AND x.run_id<>b.run_id AND (y.state NOT IN ('completed','failed','cancelled','interrupted') OR y.created_ms>=r.created_ms)))")
+        let slot:i64=if let Some((previous,native,compaction))=successor{
+            let checkpoint=compaction.as_ref().map(|(hash,_)|hash.as_slice());
+            let generation=compaction.map(|(_,g)|integer(g)).transpose()?;
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_session_binding p JOIN run_session b USING(owner_id,session_id) JOIN run r ON r.owner_id=b.owner_id AND r.run_id=b.run_id WHERE p.owner_id=?1 AND p.session_id=?2 AND p.account_id=?3 AND p.epoch=?4 AND p.capability_revision=?5 AND p.thread_ref=?6 AND b.run_id=?7 AND r.state='completed' AND r.created_ms<?8 AND r.last_ms<=?8 AND ((?9 IS NULL AND ?10 IS NULL AND EXISTS(SELECT 1 FROM provider_turn_binding t WHERE t.owner_id=b.owner_id AND t.session_id=b.session_id AND t.run_id=b.run_id)) OR (?9 IS NOT NULL AND ?10 IS NOT NULL AND EXISTS(SELECT 1 FROM provider_compaction_receipt c WHERE c.owner_id=b.owner_id AND c.session_id=b.session_id AND c.run_id=b.run_id AND c.terminal_seq=r.last_seq AND c.checkpoint_after=?9 AND c.runtime_generation=?10 AND c.observed_ms<=?8) AND NOT EXISTS(SELECT 1 FROM provider_turn_binding t WHERE t.owner_id=b.owner_id AND t.run_id=b.run_id))) AND NOT EXISTS(SELECT 1 FROM run_session x JOIN run y USING(owner_id,run_id) WHERE x.owner_id=b.owner_id AND x.session_id=b.session_id AND x.run_id<>b.run_id AND (y.state NOT IN ('completed','failed','cancelled','interrupted') OR y.created_ms>=r.created_ms)))")
                 .bind(&owner).bind(scope.session.as_str()).bind(&account.id).bind(integer(account.epoch)?)
                 .bind(integer(revision)?).bind(native).bind(previous.as_str()).bind(integer(now)?)
-                .fetch_one(&mut *tx).await?
+                .bind(checkpoint).bind(generation).fetch_one(&mut *tx).await?
         }else{
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation_session s WHERE s.owner_id=?1 AND s.session_id=?2 AND NOT EXISTS(SELECT 1 FROM provider_session_binding p WHERE p.owner_id=s.owner_id AND p.session_id=s.session_id) AND NOT EXISTS(SELECT 1 FROM run_session b WHERE b.owner_id=s.owner_id AND b.session_id=s.session_id))")
                 .bind(&owner).bind(scope.session.as_str()).fetch_one(&mut *tx).await?
