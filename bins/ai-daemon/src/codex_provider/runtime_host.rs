@@ -933,6 +933,79 @@ impl<'a> HostedRuntime<'a> {
         self.history=history;self.published_terminal=false;self.reconcile=false;
         Ok(())
     }
+
+    /// One bounded retained-plan observation, never a provider turn poll.
+    #[cfg(feature="canonical-provider-host")]
+    async fn observe_maintenance<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
+        clock:&mut impl FnMut()->u64,
+    )->Result<(),HostError>{
+        if self.closed||self.reconcile||!self.published_terminal||self.mode()!=Mode::Maintenance
+            ||self.worker!=Some(run.worker())||self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        let result=async{
+            self.maintenance().ok_or(Error::Binding)?.revalidate(db,run,decoder,&mut *clock).await?;
+            self.serve_history_once(db,&mut *clock).await?;
+            self.maintenance().ok_or(Error::Binding)?.revalidate(db,run,decoder,&mut *clock).await?;
+            self.serve_one(20,&mut *clock).await?;
+            Ok::<(),HostError>(())
+        }.await;
+        if result.is_err(){self.seal();}
+        result
+    }
+    /// Review and consume a retained maintenance intent through the real
+    /// local terminal. Keep broker checks and withdrawal live during review.
+    /// No client-provided approval and no implicit compaction on a tick.
+    #[cfg(feature="canonical-provider-host")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_maintenance_terminal_guarded<
+        A:Authority+pg::lifecycle::process::compact::Host,S:AnchorStore,
+    >(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
+        compact_gate:&mut pg::compaction::Gate,access:pg::lifecycle::AccessReview,
+        resume:pg::lifecycle::sessions::ResumeReview,expected_sequence:u64,timeout_ms:u64,
+        terminal:&mut crate::provider_auth_launcher::Terminal,mut clock:impl FnMut()->u64,
+        mut gate:impl std::ops::AsyncFnMut()->Result<(),HostError>,
+        review:impl FnOnce(&pg::lifecycle::process::reuse::Retention,&pg::lifecycle::Lease)
+            ->Result<(pg::lifecycle::process::reuse::Review,pg::compaction::Live,pg::compaction::Review),pg::lifecycle::process::Error>,
+    )->Result<Option<CompactResult>,HostError>{
+        if let Err(e)=gate().await{self.seal();return Err(e);}
+        self.observe_maintenance(db,run,decoder,&mut clock).await?;
+        let Some(intent)=self.maintenance().and_then(|e|e.pending().cloned()) else{return Ok(None);};
+        let now=clock();
+        let (description,digest)=self.maintenance().ok_or(Error::Binding)?.local_review(&intent,now)?;
+        let remaining=intent.expires_ms().checked_sub(now).ok_or(Error::Binding)?;
+        if remaining==0{return Err(Error::Binding.into());}
+        let challenge=terminal.challenge(&description,Duration::from_millis(remaining.min(15_000)));
+        tokio::pin!(challenge);
+        let mut timer=tokio::time::interval(Duration::from_millis(20));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let approved=loop{
+            if clock()>=intent.expires_ms()||self.maintenance().and_then(|e|e.pending())!=Some(&intent){break false;}
+            tokio::select!{
+                biased;
+                result=&mut challenge=>break result.unwrap_or(false),
+                _=timer.tick()=>{
+                    if let Err(e)=gate().await{self.seal();return Err(e);}
+                    self.observe_maintenance(db,run,decoder,&mut clock).await?;
+                }
+            }
+        };
+        if !approved||clock()>=intent.expires_ms()||self.maintenance().and_then(|e|e.pending())!=Some(&intent){
+            if let Some(e)=self.maintenance(){e.reject(&intent)?;}
+            return Ok(None);
+        }
+        if let Err(e)=gate().await{self.seal();return Err(e);}
+        self.observe_maintenance(db,run,decoder,&mut clock).await?;
+        if let Err(e)=gate().await{self.seal();return Err(e);}
+        if self.maintenance().and_then(|e|e.pending())!=Some(&intent){return Ok(None);}
+        let (_,fresh)=self.maintenance().ok_or(Error::Binding)?.local_review(&intent,clock())?;
+        if fresh!=digest{self.seal();return Err(Error::Binding.into());}
+        let mut approval=MaintenanceApproval(Some(intent.clone()));
+        self.complete_maintenance(db,&intent,&mut approval,run,compact_gate,access,resume,
+            decoder,expected_sequence,timeout_ms,clock,review).await.map(Some)
+    }
     /// Execute the retained maintenance intent and publish its distinct
     /// canonical terminal. No fake chat turn or token receipt is written.
     #[allow(clippy::too_many_arguments)]
@@ -1200,6 +1273,17 @@ impl<'a> HostedRuntime<'a> {
             Ok(Err(e)) => Err(e.into()),
             Err(_) => Ok(false),
         }
+    }
+}
+
+#[cfg(feature="canonical-provider-host")]
+struct MaintenanceApproval(Option<maintenance::Intent>);
+#[cfg(feature="canonical-provider-host")]
+impl maintenance::Confirmation for MaintenanceApproval{
+    fn confirm(&mut self,intent:&maintenance::Intent,preview:&CompactPreview,now:u64)->bool{
+        self.0.take().as_ref()==Some(intent)&&now<intent.expires_ms()
+            &&now<preview.expires_ms&&preview.session==intent.session().as_str()
+            &&preview.maintenance_run==intent.maintenance_run().as_str()
     }
 }
 /// Attachment driver result. A ticket is only a native request receipt,
