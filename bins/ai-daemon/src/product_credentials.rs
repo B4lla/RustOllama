@@ -140,6 +140,11 @@ impl ProductCredentials {
             .await
             .map_err(Error::Store)
     }
+    /// One latest epoch per account, including revoked latest epochs.
+    pub async fn current_accounts(&self, after: Option<&str>, limit: u32) -> Result<ProviderAccountPage, Error> {
+        let uid = linux::local_uid().map_err(|_| Error::Denied)?;
+        self.instance.list_current_provider_accounts(uid, None, after, limit).await.map_err(Error::Store)
+    }
     /// Exact historical account lookup under the original local owner.
     pub async fn account(
         &self,
@@ -1064,7 +1069,7 @@ fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed
 /// Explicit daemon entrypoint. Startup commands change startup journals.
 /// Serve retains the same lease and exposes only read-only metadata.
 /// Never accept credentials or provider secrets here.
-pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials registry-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-check <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  ai-daemon product-credentials claude-external-preview <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <account> <executable> <workspace> <open|resume>\n  ai-daemon product-credentials claude-external-run <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <account> <executable> <workspace> <open|resume> <sha256>\n  ai-daemon product-credentials claude-external-review <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials claude-external-release <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <review-token>\n  Claude external commands are local human-only, unmanaged official CLI use. No provider routing, prompt capture, account registration or automatic release.\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
+pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials registry-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-check <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  ai-daemon product-credentials current-accounts <dir> [<after-id>]\n  ai-daemon product-credentials claude-external-preview <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <account> <executable> <workspace> <open|resume>\n  ai-daemon product-credentials claude-external-run <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <account> <executable> <workspace> <open|resume> <sha256>\n  ai-daemon product-credentials claude-external-review <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials claude-external-release <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <review-token>\n  Claude external commands are local human-only, unmanaged official CLI use. No provider routing, prompt capture, account registration or automatic release.\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupAction {
     Reopen,
@@ -1141,7 +1146,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     }
     if args
         .get(1)
-        .is_some_and(|a| a == "status" || a == "accounts" || a == "account")
+        .is_some_and(|a| a == "status" || a == "accounts" || a == "account" || a == "current-accounts")
     {
         return inventory_cli(args).await;
     }
@@ -1441,6 +1446,12 @@ async fn inventory_reply(
             reply.more = page.next.is_some();
             reply.accounts = page.records.into_iter().map(wire_account).collect();
         }
+        Ok(wire::Operation::CurrentAccounts) => {
+            let cursor = (!request.after_id.is_empty()).then_some(request.after_id.as_str());
+            let Ok(page) = owner.current_accounts(cursor, wire::PAGE_LIMIT).await else { return reply; };
+            reply.more = page.next.is_some();
+            reply.accounts = page.records.into_iter().map(wire_account).collect();
+        }
         Ok(wire::Operation::Account) => {
             let key = ProviderAccountKey { id: request.after_id, epoch: request.after_epoch };
             let Ok(account) = owner.account(&key).await else { return reply; };
@@ -1548,6 +1559,9 @@ async fn inventory_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Err
     let (dir, operation, after_id, after_epoch) = match args {
         [_, cmd, dir] if cmd == "status" => (dir, wire::Operation::Status, String::new(), 0),
         [_, cmd, dir] if cmd == "accounts" => (dir, wire::Operation::Accounts, String::new(), 0),
+        [_, cmd, dir] if cmd == "current-accounts" => (dir, wire::Operation::CurrentAccounts, String::new(), 0),
+        [_, cmd, dir, id] if cmd == "current-accounts" => (dir, wire::Operation::CurrentAccounts,
+            id.to_str().ok_or_else(cli_error)?.to_owned(), 0),
         [_, cmd, dir, id, epoch] if cmd == "accounts" || cmd == "account" => (
             dir,
             if cmd == "account" { wire::Operation::Account } else { wire::Operation::Accounts },
@@ -1574,7 +1588,7 @@ async fn inventory_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Err
     if state == wire::State::Unavailable {
         return Err(cli_error());
     }
-    println!("credential_state={state:?} authentication_enabled=false");
+    println!("credential_state={state:?} broker_ready={} provider_login_verified=false", state == wire::State::Ready);
     if operation == wire::Operation::Account {
         println!("account_found={}", !reply.accounts.is_empty());
     }
@@ -1593,7 +1607,8 @@ async fn inventory_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Err
     }
     if reply.more {
         let last = reply.accounts.last().ok_or_else(cli_error)?;
-        println!("next_account={} next_epoch={}", last.id, last.epoch);
+        if operation == wire::Operation::CurrentAccounts { println!("next_account={}", last.id); }
+        else { println!("next_account={} next_epoch={}", last.id, last.epoch); }
     }
     Ok(true)
 }
