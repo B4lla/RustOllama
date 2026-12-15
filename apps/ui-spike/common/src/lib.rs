@@ -606,10 +606,16 @@ impl Model {
     }
     pub fn git_capture_active(&self) -> bool { self.display.panel == Panel::Changes && self.git_capture.active() }
     pub fn git_capture_controls(&self) -> Vec<ControlSpec> {
-        if self.display.panel == Panel::Changes { self.git_capture.controls() } else { Vec::new() }
+        if self.display.panel != Panel::Changes{return Vec::new();}
+        let mut controls=self.git_capture.controls();
+        if !self.workspace_view.can_change_worktree(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-branch-confirm"){c.action=None;}}}
+        controls
     }
     pub fn git_capture_summary(&self) -> Vec<String> {
-        if self.git_capture_active() { self.git_capture.summary(self.locale()) } else { Vec::new() }
+        if !self.git_capture_active(){return Vec::new();}
+        let mut rows=self.git_capture.summary(self.locale());
+        if !self.workspace_view.can_change_worktree(){rows.push(self.locale().text(Text::GitBranchEditorBlocked).into());}
+        rows
     }
     pub fn git_capture_ready(&self) -> bool { self.git_capture.ready() }
     pub fn take_git_capture(&mut self) -> Option<GitCaptureRequest> { self.git_capture.take() }
@@ -737,7 +743,9 @@ impl Model {
             Action::GitCapture { revision, command } => {
                 if self.display.panel != Panel::Changes { return false; }
                 let locale = self.locale();
+                if matches!(command,GitCaptureCommand::PrepareSwitch|GitCaptureCommand::ConfirmSwitch)&&!self.workspace_view.can_change_worktree(){return false;}
                 if !self.git_capture.apply(revision, command, locale) { return false; }
+                if command==GitCaptureCommand::ConfirmSwitch{self.workspace_view.leave();}
                 if command == GitCaptureCommand::Close { self.update_display(Panel::Changes, 0, true); }
                 return true;
             }
