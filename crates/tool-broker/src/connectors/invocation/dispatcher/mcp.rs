@@ -158,3 +158,75 @@ impl<S: SdkSession> Transport for McpTransport<S> {
         if !self.closed { let _ = self.fail(fingerprint); }
     }
 }
+
+
+/// Explicit local review input, not a deserialized server authorization.
+pub struct ReviewedToolSpec {
+    pub name: String,
+    pub description: String,
+    pub action: crate::Action,
+    pub input_schema: String,
+    pub output_schema: Option<String>,
+    pub consumer_fields: Vec<FieldRule>,
+}
+
+/// One reviewed discovery snapshot tied to the exact negotiated session and
+/// manifest. Input schema bytes are shared with F10 without normalization.
+pub struct ReviewedCatalog {
+    session: Session,
+    descriptors: Vec<crate::toolset::ToolDescriptor>,
+    inputs: BTreeMap<ToolKey, String>,
+    tools: Vec<Tool>,
+}
+impl ReviewedCatalog {
+    pub fn new(session: Session, manifest: &crate::connectors::Manifest,
+        specs: Vec<ReviewedToolSpec>) -> Result<Self, Error> {
+        if session.incarnation == [0;32] || !valid_part(&session.protocol_revision)
+            || !valid_part(&manifest.connector) || !valid_part(&manifest.version)
+            || !valid_part(&session.binding.key.account)
+            || manifest.connector != session.binding.key.connector
+            || manifest.manifest_sha256 == [0;32]
+            || manifest.manifest_sha256 != session.binding.manifest_sha256
+            || session.binding.target_sha256 == [0;32] || session.binding.policy_revision == 0 {
+            return Err(Error::Invalid);
+        }
+        if specs.len() > MAX_TOOLS { return Err(Error::Limit); }
+        let mut descriptors = Vec::new();
+        let mut inputs = BTreeMap::new();
+        let mut tools = Vec::new();
+        let mut bytes = 0usize;
+        for spec in specs {
+            if !valid_part(&spec.name) || spec.description.trim().is_empty()
+                || spec.description.len() > 512 || spec.description.chars().any(char::is_control) {
+                return Err(Error::Invalid);
+            }
+            bytes = bytes.checked_add(spec.input_schema.len()).and_then(|n|
+                n.checked_add(spec.output_schema.as_ref().map_or(0, String::len)))
+                .ok_or(Error::Limit)?;
+            if bytes > 2 * 1024 * 1024 { return Err(Error::Limit); }
+            let input = crate::schema::Schema::parse(&spec.input_schema).map_err(|_| Error::Invalid)?;
+            let output = spec.output_schema.as_deref().map(crate::schema::Schema::parse)
+                .transpose().map_err(|_| Error::Invalid)?;
+            output::validate_fields(&spec.consumer_fields, output.is_some()).map_err(|_| Error::Invalid)?;
+            let key = ToolKey { connector: manifest.connector.clone(),
+                account: session.binding.key.account.clone(), name: spec.name,
+                version: manifest.version.clone() };
+            if inputs.insert(key.clone(), spec.input_schema).is_some() { return Err(Error::Invalid); }
+            let digest = input.sha256();
+            descriptors.push(crate::toolset::ToolDescriptor { key: key.clone(),
+                description: spec.description, schema_sha256: digest, action: spec.action });
+            tools.push(Tool { key, schema_sha256: digest, output_schema: spec.output_schema,
+                consumer_fields: spec.consumer_fields });
+        }
+        Ok(Self { session, descriptors, inputs, tools })
+    }
+    pub fn session(&self) -> &Session { &self.session }
+    pub fn descriptors(&self) -> &[crate::toolset::ToolDescriptor] { &self.descriptors }
+    /// Host must still filter grants and use a registry handle to expose bytes.
+    pub fn input_schema(&self, key: &ToolKey) -> Option<&str> {
+        self.inputs.get(key).map(String::as_str)
+    }
+    pub fn transport<S: SdkSession>(&self, sdk: S) -> Result<McpTransport<S>, Error> {
+        McpTransport::new(sdk, self.session.clone(), self.tools.clone())
+    }
+}

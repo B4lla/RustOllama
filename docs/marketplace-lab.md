@@ -31,3 +31,13 @@ cargo clippy --locked -p ai-tool-broker --all-targets -- -D warnings
 ```
 
 Endurecimiento: incarnaciones locales monotónicas de ToolRegistry y Gate, ligadas a handles/snapshots/fingerprint (no durables), rechazo de reconstrucciones con misma revisión; preview exacto de binding/descriptor/args antes de aprobación; TTL limitado también por catálogo. Tres pruebas adicionales escritas, no ejecutadas. El host debe impedir múltiples gates para una misma ejecución real y persistir la identidad antes de dispatch; no hay garantía de exclusión ni anti-replay tras reinicio.
+
+
+## Puente de marketplace, F10 y catálogo MCP revisado
+
+- `marketplace_snapshot`: vista del host por conversación, revisión CAS, manifiestos, cuentas, salud y selección de herramientas; sin credenciales ni endpoints. Las herramientas de cuentas caducadas se ocultan.
+- `install_at_revision`, `uninstall_at_revision`, `disconnect_at_revision` y `select_at_revision`: rechazan cambios de una vista obsoleta; no sustituyen autenticación ni aprobación.
+- `sync_registry`: reconstruye F10 únicamente con herramientas seleccionadas y no denegadas por la política del dispatcher, con caducidad mínima del conjunto. Invalida handles y snapshots previos incluso ante una revisión obsoleta dentro del mismo scope. La autoridad de permisos y la serialización siguen a cargo del host.
+- `ReviewedCatalog`: une el manifiesto y sesión esperados a una revisión local explícita de nombres, descripciones, acciones y esquemas; comparte los mismos bytes/hash de input con F10 y transporte, limita el catálogo agregado a 2 MiB y rechaza duplicados o esquemas no soportados. No confía en anotaciones remotas como permisos ni activa herramientas automáticamente.
+
+Tres pruebas de regresión escritas, no ejecutadas. Sin dependencias nuevas, OAuth, transporte físico, migración ni conexión UI/daemon. El host debe filtrar grants antes de observar la conexión y volver a revisar ante cambios de catálogo/sesión. No cambia el gate A3 ni resuelve D135.

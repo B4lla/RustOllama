@@ -140,3 +140,63 @@ fn schema_version_and_account_mismatch_rejected() {
     let d = tool(&binding("b"), Action::Read);
     assert_eq!(m.observe_connection(b.clone(), vec![d], 13, 100), Err(Error::Invalid));
 }
+
+
+#[test]
+fn marketplace_cas_and_expiry() {
+    let b = binding("a"); let (mut m, d) = setup(&b, Action::Read);
+    let initial = m.marketplace_snapshot(11).unwrap();
+    assert_eq!(initial.accounts[0].tools[0].mode, ToolExposureMode::Off);
+    m.select_at_revision(initial.revision, &b, &d.key, ToolExposureMode::OnDemand, 12).unwrap();
+    assert_eq!(m.uninstall_at_revision(initial.revision, "stripe"), Err(Error::Stale));
+    let active = m.marketplace_snapshot(12).unwrap();
+    assert_eq!(active.accounts[0].health, Health::Enabled);
+    assert_eq!(m.marketplace_snapshot(100).unwrap().accounts[0].health, Health::Expired);
+    assert!(m.marketplace_snapshot(100).unwrap().accounts[0].tools.is_empty());
+    assert_eq!(m.marketplace_snapshot(99), Err(Error::Clock));
+}
+
+#[test]
+fn registry_sync_intersects_permissions_and_revokes_old_handles() {
+    use ai_tool_broker::connectors::invocation::dispatcher::{Permissions, ScopedRule};
+    use ai_tool_broker::{Decision, toolset::ToolRegistry};
+    let scope = Scope { owner: OwnerId::parse("owner").unwrap(), workspace: WorkspaceId::parse("work").unwrap(),
+        project: None, conversation: Some(ConversationId::parse("chat").unwrap()) };
+    let b = binding("a"); let (mut m, d) = setup(&b, Action::Read);
+    let mut r = ToolRegistry::new(scope.clone()).unwrap();
+    let mut p = Permissions::new(scope.clone());
+    m.select(&b, &d.key, ToolExposureMode::AlwaysExposed, 11).unwrap();
+    let revision = m.marketplace_snapshot(11).unwrap().revision;
+    assert_eq!(m.sync_registry(&mut r, &p, revision, 11), Ok(0));
+    p.replace(0, vec![ScopedRule { scope, key: d.key.clone(), action: Action::Read,
+        decision: Decision::Ask }]).unwrap();
+    assert_eq!(m.sync_registry(&mut r, &p, revision, 12), Ok(1));
+    let handle = r.prompt_entries(12).unwrap()[0].handle.clone();
+    assert_eq!(m.sync_registry(&mut r, &p, revision, 13), Ok(1));
+    assert!(r.check_call(&handle, 13).is_err());
+    let latest = r.prompt_entries(13).unwrap()[0].handle.clone();
+    m.disconnect(&b.key).unwrap();
+    assert_eq!(m.sync_registry(&mut r, &p, revision, 14), Err(Error::Stale));
+    assert!(r.check_call(&latest, 14).is_err());
+}
+
+#[test]
+fn reviewed_mcp_catalog_binds_exact_schema_account_and_manifest() {
+    use ai_tool_broker::connectors::invocation::dispatcher::mcp::{ReviewedCatalog, ReviewedToolSpec, Session};
+    use sha2::{Digest, Sha256};
+    let b = binding("a");
+    let session = Session { binding: b, incarnation: [7;32], protocol_revision: "2025-11-25".into() };
+    let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+    let spec = || ReviewedToolSpec { name: "fixture".into(), description: "Reviewed tool".into(),
+        action: Action::Read, input_schema: schema.into(), output_schema: None, consumer_fields: vec![] };
+    let catalog = ReviewedCatalog::new(session.clone(), &manifest("v1", 1), vec![spec()]).unwrap();
+    let d = &catalog.descriptors()[0];
+    assert_eq!(d.key.account, "a");
+    assert_eq!(d.key.version, "v1");
+    assert_eq!(d.schema_sha256, <[u8;32]>::from(Sha256::digest(schema.as_bytes())));
+    assert_eq!(catalog.input_schema(&d.key), Some(schema));
+    assert!(ReviewedCatalog::new(session.clone(), &manifest("v1", 9), vec![spec()]).is_err());
+    assert!(ReviewedCatalog::new(session.clone(), &manifest("v1", 1), vec![spec(), spec()]).is_err());
+    let mut invalid = spec(); invalid.input_schema = r#"{"type":"object"}"#.into();
+    assert!(ReviewedCatalog::new(session, &manifest("v1", 1), vec![invalid]).is_err());
+}
