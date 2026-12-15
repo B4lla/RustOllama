@@ -245,7 +245,58 @@ fn reviewed(row: RevisionRow, now: u64) -> Result<ReviewedRevision> {
     })
 }
 
+async fn read_inventory_record(tx:&mut Transaction<'_,Sqlite>,owner:&str,scope:&PreferenceScope,
+    installation:&str,now:u64)->Result<InventoryRecord>{
+    let(kind,sid)=scope.parts();
+    let head = read_head(tx, owner, scope, installation)
+        .await?.ok_or(Error::Stale)?;
+    let active = head.active.as_ref().ok_or(Error::Stale)?;
+    if head.retired || head.activation == 0 { return Err(Error::Stale); }
+    // LEFT JOIN retains missing CAS refs so they cannot silently
+    // disappear from the restoration. Require the exact scope/hash.
+    let rows: Vec<RevisionRow> = sqlx::query_as(
+        "SELECT r.revision_no,r.version_label,r.manifest_hash,
+         CASE WHEN c.object_id IS NOT NULL AND c.deleted_ms IS NULL AND c.created_ms<=r.reviewed_ms AND b.committed_ms<=c.created_ms AND b.bytes>0 AND b.bytes<=16384 THEN r.manifest_ref ELSE '' END,
+         r.permissions_hash,r.review_ref,r.reviewed_ms,max(a.recorded_ms)
+         FROM extension_revision r JOIN extension_activation a USING(owner_id,installation_id,revision_no)
+         LEFT JOIN cas_ref c ON c.owner_id=r.owner_id AND c.scope_kind=r.scope_kind AND c.scope_id=r.scope_id
+           AND c.namespace=r.namespace AND c.object_id=r.manifest_ref AND c.blob_hash=r.manifest_hash
+         LEFT JOIN cas_blob b ON b.hash=c.blob_hash
+         WHERE r.owner_id=? AND r.installation_id=? AND r.scope_kind=? AND r.scope_id=?
+         GROUP BY r.revision_no
+         ORDER BY (r.revision_no=?) DESC,max(a.version_no) DESC LIMIT 17")
+        .bind(owner).bind(installation).bind(kind).bind(sid).bind(int(active.number)?)
+        .fetch_all(&mut *tx).await?;
+    let mut rows = rows.into_iter();
+    let current = reviewed(rows.next().ok_or(Error::Stale)?, now)?;
+    if &current.revision != active { return Err(Error::Stale); }
+    let mut history = Vec::new();
+    for row in rows {
+        let item = reviewed(row, now)?;
+        if item.revision.number > head.revision || item.revision.number == active.number {
+            return Err(Error::Stale);
+        }
+        history.push(item);
+    }
+    history.reverse();
+    Ok(InventoryRecord{installation:installation.into(),head,active:current,history})
+}
 impl Instance {
+    /// Exact connector read for lifecycle preparation, not a scan of all
+    /// connectors/local packages in the workspace.
+    pub async fn remote_installation_record(&self,uid:u32,expected_owner:&str,scope:&PreferenceScope,
+        installation:&str,now:u64)->Result<Option<InventoryRecord>>{
+        if !id(installation)||now==0{return Err(Error::Invalid);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,expected_owner,scope).await?;
+        let result=match read_head(&mut tx,&owner,scope,installation).await?{
+            None=>None,
+            Some(head) if head.retired||head.active.is_none()=>return Err(Error::Stale),
+            Some(_)=>Some(read_inventory_record(&mut tx,&owner,scope,installation,now).await?),
+        };
+        tx.commit().await?;
+        Ok(result)
+    }
     /// Read exact-scope installation heads and their previously activated CAS
     /// revisions in a single transaction. No credential references, tool
     /// exposure or publisher trust are recovered. Requires F01 0021.
@@ -265,38 +316,7 @@ impl Instance {
         let mut records = Vec::with_capacity(ids.len());
         for installation in ids {
             if !id(&installation) { return Err(Error::Invalid); }
-            let head = read_head(&mut tx, &owner, scope, &installation)
-                .await?.ok_or(Error::Stale)?;
-            let active = head.active.as_ref().ok_or(Error::Stale)?;
-            if head.retired || head.activation == 0 { return Err(Error::Stale); }
-            // LEFT JOIN retains missing CAS refs so they cannot silently
-            // disappear from the restoration. Require the exact scope/hash.
-            let rows: Vec<RevisionRow> = sqlx::query_as(
-                "SELECT r.revision_no,r.version_label,r.manifest_hash,
-                 CASE WHEN c.object_id IS NOT NULL AND c.deleted_ms IS NULL AND c.created_ms<=r.reviewed_ms AND b.committed_ms<=c.created_ms AND b.bytes>0 AND b.bytes<=16384 THEN r.manifest_ref ELSE '' END,
-                 r.permissions_hash,r.review_ref,r.reviewed_ms,max(a.recorded_ms)
-                 FROM extension_revision r JOIN extension_activation a USING(owner_id,installation_id,revision_no)
-                 LEFT JOIN cas_ref c ON c.owner_id=r.owner_id AND c.scope_kind=r.scope_kind AND c.scope_id=r.scope_id
-                   AND c.namespace=r.namespace AND c.object_id=r.manifest_ref AND c.blob_hash=r.manifest_hash
-                 LEFT JOIN cas_blob b ON b.hash=c.blob_hash
-                 WHERE r.owner_id=? AND r.installation_id=? AND r.scope_kind=? AND r.scope_id=?
-                 GROUP BY r.revision_no
-                 ORDER BY (r.revision_no=?) DESC,max(a.version_no) DESC LIMIT 17")
-                .bind(&owner).bind(&installation).bind(kind).bind(sid).bind(int(active.number)?)
-                .fetch_all(&mut *tx).await?;
-            let mut rows = rows.into_iter();
-            let current = reviewed(rows.next().ok_or(Error::Stale)?, now)?;
-            if &current.revision != active { return Err(Error::Stale); }
-            let mut history = Vec::new();
-            for row in rows {
-                let item = reviewed(row, now)?;
-                if item.revision.number > head.revision || item.revision.number == active.number {
-                    return Err(Error::Stale);
-                }
-                history.push(item);
-            }
-            history.reverse();
-            records.push(InventoryRecord { installation, head, active: current, history });
+            records.push(read_inventory_record(&mut tx,&owner,scope,&installation,now).await?);
         }
         tx.commit().await?;
         Ok(records)

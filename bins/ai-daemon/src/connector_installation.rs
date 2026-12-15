@@ -303,6 +303,100 @@ async fn change_remote_inner(
 }
 
 
+/// New immutable revision metadata supplied by the trusted review host.
+    /// No grant, CAS write, or persisted review is created by this struct.
+pub struct NewRevisionReview{
+    pub permissions:[u8;32],pub review_ref:String,
+}
+/// Derive the exact journal plan inputs from existing F01 metadata, not
+/// from the marketplace cache or a caller-provided active revision number.
+/// The authenticated host must hold the fence and independently attest
+/// the proposed permissions/review reference for install and update.
+/// Rollback reuses the previously activated revision's review metadata.
+/// Removal requires its own live review reference and permission digest.
+pub async fn prepare_f01(
+    db:&ai_persistence::Instance,uid:u32,scope:&Scope,
+    session:&ai_persistence::remote_tool_preferences::SessionScope,
+    change:&catalog::Change,new_review:Option<NewRevisionReview>,
+    settings_revision:u64,deadline:u64,authority:&mut impl InventoryAuthority,
+)->Result<Prepared,Error>{
+    use ai_persistence::PreferenceScope;
+    if change.request().scope!=*scope||scope.workspace!=session.workspace||scope.project!=session.project
+        ||scope.conversation.as_ref()!=Some(&session.conversation){return Err(Error::Denied);}
+    let preference=match &scope.project{
+        Some(id)=>PreferenceScope::Project(id.clone()),
+        None=>PreferenceScope::Workspace(scope.workspace.clone()),
+    };
+    let id=&change.previous().or(change.next()).ok_or(Error::Denied)?.key.id;
+    let now=authority.current(scope,settings_revision).filter(|n|*n>0&&*n<deadline).ok_or(Error::Expired)?;
+    let duration=deadline.checked_sub(now).filter(|n|*n<=60_000).ok_or(Error::Expired)?;
+    let wall=tokio::time::Instant::now()+std::time::Duration::from_millis(duration);
+    tokio::time::timeout_at(wall,async{
+        db.verify_marketplace_session(uid,scope.owner.as_str(),session).await.map_err(|_|Error::Denied)?;
+        let prior=db.remote_installation_record(uid,scope.owner.as_str(),&preference,id,now)
+            .await.map_err(|_|Error::JournalUnavailable)?;
+        let mut last=now;
+        fn tick(authority:&mut impl InventoryAuthority,scope:&Scope,settings_revision:u64,
+            deadline:u64,wall:tokio::time::Instant,last:&mut u64)->Result<u64,Error>{
+            let next=authority.current(scope,settings_revision)
+                .filter(|n|*n>=*last&&*n<deadline).ok_or(Error::Expired)?;
+            if tokio::time::Instant::now()>=wall{return Err(Error::Expired);}
+            *last=next;Ok(next)
+        }
+        let head=if let Some(r)=&prior{
+            tick(authority,scope,settings_revision,deadline,wall,&mut last)?;
+            let entry=authority.verified_entry(scope,id,&r.active).await?;
+            tick(authority,scope,settings_revision,deadline,wall,&mut last)?;
+            let installed=installed_from_entry(id,&r.active,&entry)?;
+            if change.previous()!=Some(&installed){return Err(Error::ReconciliationRequired);}
+            Some(Head{installation:id.clone(),revision:r.head.revision,activation:r.head.activation,
+                active:Some(Version{revision:r.active.revision.number,installed}),retired:false})
+        }else{
+            if change.previous().is_some(){return Err(Error::ReconciliationRequired);}
+            None
+        };
+        let prepared=match change.operation(){
+            Operation::Install|Operation::Update=>{
+                if (change.operation()==Operation::Install)!=head.is_none(){return Err(Error::Denied);}
+                let entry=change.entry().ok_or(Error::Denied)?;
+                let review=new_review.ok_or(Error::Denied)?;
+                Prepared{head,rollback:None,manifest_ref:catalog::remote_manifest::reference(entry).map_err(Error::Catalog)?,
+                    permissions:review.permissions,review_ref:review.review_ref}
+            },
+            Operation::Rollback=>{
+                if new_review.is_some(){return Err(Error::Denied);}
+                let target=change.next().ok_or(Error::Denied)?;
+                let old=prior.as_ref().and_then(|r|r.history.iter().find(|old|
+                    old.revision.version==target.key.version&&old.revision.manifest_hash==target.manifest))
+                    .ok_or(Error::ReconciliationRequired)?;
+                tick(authority,scope,settings_revision,deadline,wall,&mut last)?;
+                let entry=authority.verified_entry(scope,id,old).await?;
+                tick(authority,scope,settings_revision,deadline,wall,&mut last)?;
+                let installed=installed_from_entry(id,old,&entry)?;
+                if &installed!=target||change.entry()!=Some(&entry){return Err(Error::ReconciliationRequired);}
+                Prepared{head,rollback:Some(Version{revision:old.revision.number,installed}),
+                    manifest_ref:old.manifest_ref.clone(),permissions:old.permissions,review_ref:old.review_ref.clone()}
+            },
+            Operation::Remove=>{
+                if head.is_none(){return Err(Error::Denied);}
+                let review=new_review.ok_or(Error::Denied)?;
+                Prepared{head,rollback:None,manifest_ref:String::new(),permissions:review.permissions,review_ref:review.review_ref}
+            },
+        };
+        db.verify_marketplace_session(uid,scope.owner.as_str(),session).await.map_err(|_|Error::Denied)?;
+        let at=tick(authority,scope,settings_revision,deadline,wall,&mut last)?;
+        let readback=db.remote_installation_record(uid,scope.owner.as_str(),&preference,id,at)
+            .await.map_err(|_|Error::JournalUnavailable)?;
+        tick(authority,scope,settings_revision,deadline,wall,&mut last)?;
+        if readback!=prior{return Err(Error::ReconciliationRequired);}
+        // Check full shape now, not after the user approves an impossible
+        // change. The caller still consumes both exact approvals later.
+        Plan::prepare(scope,change,prepared.head.clone(),prepared.rollback.clone(),
+            &prepared.manifest_ref,prepared.permissions,&prepared.review_ref,false).map_err(Error::Journal)?;
+        Ok(prepared)
+    }).await.map_err(|_|Error::Expired)?
+}
+
 /// Concrete transaction adapter for an Authority implementation. The
 /// authenticated host must verify CAS bytes, review and account fences
 /// before calling; F01's existing migration is required. No runtime DDL.
