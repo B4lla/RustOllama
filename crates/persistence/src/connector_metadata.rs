@@ -543,6 +543,17 @@ impl Instance {
         if broker_locator(record.locator())!=vault_ref{return Err(StoreError::AuthorityTransition);}
         Ok((record,head))
     }
+    /// Exact preflight for metadata re-discovery only. Verify the same
+    /// active account and physical CAS record before any network review.
+    /// Return a non-secret digest and catalog head, not record bytes.
+    #[cfg(feature="credential-mcp-oauth")]
+    pub async fn brokered_connector_recovery_head(&self,uid:u32,scope:&PreferenceScope,
+        session:&SessionId,key:&ConnectorAccountKey,binding:&ai_tool_broker::connector_oauth::Binding,
+        environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<(u64,[u8;32])>{
+        use sha2::{Digest,Sha256};
+        let (raw,head)=self.brokered_connector_record_snapshot(uid,scope,session,key,binding,environment,vault_ref,now).await?;
+        Ok((head,Sha256::digest(&raw).into()))
+    }
     /// Validate the same non-secret record at mount and before a new grant.
     /// No metadata supplied by the caller can replace the persisted bytes.
     #[cfg(feature="credential-mcp-oauth")]

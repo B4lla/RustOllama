@@ -150,8 +150,12 @@ impl<'a,B:OsStore+Send,H:LocalHost> LocalOAuthAuthority<'a,B,H>{
 }
 impl<B,H:Clock> Clock for LocalOAuthAuthority<'_,B,H>{
     fn now_ms(&self)->std::result::Result<u64,HostError>{
-        // F01 and F18 must observe the same principal-local wall clock.
-        HostClock.now_ms()
+        // A stopped authenticated host must also close the dispatcher
+        // clock gate; do not keep advertising tools on a bare wall clock.
+        let observed=self.host.try_borrow().map_err(|_|HostError::Recovery)?.now_ms()?;
+        let now=HostClock.now_ms()?;
+        if now<observed||now-observed>1000{return Err(HostError::Clock);}
+        Ok(now)
     }
 }
 impl<B:OsStore+Send,H:LocalHost> Authority for LocalOAuthAuthority<'_,B,H>{

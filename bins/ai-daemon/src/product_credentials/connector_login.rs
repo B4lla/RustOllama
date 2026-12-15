@@ -63,6 +63,17 @@ impl Login<'_>{
         Request{scope:b.scope.clone(),action:Action::Credential,fingerprint:h.finalize().into()}
     }
 }
+async fn canonical_entry(db:&Instance,uid:u32,scope:&PreferenceScope,b:&Binding,at:u64)->Result<Entry>{
+    let r=db.remote_installation_record(uid,b.scope.owner.as_str(),scope,&b.connector,at)
+        .await.map_err(|_|Error::Denied)?.ok_or(Error::Denied)?;
+    if r.active.revision.manifest_hash!=b.manifest{return Err(Error::Denied);}
+    let bytes=db.read_cas_bytes(uid,scope,&CasObject{namespace:CasNamespace::Artifact,
+        id:r.active.manifest_ref},b.manifest,16*1024).await.map_err(Error::Store)?;
+    let entry=marketplace_catalog::remote_manifest::decode(&bytes,b.manifest).map_err(|_|Error::Denied)?;
+    marketplace_catalog::initial::matches_canonical(&entry).map_err(|_|Error::Denied)?;
+    if entry.key.id!=b.connector||entry.key.version!=r.active.revision.version{return Err(Error::Denied);}
+    Ok(entry)
+}
 async fn context<B:OsStore>(db:&Instance,uid:u32,broker:&mut Service<B>,l:&Login<'_>,at:u64)->Result<(Entry,[[u8;32];2])>{
     let b=l.binding;
     if b.scope.project.is_none()||b.scope.conversation.is_none()||b.policy_revision==0||l.target_hash==[0;32]
@@ -76,14 +87,7 @@ async fn context<B:OsStore>(db:&Instance,uid:u32,broker:&mut Service<B>,l:&Login
     let a=account(b)?;
     let inv=broker.account_inventory(at,&a,0).await.map_err(|_|Error::Denied)?;
     if !inv.available||inv.revoked||broker.dispatch_held()||!inv.slots.is_empty(){return Err(Error::Denied);}
-    let r=db.remote_installation_record(uid,b.scope.owner.as_str(),l.installation_scope,&b.connector,at)
-        .await.map_err(|_|Error::Denied)?.ok_or(Error::Denied)?;
-    if r.active.revision.manifest_hash!=b.manifest{return Err(Error::Denied);}
-    let bytes=db.read_cas_bytes(uid,l.installation_scope,&CasObject{namespace:CasNamespace::Artifact,
-        id:r.active.manifest_ref},b.manifest,16384).await.map_err(Error::Store)?;
-    let entry=marketplace_catalog::remote_manifest::decode(&bytes,b.manifest).map_err(|_|Error::Denied)?;
-    marketplace_catalog::initial::matches_canonical(&entry).map_err(|_|Error::Denied)?;
-    if entry.key.id!=b.connector{return Err(Error::Denied);}
+    let entry=canonical_entry(db,uid,l.installation_scope,b,at).await?;
     let mut policies=[[0;32];2];
     for (i,action) in [ToolAction::Credential,ToolAction::Network].into_iter().enumerate(){
         let p=db.evaluate_tool_policy(uid,l.session,action,l.target_hash,at).await.map_err(Error::Store)?;
@@ -347,13 +351,7 @@ impl ProductCredentials{
         let account=account(&binding)?;
         let selected=broker.select_credential(at,&account,Purpose::Connector).await.map_err(|_|Error::Denied)?;
         let reference=crate::connector_dispatch_backend::resident::oauth_authority::credential_ref(&selected);
-        let installed=db.remote_installation_record(uid,binding.scope.owner.as_str(),installation_scope,
-            &binding.connector,at).await.map_err(|_|Error::Denied)?.ok_or(Error::Denied)?;
-        if installed.active.revision.manifest_hash!=binding.manifest{return Err(Error::Denied);}
-        let raw=db.read_cas_bytes(uid,installation_scope,&CasObject{namespace:CasNamespace::Artifact,
-            id:installed.active.manifest_ref},binding.manifest,16*1024).await.map_err(Error::Store)?;
-        let entry=marketplace_catalog::remote_manifest::decode(&raw,binding.manifest).map_err(|_|Error::Denied)?;
-        marketplace_catalog::initial::matches_canonical(&entry).map_err(|_|Error::Denied)?;
+        let entry=canonical_entry(db.as_ref(),uid,installation_scope,&binding,at).await?;
         let endpoint=entry.endpoint.clone().ok_or(Error::Denied)?;
         if entry.key.id!=binding.connector||metadata.resource()!=endpoint{return Err(Error::Denied);}
         let fresh=now(at,deadline)?;
@@ -409,5 +407,100 @@ impl ProductCredentials{
         }
         now(at,deadline)?;
         Ok(Connected{key:restored.key,catalog_key:key,record:restored.record,target:restored.target,discovery,catalog})
+    }
+}
+
+/// Only non-secret metadata is recovered here. The physical tools/list
+/// producer must still use a specialized F18 discovery authorization;
+/// a restored Record is never a way to export or use a bearer directly.
+#[derive(PartialEq,Eq)]
+struct RecoveryHead{
+    entry:Entry,credential:ai_provider_gateway::credential_broker::CredentialRef,
+    catalog:u64,metadata:[u8;32],policies:[[u8;32];3],
+}
+async fn recovery_head<B:OsStore>(db:&Instance,uid:u32,broker:&mut Service<B>,
+    l:&Login<'_>,key:&ConnectorAccountKey,at:u64)->Result<RecoveryHead>{
+    let b=l.binding;
+    if b.scope.project.is_none()||b.scope.conversation.is_none()||b.policy_revision==0
+        ||l.target_hash==[0;32]||key.installation!=b.connector||key.account!=b.account
+        ||key.epoch!=b.account_epoch||!matches!(l.installation_scope,PreferenceScope::Workspace(_)|PreferenceScope::Project(_)){
+        return Err(Error::Denied);
+    }
+    db.verify_live_tool_scope(uid,&b.scope).await.map_err(Error::Store)?;
+    if !db.connector_dispatch_clear(uid,&b.scope).await.map_err(Error::Store)?{return Err(Error::Reconcile);}
+    let credential=broker.select_credential(at,&account(b)?,Purpose::Connector).await.map_err(|_|Error::Denied)?;
+    let reference=crate::connector_dispatch_backend::resident::oauth_authority::credential_ref(&credential);
+    let entry=canonical_entry(db,uid,l.installation_scope,b,at).await?;
+    let (catalog,metadata)=db.brokered_connector_recovery_head(uid,l.installation_scope,l.session,key,b,
+        l.environment,&reference,at).await.map_err(Error::Store)?;
+    let mut policies=[[0;32];3];
+    for (i,action) in [ToolAction::Read,ToolAction::Network,ToolAction::Credential].into_iter().enumerate(){
+        let p=db.evaluate_tool_policy(uid,l.session,action,l.target_hash,at).await.map_err(Error::Store)?;
+        if p.decision==PolicyDecision::Deny||p.workspace_revision.is_none(){return Err(Error::Denied);}
+        policies[i]=p.hash;
+    }
+    Ok(RecoveryHead{entry,credential,catalog,metadata,policies})
+}
+fn recovery_request(l:&Login<'_>,head:&RecoveryHead)->Request{
+    let mut h=Sha256::new();h.update(b"rustollama.product.mcp.metadata-recovery.v1");
+    h.update(l.request().fingerprint);h.update(head.credential.id);
+    h.update(head.credential.generation.to_be_bytes());h.update(head.catalog.to_be_bytes());
+    h.update(head.metadata);for p in head.policies{h.update(p);}
+    Request{scope:l.binding.scope.clone(),action:Action::Credential,fingerprint:h.finalize().into()}
+}
+impl ProductCredentials{
+    /// Recover issuer metadata through the existing HTTPS review path.
+    /// No OAuth exchange, browser, refresh, automatic retry or vault read.
+    /// A separate exact approval binds the current durable account and
+    /// catalog head before any remote metadata request.
+    pub async fn restore_connector_with_consent<C,F,V>(&mut self,l:Login<'_>,key:&ConnectorAccountKey,
+        manager:&ConnectorManager,remote:&RemotePolicy,policy:&Policy,current:V,cancel:F)
+        ->Result<RestoredConnector>
+    where C:Future<Output=()>,F:FnMut()->C,V:FnMut()->Option<u64>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
+        let first=now(1,l.deadline)?;
+        if l.deadline-first>60_000||manager.scope()!=&l.binding.scope||l.scopes.len()>64
+            ||l.scopes.iter().any(|s|s=="offline_access"){return Err(Error::Denied);}
+        let head={
+            let (db,broker)=self.ready_parts().map_err(Error::Product)?;
+            recovery_head(db.as_ref(),uid,broker,&l,key,first).await?
+        };
+        let request=recovery_request(&l,&head);
+        let description=format!("Recover reviewed OAuth metadata for {} / {} at {}. Issuer: {}. OAuth client: {}. Requested scopes: {}. Existing catalog revision: {}. No login or credential export.",
+            head.entry.key.id,l.binding.account,head.entry.endpoint.as_deref().ok_or(Error::Denied)?,
+            l.issuer,l.client_id,l.scopes.join(", "),head.catalog);
+        let mut consent=self.open_connector_consent(l.binding.scope.clone(),l.deadline).await.map_err(Error::Product)?;
+        let mut base=super::connector_consent::ConsentHost{channel:consent.channel(),policy,current,
+            browser:|_:&str|->std::result::Result<(),connector_session::Error>{Err(connector_session::Error::Denied)}};
+        let mut host=Fenced{host:&mut base,last:first,deadline:l.deadline,
+            until:tokio::time::Instant::now()+std::time::Duration::from_millis(l.deadline-first),blocked:false};
+        // The Fenced host's deadline is wall-and-monotonic; start with the
+        // real remaining interval after accepting the peer, never reset it.
+        let observed=host.current().ok_or(Error::Expired)?;
+        host.until=tokio::time::Instant::now()+std::time::Duration::from_millis(l.deadline-observed);
+        let approval=host.approve(&request,&description,l.deadline).map_err(Error::Protocol)?;
+        let at=host.current().ok_or(Error::Expired)?;
+        if approval.expires_ms()!=l.deadline{return Err(Error::Denied);}
+        ai_tool_broker::installation_journal::require_review(&request,policy,approval,at).map_err(|_|Error::Denied)?;
+        {
+            let (db,broker)=self.ready_parts().map_err(Error::Product)?;
+            if recovery_head(db.as_ref(),uid,broker,&l,key,at).await?!=head{return Err(Error::Reconcile);}
+        }
+        let metadata=connector_session::discover_oauth_metadata(manager,l.binding,&head.entry,
+            DiscoverySelection{issuer:l.issuer,client_id:l.client_id,scopes:l.scopes.clone()},
+            remote,policy,l.deadline,&mut host,true,cancel).await.map_err(Error::Protocol)?;
+        let at=host.current().ok_or(Error::Expired)?;
+        {
+            let (db,broker)=self.ready_parts().map_err(Error::Product)?;
+            if recovery_head(db.as_ref(),uid,broker,&l,key,at).await?!=head{return Err(Error::Reconcile);}
+        }
+        let restored=self.restore_connector_account(l.installation_scope,l.session,key,l.binding.clone(),metadata,
+            l.environment,l.target_hash,l.deadline).await?;
+        let at=host.current().ok_or(Error::Expired)?;
+        let bytes=restored.record.metadata_bytes(at).map_err(|_|Error::Reconcile)?;
+        if restored.expected!=head.catalog||restored.record.locator()!=head.credential.id
+            ||restored.record.generation()!=head.credential.generation
+            ||<[u8;32]>::from(Sha256::digest(bytes))!=head.metadata{return Err(Error::Reconcile);}
+        Ok(restored)
     }
 }
