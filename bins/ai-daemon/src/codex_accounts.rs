@@ -211,7 +211,7 @@ async fn account_key(
     uid: u32,
     key: &ProviderAccountKey,
 ) -> Result<(AccountKey, bool), Error> {
-    if key.epoch != 1 {
+    if key.epoch != 1 || !db.is_latest_provider_epoch(uid, key).await? {
         return Err(Error::Review);
     }
     let owner = db.local_owner_id(uid).await?.ok_or(Error::Review)?;
@@ -306,6 +306,7 @@ pub async fn revoke_idle<B: OsStore>(
     journal.require_published(store)?;
     let profile = journal.view(&account)?.ok_or(Error::Review)?;
     if now < start
+        || !db.is_latest_provider_epoch(uid, key).await?
         || !valid_review(review, now)
         || saved_revoked
         || inventory.revoked
@@ -341,6 +342,9 @@ pub async fn revoke_idle<B: OsStore>(
     }
     let bound = clock();
     if bound < at || !valid_review(review, bound) {
+        return Err(Error::ReconciliationRequired);
+    }
+    if !db.is_latest_provider_epoch(uid, key).await? {
         return Err(Error::ReconciliationRequired);
     }
     db.revoke_provider_account(uid, key, bound)
@@ -390,6 +394,7 @@ pub async fn logout_revoked<B: OsStore, H: logout::Host, S: AnchorStore>(
     let profile = journal.view(&account)?.ok_or(Error::Review)?;
     let review = prepared.review();
     if !saved_revoked
+        || !db.is_latest_provider_epoch(uid, key).await?
         || !inventory.revoked
         || !inventory.available
         || broker.dispatch_held()

@@ -112,6 +112,7 @@ async fn verify_target<B: OsStore>(
         .ok_or(Error::Review)?;
     let selection: &Selection = target.thread.binding().selection();
     if key.epoch != 1
+        || !db.is_latest_provider_epoch(uid, key).await?
         || !scope_matches(&scope, &selection.scope)
         || selection.account.owner != scope.owner
         || selection.account.provider.as_str() != "codex"
@@ -142,6 +143,12 @@ async fn verify_target<B: OsStore>(
     let inventory = broker
         .account_inventory(observed, &selection.account, 0)
         .await?;
+    if !db.is_latest_provider_epoch(uid, key).await?
+        || db.provider_account(uid, key).await?.as_ref() != Some(&saved)
+        || !db.unused_provider_session(uid, session).await?
+    {
+        return Err(Error::Review);
+    }
     let now = clock();
     if now < observed
         || saved.bound_ms > now
@@ -190,6 +197,11 @@ pub async fn select_new<B: OsStore>(
         capability, &mut clock,
     )
     .await?;
+    if !db.is_latest_provider_epoch(uid, key).await?
+        || !db.unused_provider_session(uid, session).await?
+    {
+        return Err(Error::Review);
+    }
     let now = clock();
     journal.review_idle_selection(store, now, review)?;
     target
@@ -289,6 +301,12 @@ pub async fn switch<B: OsStore>(
         &mut clock,
     )
     .await?;
+    if !db.is_latest_provider_epoch(uid, target_key).await?
+        || !db.unused_provider_session(uid, target_session).await?
+        || db.provider_account(uid, source_key).await?.as_ref() != Some(&source_account)
+    {
+        return Err(Error::Review);
+    }
     let now = clock();
     if now >= h.expires_ms || !no_workers(pool, &a.account) {
         return Err(Error::Review);

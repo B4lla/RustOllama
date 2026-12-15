@@ -12,6 +12,8 @@ mod catalog;
 mod claude_profiles;
 #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
 mod claude_read;
+#[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+mod codex_runtime_cli;
 #[cfg(target_os = "linux")]
 mod diagnostic;
 #[cfg(target_os = "linux")]
@@ -149,6 +151,10 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     if claude_profiles::run(args).await? {
         return Ok(true);
     }
+    #[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+    if codex_runtime_cli::run(args).await? {
+        return Ok(true);
+    }
     #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
     if claude_read::run(args).await? {
         return Ok(true);
@@ -242,6 +248,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             println!("  ai-daemon lab-claude-recover-socket <dir> --confirm (offline only)");
             #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
             print!("{}", claude_read::HELP);
+            #[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+            print!("{}", codex_runtime_cli::HELP);
         }
         [cmd] if cmd == "--version" => println!("ai-daemon {}", env!("CARGO_PKG_VERSION")),
         [cmd, dir] if cmd == "init" => {
