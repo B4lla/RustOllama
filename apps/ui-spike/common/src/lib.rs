@@ -315,6 +315,10 @@ pub enum Action {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     CodexRuntime{generation:u64,command:codex_runtime_view::Command},
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    CodexChatTarget{generation:u64,chat_generation:u64,index:usize},
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    ClaudeChatTarget{generation:u64,chat_generation:u64,index:usize},
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     ClaudeTarget{revision:u64,next:bool},
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     ClaudeStop{generation:u64,withdraw:bool},
@@ -839,6 +843,13 @@ impl Model {
         if self.codex_chat_visible(){controls.extend(self.codex_runtime.chat_controls(self.codex_saved_receipt().as_ref()));}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.claude_chat_visible(){controls.extend(self.claude_runtime.chat_controls());}
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat{
+            if let Some((dir,chat))=self.service_review.history_scope(){
+                controls.extend(self.codex_runtime.chat_target_control(dir,chat,self.chat_generation));
+                controls.extend(self.claude_runtime.chat_target_control(dir,chat,self.chat_generation));
+            }
+        }
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if self.history_catalog_adoptable(){
             if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcAdoptGrants){
@@ -1020,6 +1031,19 @@ impl Model {
             Action::Notifications{..}=>return false,
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
             Action::ClaudeTarget{revision,next}=>return self.display.panel==Panel::Providers&&self.claude_runtime.switch(revision,next),
+            #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+            Action::CodexChatTarget{generation,chat_generation,index}|Action::ClaudeChatTarget{generation,chat_generation,index}=>{
+                #[cfg(feature="history-ipc")]
+                {
+                    if self.display.panel!=Panel::Chat||self.chat_generation!=chat_generation{return false;}
+                    let Some((dir,chat))=self.service_review.history_scope()else{return false;};
+                    return if matches!(action,Action::CodexChatTarget{..}){
+                        self.codex_runtime.open_chat_target(dir,chat,generation,index)
+                    }else{self.claude_runtime.open_chat_target(dir,chat,generation,index)};
+                }
+                #[cfg(not(feature="history-ipc"))]
+                {let _=(generation,chat_generation,index);return false;}
+            },
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
             Action::ClaudeStop{generation,withdraw}=>return self.claude_runtime_visible()&&self.claude_runtime.stop_intent(generation,withdraw),
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
@@ -2254,6 +2278,34 @@ mod integrated_startup_tests {
         let replacement=model.take_codex_runtime().expect("provider runtime");
         assert_ne!(request.generation(),replacement.generation());
         assert!(!host.exists());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="history-ipc"))]
+    #[test]
+    fn configured_chat_target_selection_is_explicit_and_generation_bound()->io::Result<()>{
+        let dir=tempfile::tempdir()?;let root=dir.path();
+        std::fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let host=root.join("history");let c1=root.join("claude-one");let c2=root.join("claude-two");
+        let args=vec![root.as_os_str().to_owned(),"--history-ipc".into(),host.clone().into_os_string(),"a,b".into(),
+            "--claude-chat-runtimes".into(),c1.clone().into_os_string(),"ca".into(),"a".into(),host.clone().into_os_string(),"a".into(),
+            c2.clone().into_os_string(),"cb".into(),"b".into(),host.clone().into_os_string(),"b".into(),
+            "--codex-chat-runtimes".into(),host.clone().into_os_string(),"xa".into(),"ra".into(),"a".into(),"1".into(),"a".into(),
+            host.clone().into_os_string(),"xb".into(),"rb".into(),"b".into(),"1".into(),"b".into()];
+        let mut model=model_from_startup_args(args)?;
+        assert!(model.dispatch(Action::Select(Panel::Chat)));
+        assert!(model.codex_chat_visible()&&model.claude_chat_visible());
+        let next=model.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatNext).unwrap();
+        assert!(model.dispatch(next));
+        assert!(!model.codex_chat_visible()&&!model.claude_chat_visible());
+        let controls=model.diagnostic_controls();
+        let codex=controls.iter().find(|c|c.id=="codex-chat-target").and_then(|c|c.action).unwrap();
+        let claude=controls.iter().find(|c|c.id=="claude-chat-target").and_then(|c|c.action).unwrap();
+        assert!(model.dispatch(codex));assert!(model.dispatch(claude));
+        assert!(model.codex_chat_visible()&&model.claude_chat_visible());
+        assert!(!model.dispatch(codex));assert!(!model.dispatch(claude));
+        assert!(model.take_codex_runtime().is_some());assert!(model.take_claude_runtime().is_some());
+        let prev=model.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatPrevious).unwrap();
+        assert!(model.dispatch(prev));assert!(!model.dispatch(codex));assert!(!model.dispatch(claude));
+        assert!(!host.exists()&&!c1.exists()&&!c2.exists());Ok(())
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="history-ipc"))]
     #[test]

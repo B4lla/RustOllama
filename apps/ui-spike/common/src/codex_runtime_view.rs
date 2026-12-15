@@ -24,6 +24,11 @@ impl Target {
             && self.epoch > 0
             && self.conversation.as_ref().is_none_or(|v|ai_domain::ConversationId::parse(v).is_ok())
     }
+    fn conflicts(&self,other:&Self)->bool{
+        (self.session==other.session&&self.run==other.run)
+            ||(self.dir==other.dir&&(self.conversation.is_none()||other.conversation.is_none()
+                ||self.session==other.session||self.conversation==other.conversation))
+    }
     fn same_scope(&self,r:&wire::Reply)->bool{
         r.code==wire::Code::Ok as i32&&r.session==self.session&&r.account==self.account
             &&r.account_epoch==self.epoch&&ai_domain::RunId::parse(&r.run).is_ok()
@@ -62,8 +67,7 @@ pub(crate) fn split_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsString>, 
             epoch: row[4].to_str().ok_or_else(invalid)?.parse().map_err(|_|invalid())?,
             conversation: if mapped{Some(row[5].to_str().ok_or_else(invalid)?.into())}else{None},
         };
-        if !target.valid() || targets.iter().any(|t|t.dir==target.dir ||
-            (t.session==target.session && t.run==target.run)) { return Err(invalid()); }
+        if !target.valid() || targets.iter().any(|t|t.conflicts(&target)) { return Err(invalid()); }
         targets.push(target);
     }
     Ok((args, targets))
@@ -232,6 +236,22 @@ impl View {
     pub(crate) fn matches_chat(&self,dir:&std::path::Path,chat:&str)->bool{
         self.targets.get(self.active).is_some_and(|t|t.dir==dir&&t.conversation.as_deref()==Some(chat))
     }
+    fn chat_target(&self,dir:&std::path::Path,chat:&str)->Option<usize>{
+        if !self.ready(){return None;}
+        let mut matches=self.targets.iter().enumerate().filter(|(_,t)|t.dir==dir&&t.conversation.as_deref()==Some(chat));
+        let (index,_)=matches.next()?;
+        if index==self.active||matches.next().is_some(){return None;}
+        Some(index)
+    }
+    pub(crate) fn chat_target_control(&self,dir:&std::path::Path,chat:&str,chat_generation:u64)->Option<ControlSpec>{
+        let index=self.chat_target(dir,chat)?;
+        Some(ControlSpec{id:"codex-chat-target",label:Text::CodexOpenChatTarget,selected:false,
+            action:Some(Action::CodexChatTarget{generation:self.generation,chat_generation,index})})
+    }
+    pub(crate) fn open_chat_target(&mut self,dir:&std::path::Path,chat:&str,generation:u64,index:usize)->bool{
+        if generation!=self.generation||self.chat_target(dir,chat)!=Some(index){return false;}
+        self.suspend();self.active=index;self.index=0;self.follow_latest=true;true
+    }
     pub(crate) fn chat_command(command:Command)->bool{
         !matches!(command,Command::PreviousTarget|Command::NextTarget)
     }
@@ -243,7 +263,7 @@ impl View {
         self.targets.clear();self.active=0;self.index=0;
         if targets.is_empty() || targets.len()>MAX_TARGETS || targets.iter().any(|t|!t.valid())
             || targets.iter().enumerate().any(|(i,t)|targets[..i].iter().any(|a|
-                a.dir==t.dir || (a.session==t.session && a.run==t.run))) {
+                a.conflicts(t))) {
             return Err(ControlError::Invalid);
         }
         self.targets=targets; self.active=0; self.index=0; self.follow_latest=true; Ok(())
@@ -502,6 +522,19 @@ impl View {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn same_history_host_accepts_distinct_mapped_sessions_but_not_ambiguous_routes(){
+        let make=|s:&str,r:&str,chat:Option<&str>|Target{dir:PathBuf::from("/runtime"),session:s.into(),run:r.into(),account:"a".into(),epoch:1,conversation:chat.map(str::to_owned)};
+        let a=make("s","r",Some("a"));let b=make("t","q",Some("b"));
+        let mut v=View::default();assert!(v.configure(vec![a.clone(),b.clone()]).is_ok());
+        let generation=v.generation;assert!(v.chat_target_control(std::path::Path::new("/runtime"),"b",1).is_some());
+        assert!(!v.open_chat_target(std::path::Path::new("/other"),"b",generation,1));
+        assert!(v.open_chat_target(std::path::Path::new("/runtime"),"b",generation,1));
+        assert!(!v.open_chat_target(std::path::Path::new("/runtime"),"a",generation,0));
+        assert!(v.configure(vec![a.clone(),make("t","q",Some("a"))]).is_err());
+        assert!(v.configure(vec![a.clone(),make("s","q",Some("b"))]).is_err());
+        assert!(v.configure(vec![a,make("t","q",None)]).is_err());
+    }
     #[test]
     fn catalog_navigation_matches_exact_account_epoch_and_host(){
         let mut v=View::default();

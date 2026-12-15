@@ -11,8 +11,8 @@ pub struct Preferences { pub locale: Locale, pub theme: Theme }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Text {
-    ClaudeProposeStop, ClaudeWithdrawStop, ClaudePreviousTarget, ClaudeNextTarget, ClaudePreviousPage, ClaudeNextPage, ClaudePreviousAccount, ClaudeNextAccount, ClaudeOpenTarget,
-    CodexPreviousTarget, CodexNextTarget, CodexPreviousResponse, CodexNextResponse, CodexLatestResponse, CodexRefreshQuota, CodexInterrupt, CodexCompact, CodexWithdraw, CodexSendSaved, CodexSendAttachments,
+    ClaudeProposeStop, ClaudeWithdrawStop, ClaudePreviousTarget, ClaudeNextTarget, ClaudeOpenChatTarget, ClaudePreviousPage, ClaudeNextPage, ClaudePreviousAccount, ClaudeNextAccount, ClaudeOpenTarget,
+    CodexPreviousTarget, CodexNextTarget, CodexOpenChatTarget, CodexPreviousResponse, CodexNextResponse, CodexLatestResponse, CodexRefreshQuota, CodexInterrupt, CodexCompact, CodexWithdraw, CodexSendSaved, CodexSendAttachments,
     NoticeTitle, NoticeUnread, NoticeRetained, NoticeEvicted, NoticeAll, NoticeAttention, NoticeRead, NoticeReadAll, NoticeClearRead, NoticeInfo, NoticeWarning, NoticeError, NoticePageFailed, NoticeSplitFailed, NoticeWorkerFailed, NoticeWorkspaceReadFailed, NoticeWorkspaceExternalChanged, NoticeWriteVerified, NoticeWriteRejected, NoticeWriteUncertain, NoticeGitFailed, NoticeDiagnosticFailed, NoticeEmpty, NoticeLocalOnly,
     Overview,
     Chat,
@@ -1383,6 +1383,8 @@ impl Text {
             (Self::CodexPreviousTarget, Locale::Es) => "Destino Codex anterior",
             (Self::CodexNextTarget, Locale::En) => "Next Codex target",
             (Self::CodexNextTarget, Locale::Es) => "Destino Codex siguiente",
+            (Self::CodexOpenChatTarget, Locale::En) => "Open configured Codex target for this chat",
+            (Self::CodexOpenChatTarget, Locale::Es) => "Abrir destino Codex configurado para este chat",
             (Self::CodexPreviousResponse, Locale::En) => "Previous response",
             (Self::CodexPreviousResponse, Locale::Es) => "Respuesta anterior",
             (Self::CodexNextResponse, Locale::En) => "Next response",
@@ -1409,6 +1411,8 @@ impl Text {
             (Self::ClaudePreviousTarget, Locale::Es) => "Destino Claude anterior",
             (Self::ClaudeNextTarget, Locale::En) => "Next Claude target",
             (Self::ClaudeNextTarget, Locale::Es) => "Destino Claude siguiente",
+            (Self::ClaudeOpenChatTarget, Locale::En) => "Open configured Claude target for this chat",
+            (Self::ClaudeOpenChatTarget, Locale::Es) => "Abrir destino Claude configurado para este chat",
             (Self::ClaudePreviousPage, Locale::En) => "Previous catalog page",
             (Self::ClaudePreviousPage, Locale::Es) => "Página anterior del catálogo",
             (Self::ClaudeNextPage, Locale::En) => "Next catalog page",

@@ -159,6 +159,24 @@ impl View{
         self.selection.as_ref().and_then(|s|s.mapping.as_ref())
             .is_some_and(|m|m.history_dir==dir&&m.chat==chat)
     }
+    fn chat_target(&self,dir:&Path,chat:&str)->Option<usize>{
+        if !self.ready()||self.stop.is_some()||self.selection_revision==u64::MAX{return None;}
+        let mut matches=self.targets.iter().enumerate().filter(|(_,t)|t.mapping.as_ref()
+            .is_some_and(|m|m.history_dir==dir&&m.chat==chat));
+        let (index,_)=matches.next()?;
+        if index==self.active||matches.next().is_some(){return None;}
+        Some(index)
+    }
+    pub(crate) fn chat_target_control(&self,dir:&Path,chat:&str,chat_generation:u64)->Option<crate::ControlSpec>{
+        let index=self.chat_target(dir,chat)?;
+        Some(crate::ControlSpec{id:"claude-chat-target",label:crate::Text::ClaudeOpenChatTarget,selected:false,
+            action:Some(crate::Action::ClaudeChatTarget{generation:self.generation,chat_generation,index})})
+    }
+    pub(crate) fn open_chat_target(&mut self,dir:&Path,chat:&str,generation:u64,index:usize)->bool{
+        if generation!=self.generation||self.chat_target(dir,chat)!=Some(index){return false;}
+        let Some(selection)=self.targets.get(index).cloned()else{return false;};
+        self.activate(index,selection)
+    }
     pub(crate) fn chat_controls(&self)->Vec<crate::ControlSpec>{
         self.controls().into_iter().filter(|c|matches!(c.id,"claude-stop"|"claude-withdraw-stop")).collect()
     }

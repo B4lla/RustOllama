@@ -54,9 +54,9 @@ impl ReadUi {
         let mut handled=false;
         self.model.update(|m| { handled=m.dispatch(action); });
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if handled&&matches!(action,Action::Select(Panel::Providers|Panel::Chat)|Action::Refresh|Action::CodexRuntime{..}|Action::ServiceReview{command:ai_ui_spike_common::ServiceReviewCommand::HistoryChatPrevious|ai_ui_spike_common::ServiceReviewCommand::HistoryChatNext|ai_ui_spike_common::ServiceReviewCommand::HistoryChatSelect(_)|ai_ui_spike_common::ServiceReviewCommand::CredentialsOpenCodex,..}){self.pump_codex_runtime();}
+        if handled&&matches!(action,Action::Select(Panel::Providers|Panel::Chat)|Action::Refresh|Action::CodexRuntime{..}|Action::CodexChatTarget{..}|Action::ServiceReview{command:ai_ui_spike_common::ServiceReviewCommand::HistoryChatPrevious|ai_ui_spike_common::ServiceReviewCommand::HistoryChatNext|ai_ui_spike_common::ServiceReviewCommand::HistoryChatSelect(_)|ai_ui_spike_common::ServiceReviewCommand::CredentialsOpenCodex,..}){self.pump_codex_runtime();}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if handled&&matches!(action,Action::Select(Panel::Providers|Panel::Chat)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}|Action::ClaudeStop{..}|Action::ServiceReview{command:ai_ui_spike_common::ServiceReviewCommand::HistoryChatPrevious|ai_ui_spike_common::ServiceReviewCommand::HistoryChatNext|ai_ui_spike_common::ServiceReviewCommand::HistoryChatSelect(_)|ai_ui_spike_common::ServiceReviewCommand::CredentialsOpenClaude,..}){self.pump_claude_runtime();}
+        if handled&&matches!(action,Action::Select(Panel::Providers|Panel::Chat)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeChatTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}|Action::ClaudeStop{..}|Action::ServiceReview{command:ai_ui_spike_common::ServiceReviewCommand::HistoryChatPrevious|ai_ui_spike_common::ServiceReviewCommand::HistoryChatNext|ai_ui_spike_common::ServiceReviewCommand::HistoryChatSelect(_)|ai_ui_spike_common::ServiceReviewCommand::CredentialsOpenClaude,..}){self.pump_claude_runtime();}
         self.pump();
         self.pump_diagnostic();
         self.pump_git_capture();
