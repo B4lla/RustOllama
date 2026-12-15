@@ -187,3 +187,6 @@ pub trait Custody {
 /// it uses independently held grant/stop metadata. No secret in this slot.
 pub mod route;
 
+
+#[cfg(feature="connector-mcp-oauth")]
+pub mod oauth;

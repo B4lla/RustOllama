@@ -9,6 +9,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 pub mod custody;
+#[cfg(feature="mcp-broker-custody")]
+pub mod broker_record;
 pub mod revocation;
 #[cfg(feature = "connector-vault-lab")]
 pub mod vault;

@@ -63,6 +63,27 @@ fn key(b: &Binding) -> AccountKey {
     }
 }
 impl Book {
+    pub(crate) fn single_account(&self,b:&Binding)->bool {
+        self.slots.len()==1&&self.slot(b).is_ok()
+    }
+    #[cfg(feature="mcp-broker-custody")]
+    pub(super) fn from_broker_token(t:Token,now:u64)->Self {
+        let b=t.binding.clone();
+        let mut slots=BTreeMap::new();
+        slots.insert(key(&b),Slot{binding:b.clone(),state:SlotState::Ready(t)});
+        Self{scope:b.scope,observed:now,slots}
+    }
+    #[cfg(feature="mcp-broker-custody")]
+    pub(super) fn wipe_broker_token(&mut self){
+        use zeroize::Zeroize;
+        for slot in self.slots.values_mut(){
+            if let SlotState::Ready(t)=&mut slot.state{
+                t.access.zeroize();
+                if let Some(r)=&mut t.refresh{r.secret.zeroize();}
+            }
+        }
+        self.slots.clear();
+    }
     pub fn new(scope: Scope) -> Result<Self, Error> {
         if scope.conversation.is_none() {
             return Err(Error::Invalid);
@@ -181,6 +202,46 @@ impl Book {
                 state: SlotState::Ready(token),
             },
         );
+        Ok(())
+    }
+    #[cfg(feature="mcp-broker-custody")]
+    pub fn take_broker_login(&mut self,manager:&mut ConnectorManager,b:&Binding,
+        now:u64,host_authorized:bool)->Result<Token,Error>{
+        self.observe(now)?;self.installed(manager,b)?;
+        if !host_authorized{return Err(Error::Denied);}
+        let slot=self.slot(b)?;
+        let SlotState::Ready(t)=&slot.state else{return Err(Error::Stale);};
+        if t.generation!=0||t.refresh.is_some(){return Err(Error::Denied);}
+        t.bearer(b,&t.metadata.resource,now)?;
+        let k=key(b);
+        manager.disconnect(&k).map_err(|_|Error::Denied)?;
+        let slot=self.slots.get_mut(&k).ok_or(Error::Stale)?;
+        let SlotState::Ready(token)=std::mem::replace(&mut slot.state,SlotState::Uncertain)
+            else{return Err(Error::Stale);};
+        // Even after a successful transfer the old Book remains retired.
+        // Its same epoch must never be logged in again; F18 now owns it.
+        Ok(token)
+    }
+    /// Failed post-exchange adoption: retire ONLY this account epoch and
+    /// wipe its resident token. Do not disturb an unrelated account or a
+    /// pending revocation/refresh. This does not revoke at the issuer.
+    #[cfg(feature="mcp-broker-custody")]
+    pub fn abandon_broker_login(&mut self,manager:&mut ConnectorManager,b:&Binding)->Result<(),Error>{
+        use zeroize::Zeroize;
+        self.manager(manager,b)?;
+        let k=key(b);
+        self.slot(b)?;
+        let slot=self.slots.get_mut(&k).ok_or(Error::Stale)?;
+        match &mut slot.state{
+            SlotState::Ready(t)=>{
+                t.access.zeroize();
+                if let Some(refresh)=&mut t.refresh{refresh.secret.zeroize();}
+                slot.state=SlotState::Uncertain;
+            },
+            SlotState::Uncertain=>{},
+            _=>return Err(Error::Denied),
+        }
+        manager.disconnect(&k).map_err(|_|Error::Denied)?;
         Ok(())
     }
     pub fn view(&mut self, b: &Binding, now: u64) -> Result<View, Error> {

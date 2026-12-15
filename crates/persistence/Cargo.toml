@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 tool-scope = ["dep:ai-tool-broker"]
+credential-mcp-oauth = ["tool-scope", "ai-tool-broker/mcp-broker-custody"]
 credential-host = ["dep:ai-provider-gateway"]
 credential-linux = ["credential-host", "ai-provider-gateway/linux-credential-store"]
 f24-experiments = ["dep:ai-performance"]

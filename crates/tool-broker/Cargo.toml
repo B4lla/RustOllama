@@ -10,6 +10,8 @@ license.workspace = true
 signed-package-lab = ["dep:ed25519-dalek"]
 oauth-loopback-lab = []
 mcp-http-lab = ["registry-http-lab"]
+mcp-authorized-http-lab = ["mcp-http-lab", "oauth-loopback-lab"]
+mcp-broker-custody = ["mcp-authorized-http-lab", "dep:zeroize"]
 registry-http-lab = ["dep:reqwest"]
 # Standalone laboratory only; never enabled by daemon marketplace.
 connector-vault-lab = ["dep:keyring", "dep:zeroize"]
