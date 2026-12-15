@@ -332,6 +332,17 @@ pub struct PendingResume {
 }
 
 #[cfg(feature="connector-vault-lab")]
+pub struct PendingPark {
+    binding: Binding,
+    reference: super::vault::Reference,
+}
+
+#[cfg(feature="connector-vault-lab")]
+pub struct PendingErase {
+    binding: Binding,
+}
+
+#[cfg(feature="connector-vault-lab")]
 impl Book {
     pub fn preview_park(&mut self,manager:&ConnectorManager,b:&Binding,now:u64,host_authorized:bool)
         ->std::result::Result<super::vault::Plan,super::vault::Error>{
@@ -356,6 +367,67 @@ impl Book {
         let SlotState::Ready(t)=std::mem::replace(&mut slot.state,SlotState::Uncertain)else{return Err(V::Stale);};
         let r=vault.put(permit,t,b,now)?;slot.state=SlotState::Parked(r);Ok(r)
     }
+    /// Keep a successful OS write quarantined until Parked is durable.
+    pub fn stage_park(&mut self,manager:&mut ConnectorManager,b:&Binding,vault:&mut super::vault::Vault,
+        permit:super::vault::Permit,now:u64)->std::result::Result<PendingPark,super::vault::Error>{
+        use super::vault::{Error as V,Operation};
+        self.observe(now).map_err(|_|V::Stale)?;
+        self.installed(manager,b).map_err(|_|V::Denied)?;
+        permit.check(b,Operation::Park,now)?;
+        if !matches!(&self.slot(b).map_err(|_|V::Stale)?.state,SlotState::Ready(_)){return Err(V::Denied);}
+        let k=key(b);
+        manager.disconnect(&k).map_err(|_|V::Denied)?;
+        let slot=self.slots.get_mut(&k).ok_or(V::Stale)?;
+        let SlotState::Ready(token)=std::mem::replace(&mut slot.state,SlotState::Uncertain)else{return Err(V::Stale);};
+        let reference=vault.put(permit,token,b,now)?;
+        Ok(PendingPark{binding:b.clone(),reference})
+    }
+
+    pub fn finish_staged_park(&mut self,manager:&ConnectorManager,b:&Binding,
+        pending:PendingPark,now:u64,journal_parked:bool)
+        ->std::result::Result<super::vault::Reference,super::vault::Error>{
+        use super::vault::Error as V;
+        self.observe(now).map_err(|_|V::Stale)?;
+        self.installed(manager,b).map_err(|_|V::Denied)?;
+        if !journal_parked||&pending.binding!=b
+            ||!matches!(&self.slot(b).map_err(|_|V::Stale)?.state,SlotState::Uncertain){return Err(V::Denied);}
+        self.slots.get_mut(&key(b)).ok_or(V::Stale)?.state=SlotState::Parked(pending.reference);
+        Ok(pending.reference)
+    }
+
+    /// Erase only a journaled old reference, not a resident credential.
+    /// A recovered uncertain or absent slot may be retired without
+    /// pretending that its provider-side token has been revoked.
+    pub fn stage_erase(&mut self,manager:&mut ConnectorManager,b:&Binding,vault:&mut super::vault::Vault,
+        permit:super::vault::Permit,now:u64)->std::result::Result<PendingErase,super::vault::Error>{
+        use super::vault::{Error as V,Operation};
+        self.observe(now).map_err(|_|V::Stale)?;
+        self.manager(manager,b).map_err(|_|V::Denied)?;
+        permit.check(b,Operation::Erase,now)?;
+        let k=key(b);
+        match self.slots.get(&k){
+            Some(s) if &s.binding==b&&matches!(&s.state,SlotState::Parked(r) if *r==permit.reference())=>{},
+            Some(s) if &s.binding==b&&matches!(&s.state,SlotState::Uncertain)=>{},
+            None if self.slots.len()<MAX_ACCOUNTS=>{},
+            _=>return Err(V::Stale),
+        }
+        manager.disconnect(&k).map_err(|_|V::Denied)?;
+        self.slots.insert(k,Slot{binding:b.clone(),state:SlotState::Uncertain});
+        vault.erase(permit,b,now)?;
+        Ok(PendingErase{binding:b.clone()})
+    }
+
+    pub fn finish_staged_erase(&mut self,manager:&ConnectorManager,b:&Binding,pending:PendingErase,
+        now:u64,journal_retired:bool)->std::result::Result<(),super::vault::Error>{
+        use super::vault::Error as V;
+        self.observe(now).map_err(|_|V::Stale)?;
+        self.manager(manager,b).map_err(|_|V::Denied)?;
+        if !journal_retired||&pending.binding!=b
+            ||!matches!(&self.slot(b).map_err(|_|V::Stale)?.state,SlotState::Uncertain){return Err(V::Denied);}
+        self.slots.get_mut(&key(b)).ok_or(V::Stale)?.state=SlotState::Disconnected;
+        Ok(())
+    }
+
     /// Stage a destructive take under an already-authorized journal fence.
     /// The book remains Uncertain even if the OS read/delete succeeds.
     pub fn stage_resume_parked(&mut self,manager:&mut ConnectorManager,b:&Binding,m:&super::Metadata,
