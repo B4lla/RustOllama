@@ -88,8 +88,22 @@ impl<'a> Context<'a>{
         self.refresh(queue,host).await?;
         queue.lifecycle(self.scope).map_err(Error::Scheduler)
     }
+    /// A single event-driven supervisor observation uses the same resolved
+    /// settings for candidates, cancellation leases and the next UTC wake.
+    /// Hosts must also wake on UI attach/detach, settings and release events.
+    pub async fn tick(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host)->Result<DispatchTick>{
+        let budget=self.refresh(queue,host).await?;
+        Ok(DispatchTick{
+            ready:self.ready_within(queue,budget)?,
+            lifecycle:queue.lifecycle(self.scope).map_err(Error::Scheduler)?,
+            next_wakeup_ms:queue.next_wakeup(self.scope).map_err(Error::Scheduler)?,
+        })
+    }
     pub async fn ready(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host)->Result<Vec<(String,u64)>>{
         let budget=self.refresh(queue,host).await?;
+        self.ready_within(queue,budget)
+    }
+    fn ready_within(&self,queue:&scheduler::Scheduler,budget:RunBudget)->Result<Vec<(String,u64)>>{
         let mut result=Vec::new();
         for (job,due) in queue.ready(self.scope).map_err(Error::Scheduler)?{
             let admitted=queue.admitted_job(self.scope,&job).map_err(Error::Scheduler)?;
@@ -169,6 +183,11 @@ impl<'a> Context<'a>{
         },enabled,test_profiles,require_tests).map_err(Error::Harness)?;
         Ok(RunControl{harness,delegated,budget,parent_tokens})
     }
+}
+/// Observation only: every actual claim/start still requires fresh
+/// authorization and settings. The resident host enforces real timers.
+pub struct DispatchTick{
+    pub ready:Vec<(String,u64)>,pub lifecycle:scheduler::Lifecycle,pub next_wakeup_ms:Option<u64>,
 }
 pub struct Children{
     pub limits:delegation::Limits,pub tools:BTreeSet<ToolKind>,

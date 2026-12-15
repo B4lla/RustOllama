@@ -154,3 +154,15 @@ fn detached_keeps_existing_work_and_clock_failure_can_still_drain(){
     assert_eq!(q.set_dispatch_mode(&s,DispatchMode::Attached,true),Err(Error::Clock));
     assert_eq!(q.set_dispatch_mode(&s,DispatchMode::Draining,true).unwrap().cancellation_requested,vec![lease]);
 }
+
+#[test]
+fn drained_queue_wakes_for_expiry_not_new_claim_and_resumes_only_eligible_jobs(){
+    let(s,mut q,j)=setup();
+    q.set_dispatch_mode(&s,DispatchMode::Draining,true).unwrap();
+    assert_eq!(q.next_wakeup(&s),Ok(Some(21)));
+    q.advance(21).unwrap();
+    assert_eq!(q.state(&s,"a",10),Ok(State::Skipped));
+    q.set_dispatch_mode(&s,DispatchMode::Attached,true).unwrap();
+    assert!(q.ready(&s).unwrap().is_empty());
+    assert_eq!(q.claim(&s,"a",10,"w",50,&auth(&s,&j)),Err(Error::State));
+}

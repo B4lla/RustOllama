@@ -209,8 +209,13 @@ impl Scheduler {
                 match r.state {
                     State::Pending => {
                         consider(e.job.expires_ms);
-                        consider(r.occurrence.due_ms);
-                        if !e.paused { consider(r.retry_at); }
+                        // A drained UI has no eligible dispatch, but
+                        // expiration and missed-window transitions still
+                        // need to run. Do not wake solely for a claim.
+                        if self.mode!=DispatchMode::Draining{
+                            consider(r.occurrence.due_ms);
+                            if !e.paused { consider(r.retry_at); }
+                        }
                         if e.job.missed == Missed::Skip || r.attempt > 0 {
                             if let Some(t) = r.occurrence.latest_start_ms.checked_add(1) { consider(t); }
                         }
