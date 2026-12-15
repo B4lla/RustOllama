@@ -203,6 +203,11 @@ impl Group {
         self.state.store(if proven { 2 } else { 3 }, Ordering::Release);
     }
     pub(super) fn is_closed(&self) -> bool { self.closed }
+    pub(super) fn require_closed_empty(&self) -> Result<(), Error> {
+        self.require_closed()?;
+        if self.state.load(Ordering::Acquire) != 2 { return Err(Error::Review); }
+        Ok(())
+    }
     pub(super) fn require_closed(&self) -> Result<(), Error> {
         if !self.attached || !self.closed || self.job.is_some() { return Err(Error::State); }
         Ok(())
@@ -282,6 +287,7 @@ mod tests {
         group.request_close();
         assert!(!witness.attached());
         assert!(!witness.closed_empty());
+        assert!(group.require_closed_empty().is_err());
         assert!(!group.empty_observed());
         assert!(group.observe_empty().is_err());
         assert!(group.require_closed().is_ok());
@@ -309,6 +315,8 @@ mod tests {
         }
         group.request_close();
         assert!(group.empty_observed());
+        assert!(witness.closed_empty());
+        assert!(group.require_closed_empty().is_ok());
         assert!(group.observe_empty().is_err());
     }
     #[test]

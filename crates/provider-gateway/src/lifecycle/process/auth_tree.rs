@@ -136,14 +136,14 @@ impl Tree {
     pub(super) fn job_empty_observed(&self) -> bool {
         self.job.as_ref().is_some_and(|job| job.empty_observed())
     }
-    /// Local cleanup barrier only. On Windows the last job handle has
-    /// been closed; this is NOT proof that all descendants are gone.
-    /// The caller must additionally obtain independent exit evidence.
+    /// Local cleanup barrier only. Windows requires a positive empty-job
+    /// query before handle closure, not merely a kill-on-close request.
+    /// The caller must additionally obtain independent exit/effects evidence.
     pub(super) fn verify_cleanup_barrier(&mut self) -> Result<(), Error> {
         #[cfg(target_os = "linux")]
         if let Some(group) = &mut self.group { group.require_empty()?; }
         #[cfg(windows)]
-        if let Some(job) = &mut self.job { job.require_closed()?; }
+        if let Some(job) = &mut self.job { job.require_closed_empty()?; }
         Ok(())
     }
 }

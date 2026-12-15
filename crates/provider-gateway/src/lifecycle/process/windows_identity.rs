@@ -62,7 +62,12 @@ fn ps_path(p:&Path)->Result<String,Error>{
     Ok(s.into())
 }
 fn valid_sid(s:&str)->bool{
-    s.len()<=184 && s.starts_with("S-1-5-21-") && s.split('-').skip(2).all(|v| !v.is_empty() && v.parse::<u32>().is_ok())
+    if s.len()>184 { return false; }
+    let parts:Vec<_>=s.split('-').collect();
+    // Local/domain accounts and Entra ID account SIDs. Reject system,
+    // built-in groups, incomplete or non-canonical numeric components.
+    let prefix=matches!(parts.as_slice(),["S","1","5","21",_,_,_,_] | ["S","1","12","1",_,_,_,_]);
+    prefix && parts[2..].iter().all(|v|v.parse::<u32>().is_ok_and(|n|n.to_string()==*v))
 }
 #[derive(Deserialize)]
 struct Report { sid:String,directory:bool,protected:bool }
@@ -194,4 +199,19 @@ impl Protection for WindowsProtection{
     if a!=b{return Err(profile_journal::Error::Review);}
     Ok(())
  }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn sid_format_and_path_boundaries(){
+        assert!(valid_sid("S-1-5-21-123-456-789-1001"));
+        assert!(valid_sid("S-1-12-1-12-34-56-78"));
+        assert!(!valid_sid("S-1-5-18"));
+        assert!(!valid_sid("S-1-5-21-123-456-789"));
+        assert!(!valid_sid("S-1-5-21-01-456-789-1001"));
+        assert!(ps_path(Path::new(r"\\?\C:\Users\test")).is_ok());
+        assert!(ps_path(Path::new(r"\\server\share")).is_err());
+    }
 }

@@ -43,12 +43,14 @@ struct Profile {
 impl Profile{
  fn new(principal:Principal,root:&Path,profile:Digest,executable:&Path,binary:Digest,config:Digest)->Result<Self>{
     if principal.profile_identity(root)?!=profile||config==[0;32]{return Err(Error::Review);}
+    principal.private(root.parent().ok_or(Error::Path)?,true,false)?;
     let root_handle=same_file::Handle::from_path(root).map_err(|_|Error::Io)?;
     let this=Self{principal,root:root.into(),root_handle,profile,executable:executable.into(),binary,config};
     this.check()?;
     Ok(this)
  }
  fn check(&self)->Result<()>{
+    self.principal.private(self.root.parent().ok_or(Error::Path)?,true,false)?;
     if self.principal.profile_identity(&self.root)?!=self.profile
       || same_file::Handle::from_path(&self.root).map_err(|_|Error::Io)?!=self.root_handle{
       return Err(Error::Review);
@@ -83,7 +85,7 @@ pub struct WindowsEnrollment{
 impl WindowsEnrollment{
  pub fn new(p:&onboarding::Prepared,principal:Principal,policy:Policy,job:job::Witness)->Result<Self>{
     let r=p.review();
-    if r.account!=policy.account||r.release!=policy.release||r.schema!=policy.schema||r.policy_revision!=policy.policy_revision
+    if principal.owner()?!=r.account.owner||r.account!=policy.account||r.release!=policy.release||r.schema!=policy.schema||r.policy_revision!=policy.policy_revision
        || p.binary()!=policy.executable_sha256||job.fingerprint()!=p.fingerprint()
        ||job.attached()||job.closed_empty()||!opaque(&policy.official_client_id,8,256)
        ||!loopback_redirect(&policy.redirect_uri)||!plans(&policy.personal_plans){return Err(Error::Review);}
@@ -170,7 +172,7 @@ pub struct WindowsLogout{
 impl WindowsLogout{
  pub fn new(p:&logout::Prepared,principal:Principal,policy:Policy,job:job::Witness)->Result<Self>{
     let r=p.review();let fingerprint=p.fingerprint().map_err(|_|Error::Review)?;
-    if policy.account!=r.account||policy.release!=r.release||policy.schema!=r.schema||policy.policy_revision!=r.policy
+    if principal.owner()?!=r.account.owner||policy.account!=r.account||policy.release!=r.release||policy.schema!=r.schema||policy.policy_revision!=r.policy
        ||p.binary()!=policy.executable_sha256||job.fingerprint()!=fingerprint||job.attached()||job.closed_empty()||!plans(&policy.personal_plans){return Err(Error::Review);}
     let profile=Profile::new(principal,p.profile(),r.profile,p.executable(),p.binary(),policy.config_sha256)?;
     profile.credentials()?;
@@ -216,7 +218,7 @@ pub struct WindowsRunProfile{
 }
 impl WindowsRunProfile{
  pub fn new(p:&super::Prepared,s:&SelectionReview,n:&Negotiated,policy:RunPolicy,job:job::Witness,now:u64)->Result<Self>{
-    if policy.account!=s.snapshot.key||policy.negotiated!=*n||policy.release!=s.release||policy.policy_revision!=s.policy
+    if policy.principal.owner()?!=s.snapshot.key.owner||policy.account!=s.snapshot.key||policy.negotiated!=*n||policy.release!=s.release||policy.policy_revision!=s.policy
        ||policy.schema==[0;32]||p.start.release!=s.release||p.start.profile_root!=s.profile||p.start.run!=s.run
        ||p.expected!=policy.executable_sha256||job.fingerprint()!=p.fingerprint()||job.attached()||job.closed_empty()
        ||policy.expires_ms<=now||policy.expires_ms<p.start.deadline_ms||policy.expires_ms>s.expires_ms||policy.expires_ms>n.valid_until_ms
