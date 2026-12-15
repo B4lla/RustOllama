@@ -544,6 +544,7 @@ impl Model {
         {
             let mapped=self.workspace_view.mapped_scope().is_some();
             controls.extend(self.service_review.active_check_controls(self.display.panel));
+            if self.workspace_view.busy()||self.git_capture.busy(){for c in &mut controls{if c.id=="active-files-recheck"{c.action=None;}}}
             controls.retain(|c|c.id!="offline-deactivate-files"||mapped);
             for control in &mut controls{
                 if control.id=="offline-deactivate-files"&&!self.can_deactivate_file_binding(){control.action=None;}
@@ -610,7 +611,12 @@ impl Model {
         let locale=self.locale();self.workspace_view.draft_key(revision,key,locale)
     }
     pub fn workspace_ready(&self) -> bool { self.workspace_view.ready() }
-    pub fn take_workspace(&mut self) -> Option<WorkspaceRequest> { self.workspace_view.take() }
+    pub fn take_workspace(&mut self) -> Option<WorkspaceRequest> {
+        let request=self.workspace_view.take()?;
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        let request={let mut r=request;if self.workspace_view.mapped_scope().is_some(){r.bind_scope(self.service_review.operation_scope());}r};
+        Some(request)
+    }
     pub fn complete_workspace(&mut self, completion: WorkspaceCompletion) -> bool {
         let was_write=self.workspace_view.mutation_in_flight();
         let locale = self.locale();
@@ -650,10 +656,10 @@ impl Model {
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
             let busy=self.workspace_view.mutation_in_flight()||self.git_capture.mutation_in_flight()||self.service_review.database_write_in_flight();
-            let (changed,notice)=self.service_review.active_check_tick(self.display.panel,!busy);
+            let (changed,notice)=self.service_review.active_check_tick(self.display.panel,!busy&&!self.workspace_view.busy()&&!self.git_capture.busy());
             if notice.is_some(){self.notify(self.display.panel,notifications::Kind::ServiceReviewFailed);}
             #[cfg(feature="manual-pty")]
-            let stopped=if !self.mapped_scope_current()&&!self.service_review.active_check_pending(){self.manual_pty.suspend_expired_project()}else{false};
+            let stopped=if self.service_review.active_scope_requires_stop(){self.manual_pty.suspend_expired_project()}else{false};
             #[cfg(not(feature="manual-pty"))]
             let stopped=false;
             let reconciled=if !busy{self.reconcile_active_scope()}else{false};
@@ -724,7 +730,12 @@ impl Model {
         let locale=self.locale();self.git_capture.commit_key(revision,key,locale)
     }
     pub fn git_capture_ready(&self) -> bool { self.git_capture.ready() }
-    pub fn take_git_capture(&mut self) -> Option<GitCaptureRequest> { self.git_capture.take() }
+    pub fn take_git_capture(&mut self) -> Option<GitCaptureRequest> {
+        let request=self.git_capture.take()?;
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        let request={let mut r=request;if self.workspace_view.mapped_scope().is_some(){r.bind_scope(self.service_review.operation_scope());}r};
+        Some(request)
+    }
     pub fn complete_git_capture(&mut self, completion: GitCaptureCompletion) -> bool {
         let locale = self.locale();
         let accepted=self.git_capture.complete(completion, locale);
@@ -792,6 +803,7 @@ impl Model {
                 if panel!=self.display.panel{return false;}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 if matches!(command,ServiceReviewCommand::RecheckActiveFiles|ServiceReviewCommand::PollActiveFiles){
+                    if command==ServiceReviewCommand::RecheckActiveFiles&&(self.workspace_view.busy()||self.git_capture.busy()){return false;}
                     let (changed,notice)=self.service_review.apply_active_check(panel,revision,command);
                     if changed{let _=self.reconcile_active_scope();}
                     if notice.is_some(){self.notify(panel,notifications::Kind::ServiceReviewFailed);}
