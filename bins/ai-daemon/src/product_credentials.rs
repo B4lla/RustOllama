@@ -1306,11 +1306,15 @@ impl CredentialInventory{
         self.serve_summary(summary).await
     }
     async fn serve_summary(&self,summary:Summary)->Result<bool,ControlError>{
+        self.serve_with(|uid,request|inventory_reply(&self.instance,summary,uid,request)).await
+    }
+    async fn serve_with<F,Fut>(&self,handler:F)->Result<bool,ControlError>
+    where F:FnOnce(u32,wire::Request)->Fut,Fut:std::future::Future<Output=wire::Reply>{
         let peer=match tokio::time::timeout(std::time::Duration::from_millis(5),self.listener.accept()).await{
             Err(_)=>return Ok(false),Ok(Err(e))=>return Err(e),Ok(Ok(peer))=>peer,
         };
         match tokio::time::timeout(std::time::Duration::from_millis(100),
-            linux::product_credentials_session(peer,|uid,request|inventory_reply(&self.instance,summary,uid,request))).await{
+            linux::product_credentials_session(peer,handler)).await{
             Err(_)=>Ok(false),Ok(Err(e))=>Err(e),Ok(Ok(()))=>Ok(true),
         }
     }
