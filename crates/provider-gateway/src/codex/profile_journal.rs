@@ -870,6 +870,24 @@ impl Journal {
         }
         Ok(())
     }
+    /// Before sending the first prompt on a newly opened native thread,
+    /// compare the verified mapping against *all* durable checkpoints.
+    /// Book alone cannot detect an alias to a conversation that was not
+    /// loaded after restarting the daemon.
+    pub(crate) fn check_new_native(&self,anchor:Anchor,segment:&Segment,generation:u64,
+        run:&RunId,native:Digest)->Result<(),Error>{
+        if self.anchor()?!=anchor||!nonzero(native){return Err(Error::Review);}
+        let account=&segment.thread.binding().selection().account;
+        self.check_run(account,generation,run)?;
+        let key=Key::from(account);
+        let claim=self.state.scoped.get(&key).ok_or(Error::State)?;
+        let stamp=Stamp::from_segment(segment).ok_or(Error::Review)?;
+        if claim.stamp!=stamp||claim.previous.is_some()
+            ||self.state.checkpoints.values().any(|saved|saved.native==native||saved.stamp.thread==stamp.thread){
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
     /// Host implementation helper for pinned polling. A current journal
     /// hold is necessary but does not replace the central broker/registry,
     /// authenticated schema, OS isolation or entitlement review.

@@ -82,11 +82,13 @@ impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
         }), chat: None,transcript:None })
     }
     pub(crate) fn validate_native_mapping(&mut self,thread:&NativeThreadRef,digest:Digest)->Result<(),Error>{
-        self.active()?;
         if self.authority.projected_native_digest(thread)?.is_some_and(|expected|expected!=digest){
             return Err(Error::Correlation);
         }
-        Ok(())
+        let State::Active(run)=&self.state else{return Err(Error::Unsupported);};
+        let anchor=self.store.current().map_err(|_|Error::Unsupported)?;
+        self.journal.check_new_native(anchor,&run.segment,run.generation,&run.lease.run,digest)
+            .map_err(|_|Error::Correlation)
     }
     pub(crate) fn enable_chat_capture(&mut self) -> Result<(), Error> {
         self.active()?;
