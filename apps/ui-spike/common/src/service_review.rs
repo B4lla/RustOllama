@@ -2117,6 +2117,39 @@ mod tests{
         assert!(v.action(Panel::Providers,Command::CredentialsNextPage).is_none());
         Ok(())
     }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]fn claude_diagnostic_receipt_keeps_inventory_and_invalidates_selection()->io::Result<()>{
+        use ai_ipc::product_credentials::{self as wire,Reply,State,Account,Operation,Request,ClaudeDiagnostic,ClaudeDiagnosticSnapshot};
+        let dir=tempfile::tempdir()?;
+        let mut v=View::default();v.configure_credentials(dir.path().to_owned());
+        let accounts=["claude-one","claude-two"].into_iter().map(|id|Account{id:id.into(),epoch:1,
+            provider:"claude".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None}).collect();
+        v.result=Some((Panel::Providers,Ok(Review::Credentials(Reply{version:wire::VERSION,sequence:1,
+            state:State::Suspended as i32,accounts,..Default::default()}))));
+        v.provider_selected=Some(0);
+        assert!(v.action(Panel::Providers,Command::ClaudeDiagnosticRead).is_some());
+        assert!(v.action(Panel::Providers,Command::CredentialsOpenCodex).is_none());
+        let request=Request{version:wire::VERSION,sequence:2,operation:Operation::ClaudeDiagnostic as i32,
+            after_id:"claude-one".into(),after_epoch:0};
+        let reply=Reply{version:wire::VERSION,sequence:2,state:State::Suspended as i32,
+            claude_diagnostic:Some(ClaudeDiagnostic{profile_id:"claude-one".into(),login:"reported_claude_ai".into(),
+                plan:"max".into(),identity_present:true,expiry_present:false,remaining_ms:10_000}),..Default::default()};
+        let sample=ClaudeDiagnosticSnapshot::from_reply(&request,reply,std::time::Instant::now())
+            .map_err(|_|io::Error::other("diagnostic fixture rejected"))?;
+        let(tx,rx)=mpsc::sync_channel(1);
+        tx.send(Ok(Review::ClaudeDiagnostic{profile:"claude-one".into(),result:Ok(sample)}))
+            .map_err(|_|io::Error::other("diagnostic fixture disconnected"))?;
+        v.pending=Some(Pending{panel:Panel::Providers,cancel:Arc::new(AtomicBool::new(false)),rx});
+        assert!(v.poll(Panel::Providers).is_none());
+        assert_eq!(v.provider_count(),2);
+        assert!(v.lines(Panel::Providers,Locale::En).iter().any(|r|r.contains("Reported plan: max")));
+        assert!(v.apply(Panel::Providers,v.revision,Command::ProviderNext).0);
+        assert!(v.credential_diagnostic.is_none());
+        assert!(v.action(Panel::Providers,Command::ClaudeDiagnosticRead).is_some());
+        v.navigate(Panel::Providers,Panel::Library);
+        assert!(v.action(Panel::Providers,Command::ClaudeDiagnosticRead).is_none());
+        Ok(())
+    }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
         let args=vec!["fixtures".into(),"--planning-review".into(),root.join("context").into_os_string(),"-".into()];
