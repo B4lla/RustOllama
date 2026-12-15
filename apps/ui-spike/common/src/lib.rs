@@ -524,6 +524,14 @@ impl Model {
         if self.service_review.file_binding(self.display.panel).is_some_and(|b|!self.can_activate_file_binding(b)){
             lines.push(self.text(Text::OfflineFilesBlocked).into());
         }
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if matches!(self.display.panel,Panel::Chat|Panel::Library){
+            if let Some(scope)=self.workspace_view.mapped_scope(){
+                lines.push(format!("{}: {scope}",self.text(Text::OfflineActiveFileScope)));
+                lines.push(self.text(Text::OfflineUnmapBeforeSwitch).into());
+                if !self.can_deactivate_file_binding(){lines.push(self.text(Text::OfflineFilesBlocked).into());}
+            }
+        }
         lines
     }
     pub fn offline_markdown_blocks(&self)->Vec<Block>{self.service_review.markdown_blocks(self.display.panel)}
@@ -532,7 +540,15 @@ impl Model {
         controls.extend(self.service_review.controls(self.display.panel));
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
-            if self.composer.has_draft(){for control in &mut controls{if let Some(Action::ServiceReview{panel,command,..})=control.action{if self.service_review.changes_chat_scope(panel,command){control.action=None;}}}}
+            let mapped=self.workspace_view.mapped_scope().is_some();
+            controls.retain(|c|c.id!="offline-deactivate-files"||mapped);
+            for control in &mut controls{
+                if control.id=="offline-deactivate-files"&&!self.can_deactivate_file_binding(){control.action=None;}
+                if let Some(Action::ServiceReview{panel,command,..})=control.action{
+                    if (self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command))||
+                        (mapped&&self.service_review.changes_mapped_scope(panel,command)){control.action=None;}
+                }
+            }
             if let Some(binding)=self.service_review.file_binding(self.display.panel){
                 if !self.can_activate_file_binding(binding){
                     for control in &mut controls{if control.id=="offline-activate-files"{control.action=None;}}
@@ -608,9 +624,16 @@ impl Model {
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     fn can_activate_file_binding(&self,binding:&db_review::FileBinding)->bool{
-        if !self.workspace_view.can_switch_files(binding){return false;}
+        if !self.workspace_view.can_switch_files(binding)||!self.git_capture.can_map_project(&binding.root,&binding.label(),binding.write_lab){return false;}
         #[cfg(feature="manual-pty")]
         if !self.manual_pty.can_map_project(&binding.root,&binding.label(),binding.write_lab){return false;}
+        true
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    fn can_deactivate_file_binding(&self)->bool{
+        if !self.workspace_view.can_unmap_files()||!self.git_capture.can_unmap_project(){return false;}
+        #[cfg(feature="manual-pty")]
+        if !self.manual_pty.can_unmap_project(){return false;}
         true
     }
     fn mapped_terminal_blocks_git(&self)->bool{
@@ -707,9 +730,17 @@ impl Model {
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
-                if self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command){return false;}
+                if (self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command))||(self.workspace_view.mapped_scope().is_some()&&self.service_review.changes_mapped_scope(panel,command)){return false;}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 let before_chat=self.service_review.selected_chat_id();
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if command==ServiceReviewCommand::DeactivateFiles{
+                    if !self.can_deactivate_file_binding()||!self.service_review.deactivate_files(panel,revision){return false;}
+                    if !self.workspace_view.unmap_files(){return false;}
+                    #[cfg(feature="manual-pty")]
+                    if !self.manual_pty.unmap_project(){return false;}
+                    return self.git_capture.unmap_project();
+                }
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 if command==ServiceReviewCommand::ActivateFiles{
                     let Some(binding)=self.service_review.file_binding(panel)else{return false;};
