@@ -1,4 +1,4 @@
-//! Explicit opt-in local journal for one confirmed append across explicit chat grants. Plaintext in a
+//! Explicit opt-in local journal for one confirmed append per explicit chat grant. Plaintext in a
 //! private owner directory, not encrypted. Same-UID hostile code is out of scope.
 use super::{Config,DraftEntry,Frozen,Request,Operation,history};
 use fs2::FileExt;
@@ -9,6 +9,7 @@ const RECORD:&str="history-pending-v1.json";
 const STAGING:&str="history-pending-v1.tmp";
 const LOCK:&str="history-pending-v1.lock";
 const LIMIT:u64=64*1024;
+const SET_LIMIT:u64=LIMIT*history::MAX_CHAT_GRANTS as u64+4096;
 const DRAFT_RECORD:&str="history-drafts-v1.json";
 const DRAFT_STAGING:&str="history-drafts-v1.tmp";
 const DRAFT_LIMIT:u64=512*1024;
@@ -22,16 +23,27 @@ fn check_file(path:&Path,uid:u32)->io::Result<fs::Metadata>{
     if !m.is_file()||m.uid()!=uid||m.mode()&0o777!=0o600||m.nlink()!=1{return Err(invalid());}Ok(m)
 }
 fn same(a:&fs::Metadata,b:&fs::Metadata)->bool{a.dev()==b.dev()&&a.ino()==b.ino()&&a.uid()==b.uid()&&a.mode()==b.mode()&&a.nlink()==b.nlink()}
-#[derive(Serialize,Deserialize,PartialEq,Eq)]
+#[derive(Clone,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Record{version:u32,daemon:String,dev:u64,ino:u64,chat:String,id:String,body:String}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope{record:Record,sha256:String}
-fn digest(record:&Record)->io::Result<String>{
+fn digest(record:&impl Serialize)->io::Result<String>{
     let bytes=serde_json::to_vec(record).map_err(|_|invalid())?;
     Ok(Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect())
 }
+// The same record pathname and lock intentionally make old clients fail closed
+// when a v2 set is present. A valid legacy single record is still readable.
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordSet{version:u32,records:Vec<Record>}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetEnvelope{set:RecordSet,sha256:String}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored{Legacy(Envelope),Multiple(SetEnvelope)}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DraftRecord{version:u32,daemon:String,dev:u64,ino:u64,entries:Vec<DraftEntry>}
@@ -86,22 +98,38 @@ impl Journal{
         Ok(Record{version:1,daemon:self.daemon.to_str().ok_or_else(invalid)?.into(),dev:self.daemon_identity.0,ino:self.daemon_identity.1,
             chat:r.chat.clone(),id:r.message_id.clone(),body:r.body.clone()})
     }
-    fn load_record(&self)->io::Result<Option<Record>>{
+    fn load_records(&self)->io::Result<Vec<Record>>{
         self.check_roots()?;self.check_staging()?;let path=self.root.join(RECORD);
-        let before=match check_file(&path,self.uid){Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
-        if before.len()>LIMIT{return Err(invalid());}
+        let before=match check_file(&path,self.uid){Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e)};
+        if before.len()>SET_LIMIT{return Err(invalid());}
         let f=File::open(&path)?;if !same(&before,&f.metadata()?){return Err(invalid());}
-        let mut bytes=Vec::new();f.take(LIMIT+1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64!=before.len()||bytes.len() as u64>LIMIT{return Err(invalid());}
-        let envelope:Envelope=serde_json::from_slice(&bytes).map_err(|_|invalid())?;
-        if envelope.sha256!=digest(&envelope.record)?{return Err(invalid());}
-        Ok(Some(envelope.record))
+        let mut bytes=Vec::new();f.take(SET_LIMIT+1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64!=before.len()||bytes.len() as u64>SET_LIMIT{return Err(invalid());}
+        let stored:Stored=serde_json::from_slice(&bytes).map_err(|_|invalid())?;
+        let records=match stored{
+            Stored::Legacy(e)=>{
+                if before.len()>LIMIT||e.sha256!=digest(&e.record)?{return Err(invalid());}
+                vec![e.record]
+            }
+            Stored::Multiple(e)=>{
+                if e.set.version!=2||e.sha256!=digest(&e.set)?{return Err(invalid());}
+                e.set.records
+            }
+        };
+        if records.is_empty()||records.len()>history::MAX_CHAT_GRANTS{return Err(invalid());}
+        for (i,record) in records.iter().enumerate(){
+            if records[..i].iter().any(|old|old.chat==record.chat){return Err(invalid());}
+            let r=Request{version:history::VERSION,operation:Operation::AppendUser as i32,chat:record.chat.clone(),
+                message_id:record.id.clone(),body:record.body.clone(),..Default::default()};
+            if self.record(&r)?!=*record||serde_json::to_vec(record).map_err(|_|invalid())?.len() as u64>LIMIT{return Err(invalid());}
+        }
+        Ok(records)
     }
-    pub(super) fn pending_chat(&self)->io::Result<Option<String>>{
-        Ok(self.load_record()?.map(|record|record.chat))
+    pub(super) fn pending_chats(&self)->io::Result<Vec<String>>{
+        Ok(self.load_records()?.into_iter().map(|record|record.chat).collect())
     }
     pub(super) fn recover(&self,config:&Config)->io::Result<Option<Frozen>>{
-        let Some(record)=self.load_record()? else{return Ok(None);};
+        let Some(record)=self.load_records()?.into_iter().find(|r|r.chat==config.chat().as_str()) else{return Ok(None);};
         let r=config.append_request(&record.id,&record.body).map_err(|_|invalid())?;
         if self.record(&r)?!=record{return Err(invalid());}
         // No composer generation survives a restart; the frozen request does.
@@ -136,7 +164,7 @@ impl Journal{
     }
     pub(super) fn save_drafts(&self,entries:&[DraftEntry])->io::Result<()>{
         self.load_drafts()?;
-        if self.load_record()?.is_some(){return Err(invalid());}
+        if !self.load_records()?.is_empty(){return Err(invalid());}
         let record=DraftRecord{version:1,daemon:self.daemon.to_str().ok_or_else(invalid)?.into(),
             dev:self.daemon_identity.0,ino:self.daemon_identity.1,entries:entries.to_vec()};
         let bytes=serde_json::to_vec(&DraftEnvelope{sha256:draft_digest(&record)?,record}).map_err(|_|invalid())?;
@@ -151,30 +179,39 @@ impl Journal{
         if self.load_drafts()?.is_some(){fs::remove_file(self.root.join(DRAFT_RECORD))?;}
         self.sync_root()
     }
-    pub(super) fn persist(&self,r:&Request)->io::Result<()>{
-        let record=self.record(r)?;
-        // Before admitting an append, invalidate any older text-only snapshot.
-        // Otherwise an acknowledged message could be restored as a fresh draft.
-        self.clear_drafts()?;
-        if let Some(existing)=self.load_record()?{
-            if existing!=record{return Err(invalid());}
-            // Also covers a previous rename whose directory sync failed.
-            return self.sync_root();
-        }
-        let bytes=serde_json::to_vec(&Envelope{sha256:digest(&record)?,record}).map_err(|_|invalid())?;
-        if bytes.len() as u64>LIMIT{return Err(invalid());}
+    fn write_records(&self,records:Vec<Record>)->io::Result<()>{
+        if records.is_empty(){return Err(invalid());}
+        let set=RecordSet{version:2,records};
+        let bytes=serde_json::to_vec(&SetEnvelope{sha256:digest(&set)?,set}).map_err(|_|invalid())?;
+        if bytes.len() as u64>SET_LIMIT{return Err(invalid());}
         let temp=self.root.join(STAGING);let target=self.root.join(RECORD);
         let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
         file.write_all(&bytes)?;file.sync_all()?;drop(file);
-        // All cooperating clients hold the exclusive lock. No overwrite.
-        if fs::symlink_metadata(&target).is_ok(){return Err(invalid());}
+        // All cooperating clients hold the exclusive lock. Atomic replacement
+        // preserves all other confirmed requests, including on partial failure.
         fs::rename(&temp,&target)?;self.sync_root()
+    }
+    pub(super) fn persist(&self,r:&Request)->io::Result<()>{
+        let record=self.record(r)?;
+        let mut records=self.load_records()?;
+        if let Some(existing)=records.iter().find(|old|old.chat==record.chat){
+            if existing!=&record{return Err(invalid());}
+            return self.sync_root();
+        }
+        if records.len()>=history::MAX_CHAT_GRANTS||serde_json::to_vec(&record).map_err(|_|invalid())?.len() as u64>LIMIT{return Err(invalid());}
+        // Invalidate any earlier text snapshot before admitting an append.
+        self.clear_drafts()?;
+        records.push(record);records.sort_by(|a,b|a.chat.cmp(&b.chat));
+        self.write_records(records)
     }
     pub(super) fn acknowledge(&self,r:&Request)->io::Result<()>{
         let expected=self.record(r)?;
-        if let Some(existing)=self.load_record()?{
-            if existing!=expected{return Err(invalid());}
-            fs::remove_file(self.root.join(RECORD))?;
+        let mut records=self.load_records()?;
+        if let Some(index)=records.iter().position(|old|old.chat==expected.chat){
+            if records[index]!=expected{return Err(invalid());}
+            records.remove(index);
+            if records.is_empty(){fs::remove_file(self.root.join(RECORD))?;}
+            else{return self.write_records(records);}
         }
         self.sync_root()
     }
@@ -198,30 +235,43 @@ mod tests{
         let j=c.journal.as_ref().ok_or_else(invalid)?;
         let f=j.recover(&c)?.ok_or_else(invalid)?;assert_eq!(f.request,r);assert!(f.token.is_none());
         let other=Config{directory:c.directory.clone(),chat:ai_domain::ConversationId::parse("other").map_err(|_|invalid())?,chats:vec![],journal:None};
-        assert!(j.recover(&other).is_err());j.acknowledge(&r)?;assert!(j.recover(&c)?.is_none());Ok(())
+        assert!(j.recover(&other)?.is_none());j.acknowledge(&r)?;assert!(j.recover(&c)?.is_none());Ok(())
     }
-    #[test]fn multi_chat_journal_restores_exact_grant_and_preserves_durability()->io::Result<()>{
+    #[test]fn multi_chat_journal_recovers_legacy_and_multiple_exact_grants()->io::Result<()>{
         let root=private()?;let daemon=private()?;
         let args=|grants:&str|vec!["fixtures".into(),"--history-ipc".into(),
             daemon.path().as_os_str().to_owned(),grants.into(),"--durable-outbox".into(),root.path().as_os_str().to_owned()];
-        let request={
+        let (first,second)={
             let (_,Some(mut c))=super::super::split_startup_args(args("a,b"))?else{panic!("config")};
-            let mut out=super::super::Outbox::recover(&c)?;
-            assert!(c.switch(true));out.reset_idle_target();
-            assert!(out.lines(crate::Locale::En).iter().any(|s|s.contains("Durable local outbox")));
-            let r=c.append_request("stable","message").map_err(|_|invalid())?;
-            c.journal.as_ref().ok_or_else(invalid)?.persist(&r)?;
-            assert!(!c.switch(false));r
+            let first=c.append_request("stable-a","first").map_err(|_|invalid())?;
+            // Write a legacy v1 envelope to exercise real backward recovery.
+            let j=c.journal.as_ref().ok_or_else(invalid)?;
+            let record=j.record(&first)?;
+            let bytes=serde_json::to_vec(&Envelope{sha256:digest(&record)?,record}).map_err(|_|invalid())?;
+            let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(root.path().join(RECORD))?;
+            f.write_all(&bytes)?;f.sync_all()?;drop(f);
+            assert!(super::super::Outbox::recover(&c)?.uncertain());
+            assert!(c.switch(true));
+            let second=c.append_request("stable-b","second").map_err(|_|invalid())?;
+            let j=c.journal.as_ref().ok_or_else(invalid)?;
+            j.persist(&second)?;j.persist(&second)?;
+            assert_eq!(j.pending_chats()?,vec!["a".to_owned(),"b".to_owned()]);
+            let bad=c.append_request("other","different").map_err(|_|invalid())?;
+            assert!(j.persist(&bad).is_err());assert!(j.acknowledge(&bad).is_err());
+            (first,second)
         };
         assert!(super::super::split_startup_args(args("a,c")).is_err());
-        let (_,Some(mut c))=super::super::split_startup_args(args("c,a,b"))?else{panic!("config")};
+        let (_,Some(mut c))=super::super::split_startup_args(args("c,b,a"))?else{panic!("config")};
         assert_eq!(c.chat().as_str(),"b");
-        let out=super::super::Outbox::recover(&c)?;
-        assert!(out.uncertain());assert!(!c.switch(false));
+        assert!(super::super::Outbox::recover(&c)?.uncertain());
         let j=c.journal.as_ref().ok_or_else(invalid)?;
-        assert_eq!(j.recover(&c)?.ok_or_else(invalid)?.request,request);
-        j.acknowledge(&request)?;
-        assert!(c.switch(false));assert_eq!(c.chat().as_str(),"a");Ok(())
+        assert_eq!(j.recover(&c)?.ok_or_else(invalid)?.request,second);
+        j.acknowledge(&second)?;
+        assert_eq!(j.pending_chats()?,vec!["a".to_owned()]);
+        assert!(c.switch(true));assert_eq!(c.chat().as_str(),"a");
+        let j=c.journal.as_ref().ok_or_else(invalid)?;
+        assert_eq!(j.recover(&c)?.ok_or_else(invalid)?.request,first);
+        j.acknowledge(&first)?;assert!(j.pending_chats()?.is_empty());Ok(())
     }
     #[test]fn draft_checkpoint_is_scoped_and_invalidated_before_append()->io::Result<()>{
         let root=private()?;let daemon=private()?;
@@ -263,6 +313,6 @@ mod tests{
         fs::remove_file(root.path().join(STAGING))?;
         let j=Journal::open(root.path(),daemon.path())?;
         let path=root.path().join(RECORD);let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-        f.write_all(b"{}")?;assert!(j.load_record().is_err());Ok(())
+        f.write_all(b"{}")?;assert!(j.load_records().is_err());Ok(())
     }
 }

@@ -36,6 +36,23 @@ impl Config{
     }
     pub(crate) fn chats(&self)->&[ConversationId]{&self.chats}
     pub(crate) fn checkpoint_enabled(&self)->bool{self.journal.is_some()}
+    pub(crate) fn for_chat(&self,chat:&ConversationId)->Option<Self>{
+        self.chats.contains(chat).then(||Self{chat:chat.clone(),..self.clone()})
+    }
+    fn pending_chats(&self)->io::Result<Vec<String>>{
+        let Some(j)=&self.journal else{return Ok(Vec::new());};
+        let pending=j.pending_chats()?;
+        if pending.iter().any(|id|!self.chats.iter().any(|chat|chat.as_str()==id)){
+            return Err(io::Error::other("pending history request outside configured grant set"));
+        }
+        Ok(pending)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_persist(&self,id:&str,body:&str)->io::Result<()>{
+        let j=self.journal.as_ref().ok_or_else(||io::Error::other("journal required"))?;
+        let request=self.append_request(id,body).map_err(|_|io::Error::other("invalid request"))?;
+        j.persist(&request)
+    }
     fn validate_drafts(&self,entries:&[DraftEntry])->io::Result<()>{
         if entries.len()!=self.chats.len()||entries.iter().any(|e|!e.valid())
             ||self.chats.iter().any(|c|entries.iter().filter(|e|e.chat==c.as_str()).count()!=1){
@@ -47,14 +64,14 @@ impl Config{
         let Some(j)=&self.journal else{return Ok(None);};
         let Some(entries)=j.load_drafts()?else{return Ok(None);};
         self.validate_drafts(&entries)?;
-        if j.pending_chat()?.is_some(){return Err(io::Error::other("draft checkpoint conflicts with pending outbox"));}
+        if !j.pending_chats()?.is_empty(){return Err(io::Error::other("draft checkpoint conflicts with pending outbox"));}
         Ok(Some(entries))
     }
     pub(crate) fn write_drafts(&self,entries:Option<&[DraftEntry]>)->io::Result<()>{
         let j=self.journal.as_ref().ok_or_else(||io::Error::other("durable outbox required"))?;
         // Never overwrite an unreadable or differently scoped checkpoint.
         self.load_drafts()?;
-        if j.pending_chat()?.is_some(){return Err(io::Error::other("pending outbox"));}
+        if !j.pending_chats()?.is_empty(){return Err(io::Error::other("pending outbox"));}
         match entries{
             Some(entries)=>{self.validate_drafts(entries)?;j.save_drafts(entries)}
             None=>j.clear_drafts(),
@@ -65,8 +82,8 @@ impl Config{
     }
     pub(crate) fn select(&mut self,index:u8)->bool{
         if !self.can_select(index){return false;}
-        // Do not change target while a confirmed request or incomplete journal exists.
-        if self.journal.as_ref().is_some_and(|j|!matches!(j.pending_chat(),Ok(None))){return false;}
+        // All pending records must still belong to this explicit grant set.
+        if self.pending_chats().is_err(){return false;}
         self.chat=self.chats[usize::from(index)].clone();true
     }
     pub(crate) fn switch(&mut self,forward:bool)->bool{
@@ -109,7 +126,7 @@ impl Config{
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--history-ipc").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, one to sixteen comma-separated chat IDs and optionally --durable-outbox for one pending message across the list");
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, one to sixteen comma-separated chat IDs and optionally --durable-outbox for one pending message per chat");
     let i=positions[0];if positions.len()!=1||i==0{return Err(invalid());}
     let tail=args.split_off(i);let [_,dir,chat,extra @ ..]=tail.as_slice()else{return Err(invalid());};
     let directory=PathBuf::from(dir);if !directory.is_absolute(){return Err(invalid());}
@@ -120,15 +137,17 @@ pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsStri
         [flag,root] if flag=="--durable-outbox"&&PathBuf::from(root).is_absolute()=>Some(Arc::new(journal::Journal::open(&PathBuf::from(root),&directory)?)),
         _=>return Err(invalid()),
     };
-    // Recovery may select a non-first grant, but must never add a grant.
-    // Validate the entire record against the exact selected destination before UI startup.
+    // Recover all records under the explicit grant set; prefer the first
+    // pending chat in configured order, without adding any grant.
     if let Some(j)=&journal{
-        if let Some(pending)=j.pending_chat()?{
-            chat=chats.iter().find(|c|c.as_str()==pending.as_str()).ok_or_else(invalid)?.clone();
+        let pending=j.pending_chats()?;
+        if pending.iter().any(|id|!chats.iter().any(|c|c.as_str()==id)){return Err(invalid());}
+        if let Some(first)=chats.iter().find(|c|pending.iter().any(|id|c.as_str()==id)){
+            chat=first.clone();
         }
     }
     let config=Config{directory,chat,chats,journal};
-    if let Some(j)=&config.journal{j.recover(&config)?;}
+    config.pending_chats()?;
     Ok((args,Some(config)))
 }
 pub(crate) struct Snapshot{reply:Reply}
@@ -187,8 +206,11 @@ enum Phase{Idle,Review(Frozen),Running(Frozen,Receiver<Result<u64,Failure>>),Unc
 pub(crate) struct Outbox{phase:Phase,last_saved:Option<ComposerToken>,durable:bool,journal_error:bool}
 impl Default for Outbox{fn default()->Self{Self{phase:Phase::Idle,last_saved:None,durable:false,journal_error:false}}}
 impl Outbox{
+    pub(crate) fn empty_for(config:&Config)->Self{
+        Self{durable:config.journal.is_some(),..Self::default()}
+    }
     pub(crate) fn recover(config:&Config)->io::Result<Self>{
-        let mut out=Self::default();out.durable=config.journal.is_some();
+        let mut out=Self::empty_for(config);
         if let Some(j)=&config.journal{if let Some(f)=j.recover(config)?{out.phase=Phase::Uncertain(f);}}
         Ok(out)
     }
@@ -229,6 +251,7 @@ impl Outbox{
     }
     pub(crate) fn acknowledge(&mut self,config:&Config)->bool{
         let Phase::Saved(f,_) = &self.phase else{return false;};
+        if f.request.chat!=config.chat().as_str(){return false;}
         if let Some(j)=&config.journal{if j.acknowledge(&f.request).is_err(){self.journal_error=true;return false;}}
         self.last_saved=f.token;self.phase=Phase::Idle;self.journal_error=false;true
     }
