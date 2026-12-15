@@ -189,6 +189,22 @@ mod tests {
         assert!(validate_reply(&q,&r).is_ok());
     }
     #[test]
+    fn client_diagnostic_cannot_outlive_exchange_or_change_profile(){
+        use std::time::{Duration,Instant};
+        let q=Request{version:VERSION,sequence:1,operation:Operation::ClaudeDiagnostic as i32,
+            after_id:"one".into(),..Default::default()};
+        let r=Reply{version:VERSION,sequence:1,state:State::Suspended as i32,
+            claude_diagnostic:Some(ClaudeDiagnostic{profile_id:"one".into(),login:"signed_out".into(),
+                plan:"unknown".into(),identity_present:false,expiry_present:false,remaining_ms:10_000}),..Default::default()};
+        let sample=ClaudeDiagnosticSnapshot::from_reply(&q,r.clone(),Instant::now())
+            .expect("fresh exact diagnostic");
+        assert!(sample.current("one").is_some());
+        assert!(sample.current("two").is_none());
+        assert!(ClaudeDiagnosticSnapshot::from_reply(&q,r.clone(),Instant::now()-Duration::from_secs(11)).is_err());
+        let ordinary=Request{operation:Operation::CurrentAccounts as i32,after_id:String::new(),..q};
+        assert!(validate_reply(&ordinary,&r).is_err());
+    }
+    #[test]
     fn current_catalogue_rejects_repeated_ids_even_with_new_epoch() {
         let q = Request {version:VERSION,sequence:1,operation:Operation::CurrentAccounts as i32,..Default::default()};
         let row=Account{id:"a".into(),epoch:2,provider:"codex".into(),billing:"subscription".into(),bound_ms:10,revoked_ms:None};
