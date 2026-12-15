@@ -100,7 +100,15 @@ fn classify_transport(e:reqwest::Error)->Error{
 pub async fn fetch<C:Future<Output=()>>(remote:&RemotePolicy,scope:&Scope,session:&mut Session<'_>,hop:Hop,
     owner:Hash,answers:&[IpAddr],selected:Ipv4Addr,policy:&Policy,approval:Approval,
     mut current:impl FnMut()->Option<u64>,cancel:C)->Result<Outcome,Error>{
-    let now=current().ok_or(Error::Denied)?;
+    let now=match current(){
+        Some(now)=>now,
+        None=>{
+            // A consumed hop must not leave a new in-flight attempt after
+            // revocation before the first network effect.
+            session.fail_attempt(hop.attempt,hop.issued,Failure::Other).map_err(|_|Error::Store)?;
+            return Err(Error::Denied);
+        }
+    };
     session.check_attempt(hop.attempt,now).map_err(|_|Error::Stale)?;
     let attempt=hop.attempt;let before=session.progress();
     let result=fetch_inner(remote,scope,session,hop,owner,answers,selected,policy,approval,&mut current,cancel).await;

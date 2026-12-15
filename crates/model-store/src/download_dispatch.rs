@@ -25,25 +25,50 @@ pub fn readiness(j:&JobSummary,now:u64)->Readiness{
 /// policy; no dispatch is allowed from stale or incomplete inventory.
 pub struct Review{
     owner:Hash, inventory:Hash, job:JobSummary, issued:u64, expires:u64,
-    max:usize, fingerprint:Hash,
+    max:usize, fingerprint:Hash, resume:bool,
 }
 impl Review{
     pub fn fingerprint(&self)->Hash{self.fingerprint}
     pub fn job(&self)->&JobSummary{&self.job}
+    pub fn expires_ms(&self)->u64{self.expires}
 }
 impl Store{
     pub fn preview_dispatch(&self,owner:Hash,job:&str,max:usize,now:u64,nonce:Hash,
         authorized:bool,cancelled:impl FnMut()->bool)->Result<Review>{
+        self.preview_work(owner,job,max,now,nonce,false,authorized,cancelled)
+    }
+    /// Resume only a paused, intact partial; stopped jobs require a
+    /// separate restart review. A cancelled attempt consumes retry budget.
+    pub fn preview_resume(&self,owner:Hash,job:&str,max:usize,now:u64,nonce:Hash,
+        authorized:bool,cancelled:impl FnMut()->bool)->Result<Review>{
+        self.preview_work(owner,job,max,now,nonce,true,authorized,cancelled)
+    }
+    fn preview_work(&self,owner:Hash,job:&str,max:usize,now:u64,nonce:Hash,resume:bool,
+        authorized:bool,cancelled:impl FnMut()->bool)->Result<Review>{
         if !authorized||now==0||nonce==[0;32]{return Err(Error::Denied);}
         let inventory=self.pending_downloads(owner,max,true,cancelled)?;
         let selected=inventory.jobs.iter().find(|j|j.id==job).ok_or(Error::Invalid)?;
-        if readiness(selected,now)!=Readiness::Ready{return Err(Error::Denied);}
+        if !eligible(selected,now,resume){return Err(Error::Denied);}
         let expires=now.checked_add(REVIEW_MS).ok_or(Error::Capacity)?;
         let mut h=Sha256::new();h.update(b"f17-download-dispatch-v1");h.update(owner);
         h.update(inventory.fingerprint);h.update(selected.id.as_bytes());h.update(selected.generation.to_le_bytes());
-        h.update((max as u64).to_le_bytes());h.update(now.to_le_bytes());h.update(expires.to_le_bytes());h.update(nonce);
-        Ok(Review{owner,inventory:inventory.fingerprint,job:selected.clone(),issued:now,expires,max,fingerprint:h.finalize().into()})
+        h.update((max as u64).to_le_bytes());h.update(now.to_le_bytes());h.update(expires.to_le_bytes());h.update(nonce);h.update([u8::from(resume)]);
+        Ok(Review{owner,inventory:inventory.fingerprint,job:selected.clone(),issued:now,expires,max,fingerprint:h.finalize().into(),resume})
     }
+}
+fn eligible(j:&JobSummary,now:u64,resume:bool)->bool{
+    if !resume{return readiness(j,now)==Readiness::Ready;}
+    readiness(j,now)==Readiness::Paused&&matches!(j.retry_state,
+        State::Ready|State::Waiting{..}|State::Cancelled{..})
+}
+/// Bind host review to the registered library, both policy revisions,
+/// and exact effective transfer budget. Caller supplies an opaque nonce.
+pub fn library_work_nonce(nonce:Hash,library:Hash,revision:u64,settings:u64,budget:Budget)->Result<Hash>{
+    if nonce==[0;32]||library==[0;32]||revision==0||settings==0{return Err(Error::Denied);}
+    let mut h=Sha256::new();h.update(b"f17-registered-library-work-v1");h.update(nonce);
+    h.update(library);h.update(revision.to_le_bytes());h.update(settings.to_le_bytes());
+    h.update(budget.reserved_bytes.to_le_bytes());h.update((budget.jobs as u64).to_le_bytes());
+    h.update(budget.chunk_bytes.to_le_bytes());Ok(h.finalize().into())
 }
 impl Review{
     /// Consume the review, reopen only the existing exact job with a live
@@ -58,12 +83,19 @@ impl Review{
         }
         let inventory:JobInventory=store.pending_downloads(self.owner,self.max,true,&mut cancelled)?;
         if inventory.fingerprint!=self.inventory||!inventory.jobs.contains(&self.job)
-            ||readiness(&self.job,now)!=Readiness::Ready{return Err(Error::Stale);}
+            ||!eligible(&self.job,now,self.resume){return Err(Error::Stale);}
         if cancelled(){return Err(Error::Cancelled);}
         let mut session=Session::open_upstream(store,spec,budget,quota,now,true,|_|!cancelled())?;
         if session.progress()!=self.job.progress||session.checkpoint_generation()!=self.job.generation
-            ||session.is_paused()||cancelled(){return Err(Error::Stale);}
-        session.fence_dispatch()?;
+            ||session.is_paused()!=self.resume||cancelled(){return Err(Error::Stale);}
+        if self.resume{
+            let progress=session.progress();let generation=session.checkpoint_generation();
+            if matches!(session.retry_state(),State::Cancelled{..}){
+                session.resume_cancelled(progress,generation,now,true)?;
+            }else{
+                session.set_paused(progress,generation,false,true)?;
+            }
+        }else{session.fence_dispatch()?;}
         Ok(session)
     }
 }
@@ -79,7 +111,11 @@ mod tests{
     #[test]
     fn readiness_never_dispatches_paused_stopped_crash_or_complete(){
         let mut j=job();assert_eq!(readiness(&j,1),Readiness::Ready);
-        j.paused=true;assert_eq!(readiness(&j,1),Readiness::Paused);j.paused=false;
+        j.paused=true;assert_eq!(readiness(&j,1),Readiness::Paused);
+        assert!(eligible(&j,1,true));assert!(!eligible(&j,1,false));
+        j.retry_state=State::Stopped;assert!(!eligible(&j,1,true));
+        j.retry_state=State::Cancelled{attempt:1};assert!(eligible(&j,1,true));
+        j.paused=false;assert!(!eligible(&j,1,true));
         j.retry_state=State::Stopped;assert_eq!(readiness(&j,1),Readiness::ReviewRequired);
         j.retry_state=State::Cancelled{attempt:1};assert_eq!(readiness(&j,1),Readiness::ReviewRequired);
         j.state=PartialState::CrashTail;assert_eq!(readiness(&j,1),Readiness::RecoverPartial);
