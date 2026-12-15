@@ -46,6 +46,8 @@ pub type Attempt=[u8;32];
 
 pub trait Authority {
     fn current(&mut self,binding:&Binding,settings_revision:u64,attempt:Option<Attempt>)->Option<u64>;
+    /// Must require explicit trusted-user confirmation for the operation,
+    /// including local-only logout, before reserving the durable intent.
     fn begin(&mut self,binding:&Binding,settings_revision:u64,operation:Operation,
         entry:Option<&Entry>,now:u64,deadline:u64)->Result<Attempt,Error>;
     fn settle(&mut self,binding:&Binding,attempt:Attempt,status:Option<AccountStatus>,
@@ -143,6 +145,7 @@ impl<'a,A:Authority> Context<'a,A>{
         let now=self.host.current();
         let status=if now.is_some(){status}else{None};
         let at=now.unwrap_or(self.host.last);
+        // A missing status is an uncertain outcome, never an acknowledgement.
         let receipt=self.host.authority.settle(self.host.binding,id,status,remote,at);
         if receipt.is_err()||status.is_none(){
             book.quarantine_account(manager,self.host.binding,at,true).map_err(Error::OAuth)?;
@@ -254,5 +257,51 @@ impl<'a,A:Authority> Context<'a,A>{
         let remote=result.unwrap_or_default();
         self.complete(manager,book,status,&remote)?;
         Ok(LogoutStatus{account:status.ok_or(Error::Reconcile)?,remote_requested,remote})
+    }
+}
+
+
+#[cfg(test)]
+mod tests{
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use ai_tool_broker::{Scope,Policy};
+    use crate::operational_policy::Settings;
+
+    struct TestAuthority { now:Option<u64>, opened:usize }
+    impl Authority for TestAuthority{
+        fn current(&mut self,_:&Binding,_:u64,_:Option<Attempt>)->Option<u64>{self.now}
+        fn begin(&mut self,_:&Binding,_:u64,_:Operation,_:Option<&Entry>,_:u64,_:u64)->Result<Attempt,Error>{Err(Error::Denied)}
+        fn settle(&mut self,_:&Binding,_:Attempt,_:Option<AccountStatus>,_:&[oauth::revocation::Status],_:u64)->Result<(),Error>{Err(Error::Denied)}
+        fn approve(&mut self,_:&Binding,_:Option<Attempt>,_:&Request,_:&str,_:u64)->Result<Approval,Error>{Err(Error::Denied)}
+        fn open_private_browser(&mut self,_:&Binding,_:Attempt,_:&str)->Result<(),Error>{self.opened+=1;Ok(())}
+        fn allows_client(&mut self,_:&Binding,_:&Entry,_:&str,_:&str,_:&[String])->bool{false}
+        fn allows_rotation(&mut self,_:&Binding,_:&Entry,_:&oauth::Rotation)->bool{false}
+    }
+    #[test]
+    fn no_browser_without_active_connect_intent_and_clock(){
+        let binding=Binding{scope:Scope::parse_operator_scope("owner","workspace",None,"chat").unwrap(),
+            connector:"example".into(),account:"account".into(),manifest:[1;32],account_epoch:1,policy_revision:1};
+        let effective=Effective{revision:1,policy:Policy::new(vec![]),restrictions:Settings::RESTRICTIVE,
+            terminal_ceiling:None,browser_ceiling:None};
+        let mut authority=TestAuthority{now:Some(100),opened:0};
+        let mut host=FencedHost{binding:&binding,effective:&effective,authority:&mut authority,
+            attempt:None,operation:None,last:0,deadline:200,blocked:false};
+        assert!(host.open_authorization("https://example.com").is_err());
+        host.operation=Some(Operation::Refresh);host.attempt=Some([2;32]);
+        assert!(host.open_authorization("https://example.com").is_err());
+        host.operation=Some(Operation::Connect);
+        assert_eq!(host.current(),Some(100));
+        host.authority.now=Some(99);
+        assert!(host.open_authorization("https://example.com").is_err());
+        host.authority.now=Some(101);
+        assert!(host.open_authorization("https://example.com").is_err());
+        assert_eq!(host.authority.opened,0);
+    }
+    #[test]
+    fn status_projection_has_no_authorization_digest(){
+        let v=View{state:State::Connected,account_epoch:7,generation:Some(2),expires_ms:Some(1000),authorization:Some([9;32])};
+        let s=AccountStatus::from(v);
+        assert_eq!(s,AccountStatus{state:State::Connected,account_epoch:7,generation:Some(2),expires_ms:Some(1000)});
     }
 }
