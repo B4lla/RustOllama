@@ -260,6 +260,9 @@ impl WorkspaceView{
         self.rebuild(locale);true
     }
     pub(crate) fn enable_write_lab(&mut self){if self.config.is_some(){self.write_enabled=true;}}
+    pub(crate) fn can_change_worktree(&self)->bool{
+        !self.busy()&&!self.mutation_in_flight()&&self.open_count()==0&&self.recovery.is_none()&&!self.write_status.uncertain()
+    }
     pub(crate) fn mutation_in_flight(&self)->bool{
         self.write_running||self.pending.as_ref().is_some_and(|r|r.mutation.is_some())
     }
