@@ -1034,6 +1034,111 @@ impl<'a> ProductRuntime<'a> {
                 Ok((current,current&&allowed))
             },terminal).await
     }
+    /// Drive an already prepared local batch, then hand the exact same
+    /// worker to the normal turn supervisor. The proposal never enables
+    /// the ordinary text controller until its one-use send succeeds.
+    #[cfg(feature="codex-attachment-service")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn supervise_local_batch<A:wire_v2::journal_host::Authority>(
+        &mut self,owner:&mut ProductCredentials,active:&mut ProductActive<'_,A>,
+        decoder:&mut wire_v2::Decoder,
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        current:&[ai_context_engine::attachment_export::codex::Attachment<'_,'_>],
+        imported:&[&super::codex_files::ImportedText],policy:&ai_tool_broker::Policy,
+        mut resolve_destination:impl FnMut(&process::managed::TextRoute)
+            ->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        mut classify:impl FnMut(&ai_context_engine::Scope,&Path,&std::fs::Metadata)
+            ->ai_context_engine::retrieval::Admission,
+        mut export_acl:impl FnMut(&process::managed::TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)
+            ->Result<bool,ai_context_engine::attachment_export::codex::Error>,
+        terminal:&mut Terminal,store_text:bool,
+        stop:impl std::future::Future<Output=()>,
+        exit_review:impl FnOnce(&process::ExitScope,process::DirectExit,u64)
+            ->Result<process::ExitReview,process::Error>,
+    )->Result<TurnEnd,TurnFailure>{
+        use std::{cell::Cell,future::{Future,poll_fn},task::Poll};
+        if !Arc::ptr_eq(&self.instance,&owner.instance)||!Arc::ptr_eq(&self.instance,&active.instance)
+            ||self.worker!=active.run.worker()
+            ||self.hosted.mode()!=provider::runtime_host::Mode::Attachments
+            ||self.hosted.check_product_instance(&self.instance).is_err()
+            ||current.is_empty()||current.len()!=imported.len()
+            ||current.iter().zip(imported).any(|(s,i)|s.fragment.original()!=i.source()){
+            return Err(TurnFailure{cause:provider::Error::Binding.into(),broker:None,
+                physical:None,stop_requested:false,inventory_fault:false});
+        }
+        let stopped=Cell::new(false);
+        let inventory_fault=Cell::new(false);
+        let key=active.run.segment().thread.binding().selection().account.clone();
+        let physical=&active.physical;
+        let instance=&self.instance;
+        let inventory=&self.inventory;
+        tokio::pin!(stop);
+        let mut gate=async ||->Result<(),HostError>{
+            if stopped.get()||poll_fn(|cx|Poll::Ready(stop.as_mut().poll(cx).is_ready())).await{
+                stopped.set(true);return Err(provider::Error::Busy.into());
+            }
+            physical.check().map_err(|_|provider::Error::Binding)?;
+            owner.native_gate(instance,&key).await?;
+            if inventory.serve_once(owner).await.is_err(){inventory_fault.set(true);}
+            if poll_fn(|cx|Poll::Ready(stop.as_mut().poll(cx).is_ready())).await{
+                stopped.set(true);return Err(provider::Error::Busy.into());
+            }
+            Ok(())
+        };
+        let result=async{
+            let mut ticks=tokio::time::interval(Duration::from_millis(20));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop{
+                ticks.tick().await;
+                let tick=self.hosted.drive_attachments_terminal_guarded(instance,&mut active.run,
+                    decoder,registry,current,policy,&mut resolve_destination,
+                    |route,fragment|{
+                        let mut candidates=imported.iter().filter(|i|i.source()==fragment.original());
+                        let Some(source)=candidates.next()else{return Ok((false,false));};
+                        if candidates.next().is_some()||source.check_fragment(route,fragment,&mut classify).is_err(){
+                            return Ok((false,false));
+                        }
+                        let allowed=export_acl(route,fragment)?;
+                        let current=source.check_fragment(route,fragment,&mut classify).is_ok();
+                        Ok((current,current&&allowed))
+                    },terminal,clock,&mut gate).await?;
+                if tick.ticket.is_some(){
+                    // A request receipt is not a terminal result. The
+                    // ordinary supervisor performs all response polling.
+                    if self.hosted.mode()!=provider::runtime_host::Mode::Active{
+                        return Err(provider::Error::ReconciliationRequired.into());
+                    }
+                    break Ok::<(),HostError>(());
+                }
+            }
+        }.await;
+        drop(gate);
+        match result{
+            Ok(())=>{
+                let mut end=self.supervise_turn(owner,active,decoder,terminal,store_text,
+                    stop.as_mut(),exit_review).await;
+                // Preserve faults observed while serving the attachment mode.
+                match &mut end{
+                    Ok(TurnEnd::Published{inventory_fault:f,..})|
+                    Ok(TurnEnd::ReviewDeclined{inventory_fault:f})|
+                    Ok(TurnEnd::Stopped{inventory_fault:f,..})=>*f|=inventory_fault.get(),
+                    Err(f)=>f.inventory_fault|=inventory_fault.get(),
+                }
+                end
+            }
+            Err(cause)=>{
+                self.hosted.seal();
+                let broker=owner.suspend().await.err();
+                let physical=self.hosted.stop_owned(&mut active.run,true,clock,exit_review).await;
+                match(stopped.get(),broker,physical){
+                    (true,None,Ok(exit))=>Ok(TurnEnd::Stopped{exit,inventory_fault:inventory_fault.get()}),
+                    (stop_requested,broker,physical)=>Err(TurnFailure{cause,broker,
+                        physical:Some(physical),stop_requested,inventory_fault:inventory_fault.get()}),
+                }
+            }
+        }
+    }
+
     /// Discard a prepared but unconsumed attachment batch only after a
     /// separate operator decision; this does not send its saved prompt.
     #[cfg(feature="codex-attachment-service")]
