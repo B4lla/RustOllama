@@ -14,6 +14,8 @@ use std::{path::Path, sync::Arc};
 
 pub mod codex_runtime;
 pub mod codex_physical;
+#[cfg(feature="claude-native-linux-lab")]
+pub mod claude;
 #[cfg(feature="codex-attachment-service")]
 pub mod codex_files;
 
@@ -954,169 +956,180 @@ impl ProductCredentials {
     }
 }
 
-/// The product Claude controller borrows the same credential owner for its
-/// entire lifetime. Closing a native session cannot close the broker lease.
-#[cfg(feature = "claude-session-lab")]
-pub mod claude {
-    use super::*;
-    use crate::claude_service::{Request, canonical::{CanonicalError, CanonicalService}};
-    use ai_provider_gateway::claude::manual::{
-        authorization, config_review,
-        dispatch::control::{self, wire::{self, worker::{self, linux::Admission}}},
-        host::Platform,
-        live_surface::local_panel::{LocalAction, LocalResult},
-    };
-
-    pub struct ProductClaude<'a, P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission> {
-        service: CanonicalService<P, A, B, C>,
-        broker: &'a mut Broker,
+impl ProductCredentials {
+    #[cfg(feature = "claude-profile-lab")]
+    pub async fn register_claude<A: ai_provider_gateway::claude::manual::authorization::Authority>(
+        &mut self,
+        session: &ai_domain::SessionId,
+        selection: &mut ai_provider_gateway::claude::manual::native::catalog::Selection<A>,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+        native_clock: impl FnMut() -> u64,
+    ) -> Result<ProviderAccountKey, crate::claude_accounts::Error> {
+        let (db, broker) = self.ready_parts().map_err(|_| crate::claude_accounts::Error::Review)?;
+        let uid = linux::local_uid().map_err(|_| crate::claude_accounts::Error::Review)?;
+        let description = format!(
+            "Register native Claude subscription account {} / owner {} / session {}",
+            selection.account().account.as_str(), selection.account().owner.as_str(), session.as_str()
+        );
+        let approved = terminal.challenge(&description, std::time::Duration::from_secs(20))
+            .await.map_err(|_| crate::claude_accounts::Error::Review)?;
+        crate::claude_accounts::register(db, uid, session, broker, selection, approved, native_clock).await
     }
-
-    impl ProductCredentials {
-        /// Register a reviewed native login without trusting CLI output or
-        /// treating the central deny-list as subscription evidence.
-        pub async fn register_claude(
-            &mut self,
-            key: &ai_provider_gateway::AccountKey,
-            scope: &ai_provider_gateway::Scope,
-            authority: &mut impl authorization::Authority,
-            expected_epoch: u64,
-            native_clock: impl FnMut() -> u64,
-            confirmed: bool,
-        ) -> Result<ProviderAccountKey, crate::canonical_auth::Error> {
-            use crate::canonical_auth::{self, Error as AuthError};
-            if !confirmed { return Err(AuthError::Mismatch); }
-            let (instance, broker) = self.ready_parts().map_err(|_| AuthError::Mismatch)?;
-            broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker)?;
-            let result = canonical_auth::register_claude_with_broker(
-                instance.as_ref(), broker, key, scope, authority, expected_epoch,
-                native_clock, || SystemClock.now_ms().map_err(AuthError::Broker), true,
-            ).await;
-            let maintained = broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker);
-            match (result, maintained) {
-                (Ok(epoch), Ok(())) => Ok(epoch),
-                (Err(error), _) | (_, Err(error)) => Err(error),
-            }
+    /// Transfer the exact broker and database to the shared registered
+    /// Claude host. No second database open, vault or credential startup.
+    /// On refusal return the original owner (including recovery state).
+    #[cfg(feature = "claude-native-linux-lab")]
+    pub fn into_shared(self) -> Result<SharedProductCredentials, Self> {
+        if !self.summary().available || self.summary().dispatch_held != Some(false) {
+            return Err(self);
         }
-
-        /// Select an existing canonical epoch using independently supplied
-        /// native identity, entitlement, platform and admission authorities.
-        /// This never provisions or logs in a Claude profile implicitly.
-        pub async fn open_claude<'a, P, A, B, C>(
-            &'a mut self,
-            request: Request,
-            epoch: ProviderAccountKey,
-            platform: P,
-            authority: A,
-            observer: Box<dyn config_review::Observer>,
-            wire_authority: B,
-            admission: C,
-        ) -> Result<ProductClaude<'a, P, A, B, C>, CanonicalError>
-        where
-            P: Platform,
-            A: authorization::Authority,
-            B: wire::Authority,
-            C: Admission,
-        {
-            let (instance, broker) = self.ready_parts()
-                .map_err(|_| CanonicalError::Auth(crate::canonical_auth::Error::Mismatch))?;
-            let result = CanonicalService::open_shared(
-                Arc::clone(instance), request, epoch, platform, authority,
-                observer, wire_authority, admission, broker,
-            ).await;
-            match result {
-                Ok(service) => Ok(ProductClaude { service, broker }),
-                Err(error) => {
-                    let _ = broker.suspend_registered(&SystemClock).await;
-                    Err(error)
-                }
-            }
+        let Self { state, instance, installation, witness_collection } = self;
+        match state {
+            Started::Suspended(broker) => Ok(SharedProductCredentials {
+                instance, installation, witness_collection,
+                credentials: Arc::new(tokio::sync::Mutex::new(broker)),
+            }),
+            state @ Started::Recovery(_) => Err(Self {state, instance, installation, witness_collection}),
         }
     }
-
-    impl<P, A, B, C> ProductClaude<'_, P, A, B, C>
+    pub fn recovery_required(&self) -> bool {
+        matches!(&self.state, Started::Recovery(_))
+    }
+    /// Bounded historical account metadata, never a native login claim.
+    /// The caller can inspect the catalog even during startup recovery.
+    pub async fn accounts(
+        &self,
+        after: Option<&ProviderAccountKey>,
+        limit: u32,
+    ) -> Result<ProviderAccountPage, Error> {
+        let uid = ai_ipc::linux::local_uid().map_err(|_| Error::Denied)?;
+        self.instance
+            .list_provider_accounts(uid, after, limit)
+            .await
+            .map_err(Error::Store)
+    }
+    pub async fn current_accounts(&self, after: Option<&str>, limit: u32) -> Result<ProviderAccountPage, Error> {
+        let uid = ai_ipc::linux::local_uid().map_err(|_| Error::Denied)?;
+        self.instance.list_current_provider_accounts(uid, None, after, limit).await.map_err(Error::Store)
+    }
+    pub fn summary(&self) -> Summary {
+        match &self.state {
+            Started::Recovery(_) => Summary {
+                recovery_required: true,
+                available: false,
+                dispatch_held: None,
+            },
+            Started::Suspended(broker) => Summary {
+                recovery_required: false,
+                available: broker.available(),
+                dispatch_held: Some(broker.dispatch_held()),
+            },
+        }
+    }
+    pub async fn recovery_plan(&self) -> Result<recovery::Plan, Error> {
+        match &self.state {
+            Started::Recovery(session) => session.plan().await.map_err(Error::Recovery),
+            _ => Err(Error::Denied),
+        }
+    }
+    /// Consumes the owner on reconciliation failure, as required by the
+    /// durable recovery protocol. A successful result remains suspended.
+    /// Approval must come from independent physical recovery review.
+    pub async fn reconcile(self, approval: recovery::Approval) -> Result<Self, Error> {
+        let Self { state, instance } = self;
+        let Started::Recovery(session) = state else {
+            return Err(Error::Denied);
+        };
+        let now = SystemClock.now_ms().map_err(Error::Host)?;
+        let broker = session
+            .reconcile(now, approval)
+            .await
+            .map_err(Error::Recovery)?;
+        Ok(Self {
+            state: Started::Suspended(broker),
+            instance,
+        })
+    }
+    /// One complete foreground cycle. Recovery has no maintenance mutation;
+    /// recheck the independent anchors/plan instead.
+    pub async fn maintain_once(&mut self) -> Result<(), Error> {
+        match &mut self.state {
+            Started::Recovery(session) => session.plan().await.map(|_| ()).map_err(Error::Recovery),
+            Started::Suspended(broker) => broker
+                .maintain_once(&SystemClock, 0)
+                .await
+                .map_err(Error::Host),
+        }
+    }
+    /// Trusted operator action only, after independently verifying product
+    /// supervisors and cleanup. Recovery cannot be bypassed by enabling.
+    pub async fn enable(&mut self, confirmed: bool) -> Result<(), Error> {
+        if !confirmed {
+            return Err(Error::Denied);
+        }
+        let Started::Suspended(broker) = &mut self.state else {
+            return Err(Error::Denied);
+        };
+        if broker.dispatch_held() {
+            return Err(Error::Denied);
+        }
+        let now = SystemClock.now_ms().map_err(Error::Host)?;
+        broker
+            .set_available(now, true, true)
+            .await
+            .map_err(Error::Host)?;
+        Ok(())
+    }
+    /// Explicit shutdown fence. Even an anchor failure may queue emergency
+    /// stops, so attempt registered delivery before reporting the error.
+    /// Delivery is not terminal evidence; the owner remains available for
+    /// independent reconciliation.
+    pub async fn suspend(&mut self) -> Result<(), Error> {
+        let Started::Suspended(broker) = &mut self.state else {
+            return Err(Error::Denied);
+        };
+        broker.suspend_registered(&SystemClock).await.map_err(Error::Host)
+    }
+    pub fn bind_inventory(&self)->Result<CredentialInventory,ControlError>{
+        Ok(CredentialInventory{
+            instance:Arc::clone(&self.instance),
+            listener:linux::Listener::bind_product_credentials(self.instance.instance_directory())?,
+        })
+    }
+    /// Physical authority/launcher and authenticated UI are mandatory.
+    /// The native host opens from the existing F01 and F18 owners; failure
+    /// after a partial listener bind returns the retained service for drain.
+    pub async fn open_claude<L, V, A, U>(
+        &self,
+        request: crate::claude_service::pinned::NativeRequest,
+        account: &ProviderAccountKey,
+        session: &ai_domain::SessionId,
+        clock: ai_provider_gateway::claude::manual::live_surface::SessionClock,
+        launcher: L,
+        painter: V,
+        authority: A,
+        observer: Box<dyn ai_provider_gateway::claude::manual::config_review::Observer>,
+        ui: U,
+        revision: u64,
+    ) -> Result<
+        (crate::claude_service::pinned::HostedPinnedService<L,V,A,U,LeasedStore<LinuxStore>>,
+         ai_provider_gateway::claude::manual::dispatch::control::wire::worker::linux::broker::Revocation<ai_provider_gateway::claude::manual::live_surface::SessionClock,U>),
+        crate::claude_service::pinned::HostedOpenError<
+          crate::claude_service::pinned::RegisteredPinnedService<L,V,A,U,LeasedStore<LinuxStore>>,
+          ai_provider_gateway::claude::manual::dispatch::control::wire::worker::linux::broker::Revocation<ai_provider_gateway::claude::manual::live_surface::SessionClock,U>>,
+    >
     where
-        P: Platform,
-        A: authorization::Authority,
-        B: wire::Authority,
-        C: Admission,
+        L: ai_provider_gateway::claude::manual::linux_platform::AtomicLauncher,
+        V: ai_provider_gateway::claude::manual::live_surface::local_panel::Painter,
+        A: ai_provider_gateway::claude::manual::authorization::Authority,
+        U: ai_provider_gateway::claude::manual::dispatch::control::wire::worker::linux::broker::NativeUi,
     {
-        pub async fn tick(&mut self) -> Result<worker::Progress, CanonicalError> {
-            self.service.tick_with_broker(self.broker).await
-        }
-
-        pub async fn local_terminal(
-            &mut self, key: &control::SessionKey, sequence: u64, action: LocalAction,
-        ) -> Result<LocalResult, CanonicalError> {
-            self.service.local_terminal_with_broker(self.broker, key, sequence, action).await
-        }
-
-        pub fn stopping(&self) -> bool { self.service.stopping() }
-        pub fn quiescent(&self) -> bool { self.service.quiescent() }
-
-        /// Stop local admission before suspension; always attempt both
-        /// fences. Drain separately so a failure retains the controller.
-        pub async fn suspend(&mut self) -> Result<(), CanonicalError> {
-            let stopped = self.service.stop_admission();
-            let fenced = self.broker.suspend_registered(&SystemClock).await
-                .map_err(CanonicalError::Credential);
-            stopped.and(fenced)
-        }
-
-        pub async fn revoke(&mut self, confirmed: bool) -> Result<(), CanonicalError> {
-            self.service.revoke_and_stop_with_broker(self.broker, confirmed).await
-        }
-
-        pub fn recover(&mut self) -> Result<(), CanonicalError> {
-            self.service.recover()
-        }
-
-        pub async fn drain(&mut self) -> Result<(), CanonicalError> {
-            let result = self.service.drain().await;
-            let maintained = self.broker.maintain_once(&SystemClock, 0).await
-                .map_err(CanonicalError::Credential);
-            result.and(maintained)
-        }
-
-        /// Foreground product loop. Cancellation is observed BETWEEN complete
-        /// broker/native ticks, never by dropping a durable operation.
-        /// Return with the controller retained on either failure or shutdown.
-        pub async fn serve_until(
-            &mut self,
-            stop: impl std::future::Future<Output = ()>,
-        ) -> Result<(), CanonicalError> {
-            if self.stopping() {
-                return Err(CanonicalError::Service(crate::claude_service::Error::Unresolved));
-            }
-            tokio::pin!(stop);
-            let mut ticks = tokio::time::interval(std::time::Duration::from_millis(20));
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let result = loop {
-                let stopping = tokio::select! {
-                    biased;
-                    _ = &mut stop => true,
-                    _ = ticks.tick() => false,
-                };
-                if stopping { break Ok(()); }
-                if let Err(error) = self.tick().await { break Err(error); }
-            };
-            let suspended = self.suspend().await;
-            let drained = self.drain().await;
-            result.and(suspended).and(drained)
-        }
-
-        /// Release the selected native service only after proven quiescence.
-        /// On refusal return the whole wrapper, retaining the original broker.
-        pub async fn close(self) -> Result<(), Self> {
-            let Self { service, broker } = self;
-            match service.close().await {
-                Ok(()) => Ok(()),
-                Err(service) => Err(Self { service, broker }),
-            }
-        }
+        crate::claude_service::pinned::open_hosted_shared(
+            Arc::clone(&self.instance), request, account, session, Arc::clone(&self.credentials),
+            clock, launcher, painter, authority, observer, ui, revision,
+        ).await
     }
 }
-
 fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed: bool) -> bool {
     confirmed
         && installation != [0; 32]
@@ -1473,7 +1486,8 @@ fn wire_account(r: ai_persistence::ProviderAccountSummary) -> wire::Account {
     }
 }
 async fn inventory_reply(
-    owner: &ProductCredentials,
+    db: &Instance,
+    summary: Summary,
     uid: u32,
     request: wire::Request,
 ) -> wire::Reply {
@@ -1486,7 +1500,6 @@ async fn inventory_reply(
     if linux::local_uid().ok() != Some(uid) {
         return reply;
     }
-    let summary = owner.summary();
     let state = if summary.recovery_required {
         wire::State::Recovery
     } else if summary.available && summary.dispatch_held == Some(false) {
@@ -1501,7 +1514,7 @@ async fn inventory_reply(
                 id: request.after_id,
                 epoch: request.after_epoch,
             });
-            let Ok(page) = owner.accounts(cursor.as_ref(), wire::PAGE_LIMIT).await else {
+            let Ok(page) = db.list_provider_accounts(uid,cursor.as_ref(), wire::PAGE_LIMIT).await else {
                 return reply;
             };
             reply.more = page.next.is_some();
@@ -1509,13 +1522,13 @@ async fn inventory_reply(
         }
         Ok(wire::Operation::CurrentAccounts) => {
             let cursor = (!request.after_id.is_empty()).then_some(request.after_id.as_str());
-            let Ok(page) = owner.current_accounts(cursor, wire::PAGE_LIMIT).await else { return reply; };
+            let Ok(page) = db.list_current_provider_accounts(uid,None,cursor,wire::PAGE_LIMIT).await else { return reply; };
             reply.more = page.next.is_some();
             reply.accounts = page.records.into_iter().map(wire_account).collect();
         }
         Ok(wire::Operation::Account) => {
             let key = ProviderAccountKey { id: request.after_id, epoch: request.after_epoch };
-            let Ok(account) = owner.account(&key).await else { return reply; };
+            let Ok(account) = db.provider_account(uid,&key).await else { return reply; };
             reply.accounts = account.into_iter().map(wire_account).collect();
         }
         _ => return reply,
@@ -1544,6 +1557,18 @@ impl CredentialInventory {
         if !Arc::ptr_eq(&self.instance, &owner.instance) {
             return Err(ControlError::Identity);
         }
+        self.serve_summary(owner.summary()).await
+    }
+    #[cfg(feature="claude-native-linux-lab")]
+    pub async fn serve_shared_once(&self,owner:&SharedProductCredentials)->Result<bool,ControlError>{
+        if !Arc::ptr_eq(&self.instance,&owner.instance){return Err(ControlError::Identity);}
+        let summary={
+            let broker=owner.credentials.try_lock().map_err(|_|ControlError::Unavailable)?;
+            Summary{recovery_required:false,available:broker.available(),dispatch_held:Some(broker.dispatch_held())}
+        };
+        self.serve_summary(summary).await
+    }
+    async fn serve_summary(&self,summary:Summary)->Result<bool,ControlError>{
         let peer = match tokio::time::timeout(std::time::Duration::from_millis(5), self.listener.accept()).await {
             Err(_) => return Ok(false),
             Ok(Err(ControlError::Identity)) => return Ok(false),
@@ -1551,7 +1576,7 @@ impl CredentialInventory {
             Ok(Ok(peer)) => peer,
         };
         match tokio::time::timeout(std::time::Duration::from_millis(20),
-            linux::product_credentials_session(peer, |uid, request| inventory_reply(owner, uid, request))).await {
+            linux::product_credentials_session(peer, |uid, request| inventory_reply(&self.instance,summary, uid, request))).await {
             Ok(Ok(())) => Ok(true),
             _ => Ok(false),
         }
