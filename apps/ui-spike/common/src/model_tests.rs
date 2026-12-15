@@ -2030,6 +2030,51 @@
         let m=model_from_startup_args(args())?;assert!(!m.any_composer_draft());Ok(())
     }
 
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[test]
+    fn encrypted_checkpoint_native_controls_restore_exact_drafts_and_reject_wrong_key()->io::Result<()>{
+        use std::{io::Write,os::unix::fs::{PermissionsExt,OpenOptionsExt}};
+        let temp=tempfile::tempdir()?;let daemon=tempfile::tempdir()?;let journal=tempfile::tempdir()?;let keys=tempfile::tempdir()?;
+        for dir in [daemon.path(),journal.path(),keys.path()]{fs::set_permissions(dir,fs::Permissions::from_mode(0o700))?;}
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"),"{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n")?;
+        let key=keys.path().join("key");let wrong=keys.path().join("wrong");
+        for (path,value) in [(&key,1u8),(&wrong,2u8)]{
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+            f.write_all(&[value;32])?;f.sync_all()?;
+        }
+        let args=|grants:&str,path:&std::path::Path|vec![root.as_os_str().to_owned(),"--history-ipc".into(),daemon.path().as_os_str().to_owned(),grants.into(),
+            "--encrypted-outbox".into(),journal.path().as_os_str().to_owned(),path.as_os_str().to_owned()];
+        {
+            let mut m=model_from_startup_args(args("a,b",&key))?;
+            assert!(m.dispatch(Action::Select(Panel::Chat)));
+            let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+            assert!(m.compose_key(token,Key::Insert("first")));
+            let title=m.history_title_token().ok_or_else(||invalid("title"))?;
+            assert!(m.history_title_key(title,Key::Insert("One")));
+            let next=m.history_tabs()[1].select.ok_or_else(||invalid("next"))?;assert!(m.dispatch(next));
+            let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+            assert!(m.compose_key(token,Key::Insert("second")));
+            let control=m.diagnostic_controls().into_iter().find(|c|c.id=="history-draft-checkpoint").ok_or_else(||invalid("checkpoint"))?;
+            assert_eq!(control.label,Text::HistoryDraftCheckpointEncrypted);
+            assert!(m.dispatch(control.action.ok_or_else(||invalid("action"))?));
+            assert_eq!(m.history_checkpoint_status,Some((false,true)));
+        }
+        assert!(model_from_startup_args(args("a,b",&wrong)).is_err());
+        let mut plain=args("a,b",&key);plain.pop();let flag=plain.len()-2;plain[flag]="--durable-outbox".into();
+        assert!(model_from_startup_args(plain).is_err());
+        assert!(model_from_startup_args(args("a,c",&key)).is_err());
+        let mut m=model_from_startup_args(args("b,a",&key))?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));assert_eq!(m.composer.body_text(),"second");
+        let next=m.history_tabs()[1].select.ok_or_else(||invalid("next"))?;assert!(m.dispatch(next));
+        assert_eq!(m.composer.body_text(),"first");assert_eq!(m.history_title.body_text(),"One");
+        let action=m.diagnostic_controls().into_iter().find(|c|c.id=="history-draft-remove").and_then(|c|c.action).ok_or_else(||invalid("remove"))?;
+        assert!(m.dispatch(action));assert_eq!(m.history_checkpoint_status,Some((true,true)));
+        assert_eq!(m.composer.body_text(),"first");drop(m);
+        let m=model_from_startup_args(args("a,b",&key))?;assert!(!m.any_composer_draft());Ok(())
+    }
+
     #[test]
     fn chat_reuse_edit_and_quote_do_not_change_original_history()->io::Result<()>{
         let temp=tempfile::tempdir()?;

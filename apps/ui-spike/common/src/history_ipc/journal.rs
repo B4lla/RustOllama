@@ -28,7 +28,7 @@ fn private_dir(path:&Path)->io::Result<PathBuf>{
 }
 fn check_file(path:&Path,uid:u32)->io::Result<fs::Metadata>{
     let m=fs::symlink_metadata(path)?;
-    if !m.is_file()||m.uid()!=uid||m.mode()&0o777!=0o600||m.nlink()!=1{return Err(invalid());}Ok(m)
+    if !m.is_file()||m.uid()!=uid||m.mode()&0o7777!=0o600||m.nlink()!=1{return Err(invalid());}Ok(m)
 }
 fn same(a:&fs::Metadata,b:&fs::Metadata)->bool{a.dev()==b.dev()&&a.ino()==b.ino()&&a.uid()==b.uid()&&a.mode()==b.mode()&&a.nlink()==b.nlink()}
 fn exists(path:&Path)->io::Result<bool>{
@@ -159,7 +159,17 @@ impl Journal{
         file.write_all(&bytes)?;file.sync_all()?;drop(file);
         fs::rename(&temp,&marker)?;self.sync_root()
     }
+    fn verify_mode(&self)->io::Result<()>{
+        if exists(&self.root.join(MODE_STAGING))?{return Err(invalid());}
+        let marker=self.root.join(MODE);
+        if self.encrypted(){
+            let bytes=read_private(&marker,self.uid,256)?.ok_or_else(invalid)?;
+            if self.unseal("mode",bytes)?.as_slice()!=MODE_VALUE{return Err(invalid());}
+        }else if exists(&marker)?{return Err(invalid());}
+        Ok(())
+    }
     fn read_payload(&self,name:&str,limit:u64)->io::Result<Option<Zeroizing<Vec<u8>>>>{
+        self.verify_mode()?;
         let disk_limit=if self.encrypted(){limit+OVERHEAD}else{limit};
         let Some(bytes)=read_private(&self.root.join(name),self.uid,disk_limit)?else{return Ok(None);};
         let plain=self.unseal(name,bytes)?;
@@ -324,6 +334,11 @@ mod tests{
         assert!(Journal::open(root.path(),daemon.path()).is_err());
         assert!(Journal::open_encrypted(root.path(),daemon.path(),&wrong).is_err());
         let j=Journal::open_encrypted(root.path(),daemon.path(),&key)?;
+        let marker=fs::read(root.path().join(MODE))?;
+        fs::remove_file(root.path().join(MODE))?;
+        assert!(j.load_records().is_err());assert!(j.acknowledge(&r).is_err());
+        let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(root.path().join(MODE))?;
+        f.write_all(&marker)?;f.sync_all()?;drop(f);
         let other=Journal::open_encrypted(other_root.path(),daemon.path(),&key)?;
         assert!(other.unseal(RECORD,Zeroizing::new(saved.clone())).is_err());
         let mut damaged=saved.clone();let last=damaged.last_mut().ok_or_else(invalid)?;*last^=1;
