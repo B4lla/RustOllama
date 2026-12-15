@@ -498,8 +498,16 @@ pub async fn restore_and_reserve<B:OsStore>(
     // F01 enforces completed exact predecessor, no competing run, current
     // account and capability in a single transaction. No replay if the
     // subsequent physical reservation fails.
-    db.create_successor_codex_model_run(uid,&scope,&restore.last_run,native.as_str(),&r.selection.run,
-        correlation,&r.account,r.capability_revision,expected.capability_hash,deadline,||Ok(clock())).await?;
+    if db.provider_compaction_receipt(uid,&r.session,&restore.last_run).await?.is_some(){
+        // Check the durable receipt against the independently reviewed
+        // journal checkpoint in the same canonical admission transaction.
+        db.create_post_compaction_codex_model_run(uid,&scope,&restore.last_run,native.as_str(),
+            checkpoint.checkpoint,checkpoint.segment_generation,&r.selection.run,correlation,
+            &r.account,r.capability_revision,expected.capability_hash,deadline,||Ok(clock())).await?;
+    }else{
+        db.create_successor_codex_model_run(uid,&scope,&restore.last_run,native.as_str(),&r.selection.run,
+            correlation,&r.account,r.capability_revision,expected.capability_hash,deadline,||Ok(clock())).await?;
+    }
     let now=clock();
     if now>=deadline||!db.unbound_model_turn(uid,&r.session,&r.selection.run).await?
         ||journal.require_published(store).map_err(admission::Failure::from)?!=anchor{
