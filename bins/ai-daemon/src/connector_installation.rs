@@ -38,9 +38,19 @@ pub trait Authority {
     fn approve(
         &mut self, request: &Request, description: &str, deadline: u64,
     ) -> Result<Approval, Error>;
+    /// Read-only preparation: reserve an inert review identifier and resolve
+    /// prior metadata. Never write CAS or activate before both approvals.
     async fn prepare(
         &mut self, scope: &Scope, change: &catalog::Change,
     ) -> Result<Prepared, Error>;
+    /// Called only after both exact approvals. Install/update may publish
+    /// the specified immutable artifact using F01 CAS; rollback may only
+    /// read the existing reference. Return physically verified bytes, not
+    /// the supplied buffer or a cache hit. No activation/credential effect.
+    /// Hosts without physical CAS integration fail closed.
+    async fn stage_manifest(
+        &mut self, _scope: &Scope, _stage: &ManifestStage, _now: u64, _deadline: u64,
+    ) -> Result<Vec<u8>, Error> { Err(Error::JournalUnavailable) }
     async fn commit(
         &mut self, scope: &Scope, plan: &Plan, now: u64, deadline: u64,
     ) -> Result<Committed, Error>;
@@ -48,6 +58,44 @@ pub trait Authority {
     async fn read_remote_installations(
         &mut self, scope: &Scope,
     ) -> Result<Vec<RemoteInstallation>, Error>;
+}
+
+/// Exact, bounded artifact work derived from the reviewed journal plan.
+pub struct ManifestStage {
+    operation: Operation,
+    reference: String,
+    hash: [u8; 32],
+    bytes: Vec<u8>,
+    fingerprint: [u8; 32],
+}
+impl ManifestStage {
+    fn from_plan(plan: &Plan) -> Result<Option<Self>, Error> {
+        let step = plan.step();
+        match (step.operation, plan.entry(), &step.next) {
+            (Operation::Remove, None, None) if step.manifest_ref.is_empty() => Ok(None),
+            (operation @ (Operation::Install | Operation::Update | Operation::Rollback), Some(entry), Some(next)) => {
+                let bytes = catalog::remote_manifest::bytes(entry).map_err(Error::Catalog)?;
+                if entry.key != next.key || entry.manifest_sha256 != next.manifest
+                    || catalog::entry_digest(entry).map_err(Error::Catalog)? != next.digest
+                    || step.manifest_ref.is_empty() || step.manifest_ref.len() > 128
+                    || !step.manifest_ref.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                { return Err(Error::Denied); }
+                Ok(Some(Self { operation, reference: step.manifest_ref.clone(),
+                    hash: next.manifest, bytes, fingerprint: step.fingerprint }))
+            }
+            _ => Err(Error::Denied),
+        }
+    }
+    pub fn operation(&self) -> Operation { self.operation }
+    pub fn reference(&self) -> &str { &self.reference }
+    pub fn hash(&self) -> [u8; 32] { self.hash }
+    pub fn bytes(&self) -> &[u8] { &self.bytes }
+    pub fn fingerprint(&self) -> [u8; 32] { self.fingerprint }
+    fn check_readback(&self, raw: &[u8]) -> Result<(), Error> {
+        if raw != self.bytes.as_slice() { return Err(Error::ReconciliationRequired); }
+        catalog::remote_manifest::decode(raw, self.hash).map_err(Error::Catalog)?;
+        Ok(())
+    }
 }
 
 struct Clock { last: u64, deadline: u64, blocked: bool }
@@ -68,8 +116,10 @@ pub async fn restore(
 ) -> Result<u64, Error> {
     if manager.scope() != scope { return Err(Error::Denied); }
     let mut time = Clock { last: 0, deadline, blocked: false };
-    time.now(authority, scope, effective.revision)?;
-    let records = authority.read_remote_installations(scope).await?;
+    let now = time.now(authority, scope, effective.revision)?;
+    let remaining = deadline.checked_sub(now).filter(|n| *n <= 60_000).ok_or(Error::Expired)?;
+    let records = tokio::time::timeout(std::time::Duration::from_millis(remaining),
+        authority.read_remote_installations(scope)).await.map_err(|_| Error::Expired)??;
     let now = time.now(authority, scope, effective.revision)?;
     catalog.restore_remote_installations(scope, expected, manager, records, now, true)
         .map_err(Error::Catalog)
@@ -105,7 +155,10 @@ pub async fn change_remote(
     if let Some(entry) = change.entry() {
         catalog::remote_manifest::bytes(entry).map_err(Error::Catalog)?;
     }
-    let prepared = authority.prepare(scope, &change).await?;
+    let now = time.now(authority, scope, effective.revision)?;
+    let remaining = deadline.checked_sub(now).ok_or(Error::Expired)?;
+    let prepared = tokio::time::timeout(std::time::Duration::from_millis(remaining),
+        authority.prepare(scope, &change)).await.map_err(|_| Error::Expired)??;
     let now = time.now(authority, scope, effective.revision)?;
     let plan = Plan::prepare(scope, &change, prepared.head, prepared.rollback,
         &prepared.manifest_ref, prepared.permissions, &prepared.review_ref, false)
@@ -138,6 +191,18 @@ pub async fn change_remote(
     // Revalidate the exact catalog/manager state again before durable dispatch.
     catalog.check_authorized_remote(scope, &authorized, manager, now).map_err(Error::Catalog)?;
     plan.authorize_commit(scope, policy, approval, now).map_err(Error::Journal)?;
+    // A CAS stage is an effect too. Dispatch only after both approvals,
+    // verify actual readback and revalidate the fence before activation.
+    if let Some(stage) = ManifestStage::from_plan(&plan)? {
+        let now = time.now(authority, scope, effective.revision)?;
+        let remaining = deadline.checked_sub(now).ok_or(Error::Expired)?;
+        let raw = tokio::time::timeout(std::time::Duration::from_millis(remaining),
+            authority.stage_manifest(scope, &stage, now, deadline))
+            .await.map_err(|_| Error::ReconciliationRequired)??;
+        stage.check_readback(&raw)?;
+    }
+    let now = time.now(authority, scope, effective.revision)?;
+    catalog.check_authorized_remote(scope, &authorized, manager, now).map_err(Error::Catalog)?;
     book.invalidate_connector(manager, &key.id, now, true).map_err(|_| Error::Denied)?;
     let result = async {
         let now = time.now(authority, scope, effective.revision)?;
@@ -203,6 +268,7 @@ pub async fn commit_f01(
             Operation::Remove => store::Operation::Remove,
         },
         expected, target, manifest_ref: step.manifest_ref.clone(),
+        manifest_bytes: ManifestStage::from_plan(plan)?.map(|s| s.bytes().len() as u64),
         permissions: step.permissions, review_ref: step.review_ref.clone(),
         fingerprint: step.fingerprint,
     };
@@ -392,4 +458,28 @@ pub async fn restore_f01(
         .filter(|n| *n > 0 && *n < deadline).ok_or(Error::Expired)?;
     catalog.restore_remote_installations(scope, expected, manager, records, now, true)
         .map_err(Error::Catalog)
+}
+
+
+#[cfg(test)]
+mod manifest_stage_tests {
+    use super::*;
+    #[test]
+    fn readback_is_exact_not_just_claimed() -> Result<(), Error> {
+        let entry = catalog::initial::draft("stripe").map_err(Error::Catalog)?;
+        let bytes = catalog::remote_manifest::bytes(&entry).map_err(Error::Catalog)?;
+        let stage = ManifestStage {
+            operation: Operation::Install,
+            reference: catalog::remote_manifest::reference(&entry).map_err(Error::Catalog)?,
+            hash: entry.manifest_sha256,
+            bytes: bytes.clone(),
+            fingerprint: [3; 32],
+        };
+        stage.check_readback(&bytes)?;
+        let mut changed = bytes;
+        changed.push(b' ');
+        assert!(stage.check_readback(&changed).is_err());
+        assert!(stage.check_readback(&[]).is_err());
+        Ok(())
+    }
 }

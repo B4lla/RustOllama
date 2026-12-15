@@ -34,6 +34,8 @@ pub struct Step {
     pub expected: Option<Head>,
     pub target: Option<Revision>,
     pub manifest_ref: String,
+    /// Exact canonical manifest byte count, absent only on removal.
+    pub manifest_bytes: Option<u64>,
     pub permissions: Hash,
     pub review_ref: String,
     pub fingerprint: Hash,
@@ -63,9 +65,9 @@ async fn owner(tx:&mut Transaction<'_,Sqlite>,uid:u32,expected:&str,scope:&Prefe
         .bind(i64::from(uid)).bind(kind).bind(sid).fetch_optional(&mut **tx).await?;
     let owner=owner.filter(|o|o==expected).ok_or(Error::Denied)?;
     let count:i64=sqlx::query_scalar(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('extension_installation','extension_revision','extension_activation','connector_account','cas_ref')")
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('extension_installation','extension_revision','extension_activation','connector_account','cas_ref','cas_blob')")
         .fetch_one(&mut **tx).await?;
-    if count!=5{return Err(Error::Unsupported);}
+    if count!=6{return Err(Error::Unsupported);}
     Ok(owner)
 }
 async fn revision(tx:&mut Transaction<'_,Sqlite>,owner:&str,id:&str,number:u64)->Result<Option<Revision>>{
@@ -137,11 +139,12 @@ impl Instance {
         };
         if let Some(r)=target{
             if !id(&step.manifest_ref)||!version(&r.version)||r.manifest_hash==[0;32]{return Err(Error::Invalid);}
-            let cas:i64=sqlx::query_scalar("SELECT count(*) FROM cas_ref WHERE owner_id=? AND scope_kind=? AND scope_id=? AND namespace='artifact' AND object_id=? AND blob_hash=? AND created_ms<=?")
-                .bind(&owner).bind(kind).bind(sid).bind(&step.manifest_ref).bind(r.manifest_hash.as_slice()).bind(at)
+            let size=step.manifest_bytes.filter(|n|*n>0&&*n<=16*1024).ok_or(Error::Invalid)?;
+            let cas:i64=sqlx::query_scalar("SELECT count(*) FROM cas_ref c JOIN cas_blob b ON b.hash=c.blob_hash WHERE c.owner_id=? AND c.scope_kind=? AND c.scope_id=? AND c.namespace='artifact' AND c.object_id=? AND c.blob_hash=? AND c.deleted_ms IS NULL AND c.created_ms<=? AND b.committed_ms<=c.created_ms AND b.bytes=?")
+                .bind(&owner).bind(kind).bind(sid).bind(&step.manifest_ref).bind(r.manifest_hash.as_slice()).bind(at).bind(int(size)?)
                 .fetch_one(&mut *tx).await?;
             if cas!=1{return Err(Error::Stale);}
-        }else if !step.manifest_ref.is_empty(){return Err(Error::Invalid);}
+        }else if !step.manifest_ref.is_empty()||step.manifest_bytes.is_some(){return Err(Error::Invalid);}
         if step.operation==Operation::Install{
             sqlx::query("INSERT INTO extension_installation(owner_id,scope_kind,scope_id,installation_id,kind,origin_ref,created_ms) VALUES(?,?,?,?,'connector',?,?)")
                 .bind(&owner).bind(kind).bind(sid).bind(&step.installation).bind(&step.installation).bind(at)
@@ -261,11 +264,12 @@ impl Instance {
             // disappear from the restoration. Require the exact scope/hash.
             let rows: Vec<RevisionRow> = sqlx::query_as(
                 "SELECT r.revision_no,r.version_label,r.manifest_hash,
-                 CASE WHEN c.object_id IS NOT NULL AND c.created_ms<=r.reviewed_ms THEN r.manifest_ref ELSE '' END,
+                 CASE WHEN c.object_id IS NOT NULL AND c.deleted_ms IS NULL AND c.created_ms<=r.reviewed_ms AND b.committed_ms<=c.created_ms AND b.bytes>0 AND b.bytes<=16384 THEN r.manifest_ref ELSE '' END,
                  r.permissions_hash,r.review_ref,r.reviewed_ms,max(a.recorded_ms)
                  FROM extension_revision r JOIN extension_activation a USING(owner_id,installation_id,revision_no)
                  LEFT JOIN cas_ref c ON c.owner_id=r.owner_id AND c.scope_kind=r.scope_kind AND c.scope_id=r.scope_id
                    AND c.namespace=r.namespace AND c.object_id=r.manifest_ref AND c.blob_hash=r.manifest_hash
+                 LEFT JOIN cas_blob b ON b.hash=c.blob_hash
                  WHERE r.owner_id=? AND r.installation_id=? AND r.scope_kind=? AND r.scope_id=?
                  GROUP BY r.revision_no
                  ORDER BY (r.revision_no=?) DESC,max(a.version_no) DESC LIMIT 17")

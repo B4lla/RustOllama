@@ -47,6 +47,19 @@ pub fn bytes(entry: &Entry) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+/// Stable scoped CAS reference proposal for newly reviewed manifests.
+/// Does not reserve the reference or write bytes. An existing reference
+/// must be verified by the host; a tombstone must never be recreated.
+pub fn reference(entry: &Entry) -> Result<String, Error> {
+    bytes(entry)?;
+    use std::fmt::Write as _;
+    let mut name = String::from("mcp-manifest-");
+    for byte in entry.manifest_sha256 {
+        write!(&mut name, "{byte:02x}").map_err(|_| Error::Invalid)?;
+    }
+    Ok(name)
+}
+
 /// Strict canonical decode, checking physical hash, syntax, format, and
 /// normalized representation. Never promotes trust or restores accounts.
 pub fn decode(bytes: &[u8], expected: Hash) -> Result<Entry, Error> {
@@ -70,6 +83,7 @@ mod tests {
         let entry = super::super::initial::draft("stripe")?;
         let original = bytes(&entry)?;
         assert_eq!(decode(&original, entry.manifest_sha256)?, entry);
+        assert_eq!(reference(&entry)?.len(), "mcp-manifest-".len() + 64);
         let mut changed = entry.clone();
         changed.endpoint = Some("https://example.com/mcp".into());
         assert!(bytes(&changed).is_err());
