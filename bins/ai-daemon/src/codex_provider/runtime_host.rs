@@ -1012,6 +1012,49 @@ impl<'a> HostedRuntime<'a> {
         Ok(())
     }
 
+    /// Bounded local composer service after a terminal has been parked
+    /// or maintenance has completed. No native poll, no provider proposal
+    /// and no automatic continuation. The product owner checks F18 around
+    /// this call; a changed native route seals the endpoint.
+    pub async fn serve_retained_idle<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
+        mut clock:impl FnMut()->u64,
+    )->Result<bool,HostError>{
+        let consumed=matches!(&self.controller,Controller::Maintenance(e) if !e.has_plan());
+        if self.closed||self.reconcile||!self.published_terminal
+            ||(self.mode()!=Mode::Active&&!consumed)||self.controller.pending()
+            ||self.worker!=Some(run.worker())||run.lease().run!=self.expected.run
+            ||self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        let result=async{
+            let uid=linux::local_uid()?;
+            let now=clock();
+            let route=run.review_retained_route(now,decoder).map_err(Error::from)?;
+            retained_owner_binding(db,uid,&self.expected,&route,now).await?;
+            let receipt=db.provider_compaction_receipt(uid,&self.expected.session,&self.expected.run)
+                .await.map_err(Error::from)?;
+            if (consumed&&receipt.is_none())||receipt.as_ref().is_some_and(|r|
+                r.observed_ms>now||r.checkpoint_after!=route.mapping.checkpoint
+                ||r.runtime_generation!=route.retention.segment.generation){
+                return Err(Error::Binding.into());
+            }
+            let at=clock();
+            if at<now||run.review_retained_route(at,decoder).map_err(Error::from)?!=route{
+                return Err(Error::Binding.into());
+            }
+            let handled=self.serve_history_once(db,&mut clock).await?;
+            let after=clock();
+            if after<at||run.review_retained_route(after,decoder).map_err(Error::from)?!=route{
+                return Err(Error::Binding.into());
+            }
+            retained_owner_binding(db,uid,&self.expected,&route,after).await?;
+            Ok::<bool,HostError>(handled)
+        }.await;
+        if result.is_err(){self.seal();}
+        result
+    }
+
     /// One bounded retained-plan observation, never a provider turn poll.
     #[cfg(feature="canonical-provider-host")]
     async fn observe_maintenance<A:Authority,S:AnchorStore>(
