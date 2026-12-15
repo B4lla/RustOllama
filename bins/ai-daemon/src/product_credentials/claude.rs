@@ -132,8 +132,10 @@ pub(super) async fn run_native_cli(mut owner:ProductCredentials,action:NativeCli
             println!("local_revoked=true broker_suspended=true provider_logout=false reconciled={reconcile}");
         }
         NativeCli::Preview{account,executable,workspace,mode}=>{
-            let hash=owner.preview_external_claude(account,executable,workspace,mode).await.map_err(|_|denied())?;
-            println!("external_only=true executed=false authorization=unverified sha256={hash}");
+            let prepared=owner.select_external_claude(account,executable,workspace,mode).await.map_err(|_|denied())?;
+            println!("external_only=true executed=false authorization=unverified sha256={}",prepared.sha256_hex());
+            println!("native_mode={:?} executable={:?} actual_working_directory={:?}",
+                prepared.mode(),prepared.executable(),prepared.working_directory());
         }
         NativeCli::Run{account,executable,workspace,mode,hash,serve}=>{
             let inventory=if serve{Some(owner.bind_native_inventory().map_err(|_|denied())?)}else{None};
