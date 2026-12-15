@@ -219,14 +219,19 @@ pub(crate) enum Notice{Failed,MetadataChanged}
 #[cfg(all(target_os="linux",feature="offline-db"))]
 const ACTIVE_SCOPE_TTL:std::time::Duration=std::time::Duration::from_secs(120);
 #[cfg(all(target_os="linux",feature="offline-db"))]
+const ACTIVE_SCOPE_RENEW:std::time::Duration=std::time::Duration::from_secs(60);
+#[cfg(all(target_os="linux",feature="offline-db"))]
+const ACTIVE_SCOPE_RETRY:std::time::Duration=std::time::Duration::from_secs(15);
+#[cfg(all(target_os="linux",feature="offline-db"))]
 struct ActiveFiles{
     binding:crate::db_review::FileBinding,chat:Option<ConversationId>,
     observed:std::time::Instant,pending:Option<Receiver<Result<std::time::Instant,Failure>>>,
-    failed:Option<Failure>,revoked:bool,
+    failed:Option<Failure>,revoked:bool,last_attempt:std::time::Instant,
 }
 #[cfg(all(target_os="linux",feature="offline-db"))]
 impl ActiveFiles{
     fn current(&self)->bool{!self.revoked&&self.failed.is_none()&&self.pending.is_none()&&self.observed.elapsed()<ACTIVE_SCOPE_TTL}
+    fn due(&self)->bool{!self.revoked&&self.pending.is_none()&&if self.failed.is_some(){self.last_attempt.elapsed()>=ACTIVE_SCOPE_RETRY}else{self.observed.elapsed()>=ACTIVE_SCOPE_RENEW}}
 }
 #[derive(Default)]
 pub(crate) struct View{
@@ -446,7 +451,7 @@ impl View{
         if !self.advance(){return None;}
         let db=self.db.as_mut()?;
         let chat=(p==Panel::Chat).then(||db.chat().clone());
-        self.active_files=Some(ActiveFiles{binding:binding.clone(),chat,observed,pending:None,failed:None,revoked:false});
+        self.active_files=Some(ActiveFiles{binding:binding.clone(),chat,observed,pending:None,failed:None,revoked:false,last_attempt:observed});
         db.select_workspace(binding.workspace.clone());
         if let Some(project)=&binding.project{db.select_project(project.clone());}
         self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.result=None;
@@ -459,6 +464,21 @@ impl View{
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn mapped_current(&self)->bool{self.active_files.as_ref().is_some_and(ActiveFiles::current)}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn active_check_delay(&self)->Option<std::time::Duration>{
+        let a=self.active_files.as_ref()?;
+        if a.revoked{return Some(std::time::Duration::from_secs(2));}
+        if a.pending.is_some(){return Some(std::time::Duration::from_millis(250));}
+        let due=if a.failed.is_some(){ACTIVE_SCOPE_RETRY.saturating_sub(a.last_attempt.elapsed())}else{ACTIVE_SCOPE_RENEW.saturating_sub(a.observed.elapsed())};
+        Some(due.max(std::time::Duration::from_millis(250)).min(std::time::Duration::from_secs(5)))
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn active_check_tick(&mut self,p:Panel,allow_start:bool)->(bool,Option<Notice>){
+        let Some(a)=&self.active_files else{return (false,None);};
+        let c=if a.pending.is_some(){Command::PollActiveFiles}else if allow_start&&a.due(){Command::RecheckActiveFiles}else{return (false,None);};
+        if self.active_check_action(p,c).is_none(){return (false,None);}
+        self.apply_active_check(p,self.revision,c)
+    }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn mapped_revoked(&self)->bool{self.active_files.as_ref().is_some_and(|a|a.revoked)}
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -487,7 +507,7 @@ impl View{
         let state=if a.revoked{tr(l,"Scope revoked; resolve retained drafts/receipts and disconnect. No new disk or Git operations.","Ámbito revocado; resuelve borradores/recibos retenidos y desconecta. Sin nuevas operaciones de disco o Git.")}
             else if a.pending.is_some(){tr(l,"Rechecking scope; new operations suspended.","Revalidando ámbito; nuevas operaciones suspendidas.")}
             else if a.failed.is_some(){tr(l,"Scope check unavailable; recheck before further operations.","Comprobación de ámbito no disponible; revalida antes de continuar.")}
-            else if a.current(){tr(l,"Recent local scope check; renew after two minutes.","Comprobación local reciente; renueva después de dos minutos.")}
+            else if a.current(){tr(l,"Recent local scope check; automatic renewal before expiry.","Comprobación local reciente; renovación automática antes de caducar.")}
             else{tr(l,"Scope check expired; recheck before further operations.","Comprobación de ámbito caducada; revalida antes de continuar.")};
         vec![format!("{} · {state}",a.binding.label())]
     }
@@ -499,7 +519,7 @@ impl View{
             Command::RecheckActiveFiles=>{
                 let Some(db)=self.db.as_ref()else{return (false,None);};
                 let dir=db.path().clone();let binding=a.binding.clone();let chat=a.chat.clone();let source=self.mapping_source.clone();
-                let(tx,rx)=mpsc::sync_channel(1);
+                a.last_attempt=std::time::Instant::now();let(tx,rx)=mpsc::sync_channel(1);
                 let worker=std::thread::Builder::new().name("rust-ai-active-scope".into()).spawn(move||{
                     let start=std::time::Instant::now();
                     let _=tx.send(crate::db_review::verify_activation(&dir,binding,chat,source,&AtomicBool::new(false)).map(|_|start));
@@ -513,7 +533,7 @@ impl View{
                 a.pending=None;
                 match result{
                     Ok(start)=>{a.observed=start;a.failed=None;(true,None)}
-                    Err(f)=>{a.failed=Some(f);a.revoked=matches!(f,Failure::Invalid|Failure::Changed|Failure::UnsafeFile);(true,Some(Notice::Failed))}
+                    Err(f)=>{a.last_attempt=std::time::Instant::now();a.failed=Some(f);a.revoked=matches!(f,Failure::Invalid|Failure::Changed|Failure::UnsafeFile);(true,Some(Notice::Failed))}
                 }
             }
             _=>(false,None),
@@ -1851,10 +1871,10 @@ mod tests{
     #[test]fn active_mapping_expiry_and_sticky_revocation()->io::Result<()>{
         use std::time::{Instant,Duration};
         let binding=crate::db_review::FileBinding{workspace:WorkspaceId::parse("w").map_err(|_|io::Error::other("scope"))?,project:None,root:"/root".into(),control:"/control".into(),write_lab:true};
-        let mut v=View::default();v.active_files=Some(ActiveFiles{binding,chat:None,observed:Instant::now(),pending:None,failed:None,revoked:false});
-        assert!(v.mapped_current());
+        let mut v=View::default();v.active_files=Some(ActiveFiles{binding,chat:None,observed:Instant::now(),pending:None,failed:None,revoked:false,last_attempt:Instant::now()});
+        assert!(v.mapped_current());assert!(!v.active_files.as_ref().is_some_and(ActiveFiles::due));
         let a=v.active_files.as_mut().ok_or_else(||io::Error::other("active"))?;a.observed=Instant::now().checked_sub(Duration::from_secs(121)).ok_or_else(||io::Error::other("clock"))?;
-        assert!(!v.mapped_current());assert!(v.active_check_action(Panel::Explorer,Command::RecheckActiveFiles).is_some());
+        assert!(!v.mapped_current());assert!(v.active_files.as_ref().is_some_and(ActiveFiles::due));assert!(v.active_check_action(Panel::Explorer,Command::RecheckActiveFiles).is_some());
         let(tx,rx)=mpsc::sync_channel(1);tx.send(Err(Failure::Changed)).map_err(|_|io::Error::other("channel"))?;
         v.active_files.as_mut().ok_or_else(||io::Error::other("active"))?.pending=Some(rx);
         let rev=v.revision;assert!(v.apply_active_check(Panel::Changes,rev,Command::PollActiveFiles).0);
