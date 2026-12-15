@@ -84,6 +84,13 @@ impl View{
         self.project_template.is_some()&&(matches!(self.review,Review::Preparing{..})||
             (self.attempted&&(!self.finished()||self.lost||uncertain(self.phase))))
     }
+    pub(crate) fn revoke_project(&mut self){
+        if self.project_scope.is_none(){return;}
+        self.draft.clear();
+        if !self.attempted{match &mut self.review{Review::Preparing{discard,..}=>*discard=true,_=>self.review=Review::Idle}}
+        if self.attempted&&!self.finished()&&!self.closing{self.close();}
+        let _=self.advance();
+    }
     pub(crate) fn can_unmap_project(&self)->bool{
         self.project_template.is_none()||self.project_scope.is_none()||(!self.blocks_project_mutation()&&self.revision<u64::MAX)
     }
