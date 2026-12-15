@@ -244,7 +244,7 @@ impl<J: Journal> Service<J> {
         } else { None };
         Ok(CompletedCall { audit: execution.audit, delivery })
     }
-    fn can_deliver(&mut self, d: &Delivery, now: u64) -> bool {
+    fn can_deliver(&mut self, d: &Delivery, fingerprint: [u8;32], now: u64) -> bool {
         self.maintain(now).is_ok() && self.dispatcher.ready().is_ok()
             && d.scope == self.manager.scope && d.run == self.dispatcher.gate.run
             && d.turn == self.dispatcher.gate.current_turn()
@@ -253,6 +253,7 @@ impl<J: Journal> Service<J> {
             && d.permission_revision == self.dispatcher.permission_revision()
             && now >= d.observed && now < d.deadline && !d.cancellation.is_cancelled()
             && self.router.session_fence(&d.binding).is_some_and(|(id, expiry)| id == d.incarnation && now < expiry)
+            && self.dispatcher.journal.check_delivery(&d.scope, &d.run, fingerprint, now).is_ok()
     }
     /// Consume delivery after a separate host egress decision and a fresh
     /// fence. No approval callback receives values. No destination is implied.
@@ -265,13 +266,13 @@ impl<J: Journal> Service<J> {
         if destination.trim().is_empty() || destination.len() > 128
             || destination.chars().any(char::is_control) { return Err(Error::Denied); }
         let before = clock();
-        if !self.can_deliver(&d, before) { return Err(Error::Stale); }
+        if !self.can_deliver(&d, completed.audit.fingerprint, before) { return Err(Error::Stale); }
         let review = Egress { scope: &d.scope, run: &d.run, turn: d.turn, key: &d.key,
             fingerprint: completed.audit.fingerprint, destination,
             field_names: d.result.fields().keys().map(String::as_str).collect() };
         if !approve(&review) { return Err(Error::Denied); }
         let after = clock();
-        if after < before || !self.can_deliver(&d, after) { return Err(Error::Stale); }
+        if after < before || !self.can_deliver(&d, completed.audit.fingerprint, after) { return Err(Error::Stale); }
         Ok(Some(d.result))
     }
     pub fn reconcile(&mut self, evidence: EvidenceId, confirmed: bool, effects_resolved: bool,
