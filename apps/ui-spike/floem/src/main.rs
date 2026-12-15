@@ -685,6 +685,14 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
         }
         return if handled {EventPropagation::Stop}else{EventPropagation::Continue};
     }
+    if let Some(token)=model.with(Model::git_commit_token){
+        let mut handled=false;
+        match key{
+            EditorKey::PasteRequest=>if let Ok(text)=Clipboard::get_contents(){model.update(|m|handled=m.git_commit_key(token,EditorKey::Paste(&text)));},
+            _=>model.update(|m|handled=m.git_commit_key(token,key)),
+        }
+        return if handled{EventPropagation::Stop}else{EventPropagation::Continue};
+    }
     if let Some(token)=model.with(Model::workspace_draft_token){
         let mut handled=false;
         match key{
@@ -1191,6 +1199,13 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         move || model.with(Model::git_capture_summary), |line| line.clone(),
         |line| label(move || line.clone()),
     ).style(|s| s.row_gap(SPACE_SMALL as f64));
+    let git_commit_input=v_stack((
+        label(move ||model.with(|m|m.text(Text::GitCommitInput))),
+        label(move ||model.with(|m|format!("{}│",m.git_commit_input()))),
+    )).keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event(event,ui,false))
+        .style(move |s|if model.with(Model::git_commit_token).is_some(){
+            let p=model.with(Model::palette);s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))
+        }else{s.hide()});
     let workspace_controls = dyn_stack(
         move || model.with(Model::workspace_controls), |spec| *spec,
         move |spec| optional_control(spec, ui),
@@ -1224,6 +1239,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         diagnostic_controls.into_any(),
         git_controls.into_any(),
         git_summary.into_any(),
+        git_commit_input.into_any(),
         workspace_controls.into_any(),
         workspace_tabs.into_any(),
         workspace_summary.into_any(),
