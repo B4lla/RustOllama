@@ -34,6 +34,8 @@ pub use sessions::SessionSummary;
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
+#[cfg(windows)]
+pub use storage::OfflineLease;
 
 use std::{error::Error, fmt, io};
 

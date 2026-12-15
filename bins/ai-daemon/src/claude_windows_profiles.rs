@@ -220,10 +220,12 @@ pub(super) async fn run(args:&[OsString])->Result<Option<u8>,Box<dyn std::error:
     let mut access=access;
     WindowsCatalog::check_store_before_open(&root,&mut access,&owner).map_err(error)?;
     // Offline administration still takes both locks in the established
-    // order, and does not create or migrate the product database.
-    let instance=Instance::open(&root).await?;
+    // order. It does not need SQLite; opening it as an elevated user may
+    // create WAL/SHM files with a different default owner SID.
+    let instance=Instance::lock_existing_offline(&root)?;
+    WindowsCatalog::check_store_before_open(&root,&mut access,&owner).map_err(error)?;
     let result=apply(&root,access,op,None);
-    instance.close().await;
+    drop(instance);
     result?;
     io::stdout().flush()?;
     Ok(Some(0))

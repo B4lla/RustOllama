@@ -23,6 +23,12 @@ const DATABASE: &str = "state.sqlite3";
 /// prevents cooperating processes from racing; it is NOT user authentication.
 struct Lease { _file: File }
 
+/// Windows offline maintenance owns the normal product lock without
+/// opening a SQLite connection. This is cooperative exclusion only;
+/// the caller must independently verify owner and ACLs before/after.
+#[cfg(windows)]
+pub struct OfflineLease { _lease: Lease }
+
 fn reject_link(meta: &fs::Metadata) -> Result<()> {
     if meta.file_type().is_symlink() { return Err(StoreError::UnsafePath); }
     #[cfg(windows)]
@@ -118,11 +124,23 @@ fn regular_if_exists(path: &Path) -> Result<bool> {
     }
 }
 fn lease(dir: &Path) -> Result<Lease> {
+    lease_with(dir, true)
+}
+fn lease_with(dir: &Path, create: bool) -> Result<Lease> {
     private_directory(dir)?;
     let path = dir.join("instance.lock");
-    regular_if_exists(&path)?;
+    if !regular_if_exists(&path)? && !create {
+        return Err(StoreError::MissingDatabase);
+    }
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options.read(true).write(true).create(create).truncate(false);
+    #[cfg(windows)]
+    if !create {
+        use std::os::windows::fs::OpenOptionsExt;
+        // The offline caller must retain the original lock, not follow
+        // a reparse point or permit replacement during maintenance.
+        options.custom_flags(0x00200000).share_mode(0x1|0x2);
+    }
     #[cfg(unix)]
     { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
     let file = options.open(&path)?;
@@ -135,6 +153,14 @@ fn lease(dir: &Path) -> Result<Lease> {
         check_linux_regular(&opened, uid)?;
         check_linux_regular(&named, uid)?;
         if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+            return Err(StoreError::UnsafePath);
+        }
+    }
+    #[cfg(windows)]
+    if !create {
+        let opened = file.metadata()?;
+        reject_link(&opened)?;
+        if !opened.is_file() || !regular_if_exists(&path)? {
             return Err(StoreError::UnsafePath);
         }
     }
@@ -404,6 +430,18 @@ pub struct Instance {
     directory: PathBuf,
 }
 impl Instance {
+    /// Acquire the same existing product lease for offline native
+    /// maintenance which does not read or write SQLite. No DB connection,
+    /// journal-mode change, schema migration or implicit lock creation.
+    /// This does not validate the database schema or authenticate the user.
+    /// Keep the returned owner alive until all native operations finish.
+    #[cfg(windows)]
+    pub fn lock_existing_offline(dir: &Path) -> Result<OfflineLease> {
+        let lease = lease_with(dir, false)?;
+        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        Ok(OfflineLease { _lease: lease })
+    }
+
     /// Explicitly initialize a NEW database in a pre-existing private directory.
     pub async fn initialize(dir: &Path) -> Result<Self> {
         let lease = lease(dir)?;
@@ -707,5 +745,24 @@ mod seal_tests {
         fs::write(dir.path().join("fixture-wal"), b"")?;
         assert!(matches!(seal_source(&path), Err(StoreError::UnsafePath)));
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used)]
+mod offline_lease_tests {
+    use super::*;
+    #[tokio::test]
+    async fn offline_lease_never_initializes_and_contends_with_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Instance::lock_existing_offline(dir.path()).is_err());
+        assert!(!dir.path().join("instance.lock").exists());
+        let instance = Instance::initialize(dir.path()).await.unwrap();
+        assert!(matches!(Instance::lock_existing_offline(dir.path()), Err(StoreError::Busy)));
+        instance.close().await;
+        let offline = Instance::lock_existing_offline(dir.path()).unwrap();
+        assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::Busy)));
+        drop(offline);
+        Instance::open(dir.path()).await.unwrap().close().await;
     }
 }
