@@ -2,7 +2,9 @@
 //! thread references are scoped to the exact account/profile; reuse of
 //! the same raw thread in another local chat must not produce an alias.
 //! Turn references are additionally scoped to local thread/connection/run.
-//! Raw identifiers remain in memory; no token or native ID is serialized.
+//! Raw turn identifiers remain in memory. A verified raw thread reference
+//! may be persisted only inside the private anchored checkpoint journal,
+//! never in UI/logs/IPC or credential material.
 //! Mapping is not authentication. Thread ownership and configuration must
 //! still be independently verified by the inner host and transport.
 use super::{Host,Method,checked_id,Error,NativeThreadRef,NativeTurnRef,approvals,auto_compact,

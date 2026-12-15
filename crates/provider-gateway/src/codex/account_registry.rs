@@ -322,7 +322,9 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
         match view {
             Some(view) if !view.held && matches!(view.status, Status::LoggedOut | Status::Removed)
                 && view.profile == row.profile && view.generation >= row.generation => {}
-            None if allow_missing && row.phase != Phase::Confirmed => {}
+            // A claim may have been abandoned before the first local
+            // enrollment record. A staged local registration cannot vanish.
+            None if allow_missing && row.phase != Phase::Confirmed && row.local_anchor.is_none() => {}
             _ => return Err(Error::Review),
         }
         row.phase = Phase::Retired;
@@ -377,10 +379,17 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
                     let key=AccountKey{owner:self.owner.clone(),
                         provider:crate::ProviderId::parse("codex").map_err(|_|Error::Review)?,
                         account:crate::AccountId::parse(&row.account).map_err(|_|Error::Review)?};
-                    let Some(view)=journal.view(&key).map_err(|_|Error::Review)? else{return Ok(false);};
-                    if view.held || !matches!(view.status,Status::LoggedOut|Status::Removed)
-                        || view.profile!=row.profile || view.generation<row.generation {
-                        return Ok(false);
+                    let Some((_,sequence,tail))=&row.retirement else{return Ok(false);};
+                    if *sequence>head.sequence||!journal.contains_anchor(Anchor{sequence:*sequence,tail:*tail})
+                        .map_err(|_|Error::Review)?{return Ok(false);}
+                    match journal.view(&key).map_err(|_|Error::Review)?{
+                        Some(view) if !view.held && matches!(view.status,Status::LoggedOut|Status::Removed)
+                            &&view.profile==row.profile&&view.generation>=row.generation
+                            &&row.identity.is_none_or(|id|view.identity==Some(id))=>{},
+                        // Only an abandoned claim with a recorded cleanup
+                        // and no local staged registration can be absent.
+                        None if row.local_anchor.is_none()=>{},
+                        _=>return Ok(false),
                     }
                 }
                 _=>return Ok(false),

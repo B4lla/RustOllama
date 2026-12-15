@@ -284,7 +284,14 @@ impl<B: OsStore> Runtime<B> {
         // F01 recovery updates interrupted runs only after physical absence
         // has been independently reviewed; queued prompts are never replayed.
         self.db.recover_provider_runs(self.local.storage(),&self.owner,after).await?;
-        self.service.lock().await.set_available(after, true, true).await?;
+        self.principal().await?;
+        if self.journal.require_published(&mut self.profile_anchor)?!=anchor
+            ||!self.registry.startup_ready(&self.journal,&mut self.profile_anchor).map_err(Error::Registry)?{
+            return Err(Error::RecoveryRequired);
+        }
+        let final_now=clock.now_ms()?;
+        if final_now<after||final_now.saturating_sub(now)>10_000{return Err(Error::RecoveryRequired);}
+        self.service.lock().await.set_available(final_now, true, true).await?;
         Ok(())
     }
     pub async fn suspend(&mut self, clock: &impl Clock) -> Result<(), Error> {
@@ -459,10 +466,15 @@ impl<B: OsStore> Runtime<B> {
         }
         let linked=self.db.provider_run_session(self.local.storage(),&self.owner,&review.last_run).await?
             .ok_or(Error::RecoveryRequired)?;
-        if linked.conversation!=selection.scope.conversation
-            || !self.db.provider_chat_admissible(self.local.storage(),&self.owner,&linked.session,
-                &selection.scope.conversation,&selection.scope.workspace,selection.scope.project.as_ref(),
-                &selection.run).await?{
+        let project_matches=match (&linked.project,&selection.scope.project){
+            (None,None)=>true,
+            (Some(p),Some(id))=>&p.project==id&&p.workspace==selection.scope.workspace,
+            _=>false,
+        };
+        // A historical session can have been closed normally. Its prior
+        // run must belong to this conversation/project; a new live session
+        // is separately checked by resume_metadata and send.
+        if linked.conversation!=selection.scope.conversation||!project_matches{
             return Err(Error::RecoveryRequired);
         }
         self.check_terminal_history(&review.last_run).await?;
