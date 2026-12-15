@@ -69,7 +69,7 @@ f3423a9658a4a3e0d96c3d790378a0af95adde54306512e879d7b81499b8aa64  apps/ui-spike/
 0c266572edf93a9188649b779efe2c8c57ac5a6b30a11c95586ad0b2d5eb88ad  apps/ui-spike/common/src/read_queue.rs
 7886763ffc8be241e77709a742ba28d3c807110bc7cb5fa8c71c66a8bfdac318  apps/ui-spike/common/src/search.rs
 8151c055c995dc80dde194c10cccb7f5f0ff68761f3112d927f86e560cb3d014  apps/ui-spike/common/src/security_view.rs
-81462f95583753bd635fc1de769445312c9ed21feccb35c4cbc0e8b2ddad9454  apps/ui-spike/common/src/service_review.rs
+3004f64c2b6672a6bf14ee28fe0bd77e098007755e920b32c90d49491a9013e1  apps/ui-spike/common/src/service_review.rs
 2a2cb3e677d5e0a145383dfb97828d0df2b828800f722d4bc3f407d8c27ef896  apps/ui-spike/common/src/session.rs
 8393fd362161fd0d9fb9bfd0373864689494c9d335718c3719c1f19016ea3828  apps/ui-spike/common/src/settings.rs
 a8333927df9f1dbd3c86acc87a621be2f0ab2d13d8dbd22125316ced24a17213  apps/ui-spike/common/src/source_index.rs
