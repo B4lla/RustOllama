@@ -44,6 +44,7 @@ fn prompt_id(run: &RunId) -> Result<MessageId> {
 struct ProviderPrompt<'a> {
     conversation: &'a ConversationId,
     text: &'a str,
+    expected:Option<&'a crate::ProviderTranscript>,
 }
 struct ProviderCompletion<'a> {
     principal: ProviderPrincipal<'a>,
@@ -82,7 +83,17 @@ impl Instance {
             return Err(StoreError::InvalidEvent);
         }
         self.append_event_inner(event, Some((principal, session)), None,
-            Some(ProviderPrompt { conversation, text })).await
+            Some(ProviderPrompt { conversation, text,expected:None })).await
+    }
+    /// Same atomic start, with compare-and-swap of the prior transcript.
+    pub async fn append_provider_start_checked(&mut self,principal:ProviderPrincipal<'_>,session:&SessionId,
+        conversation:&ConversationId,event:&RunEvent,text:&str,expected:&crate::ProviderTranscript)->Result<()>{
+        if event.sequence()!=1||event.state()!=RunState::Queued||event.origin()!=Origin::ExternalProvider
+            ||text.is_empty()||text.len()>MAX_MESSAGE_BYTES||text.contains('\0'){
+            return Err(StoreError::InvalidEvent);
+        }
+        self.append_event_inner(event,Some((principal,session)),None,
+            Some(ProviderPrompt{conversation,text,expected:Some(expected)})).await
     }
 
     /// Check exact persisted prompt under the owner/run/session binding,
@@ -218,6 +229,12 @@ impl Instance {
                 .bind(owner).bind(run).bind(session.as_str()).bind(prompt.conversation.as_str())
                 .fetch_one(&mut *tx).await?;
             if matched != 1 { return Err(StoreError::RunBinding); }
+            if let Some(expected)=prompt.expected{
+                let current=crate::history::provider_transcript_in(&mut *tx,owner,prompt.conversation.as_str()).await?;
+                if current.tail!=expected.tail||current.fingerprints!=expected.fingerprints{
+                    return Err(StoreError::HistoryUnavailable);
+                }
+            }
             let id = prompt_id(event.run())?;
             let saved: Option<i64> = sqlx::query_scalar(include_str!("../queries/append_provider_message.sql"))
                 .bind(owner).bind(prompt.conversation.as_str()).bind(id.as_str())

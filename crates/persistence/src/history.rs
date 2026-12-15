@@ -35,6 +35,52 @@ pub struct ImportMessage {
     pub body: String,
     pub created_ms: u64,
 }
+/// Immutable snapshot of the exact prior conversation message prefix.
+/// No Debug or serialization: fingerprints are private local metadata.
+pub struct ProviderTranscript {
+    pub tail:u64,
+    pub fingerprints:Vec<[u8;32]>,
+}
+/// Same canonical role/length/content digest as the Codex history pager.
+pub(crate) fn transcript_fingerprint(role:MessageRole,body:&str)->Result<[u8;32]>{
+    use sha2::{Digest,Sha256};
+    if body.is_empty()||body.len()>MAX_MESSAGE_BYTES||body.contains('\0'){return Err(StoreError::InvalidHistory);}
+    let mut h=Sha256::new();
+    h.update(b"rust-ai/codex-local-transcript-message/v1");
+    h.update([u8::from(role==MessageRole::Assistant)]);
+    h.update((body.len() as u64).to_le_bytes());h.update(body.as_bytes());
+    Ok(h.finalize().into())
+}
+/// Read under one transaction, bounded by count and byte budget. The
+/// append transaction rechecks this same prefix, not merely its length.
+pub(crate) async fn provider_transcript_in(tx:&mut sqlx::SqliteConnection,owner:&str,chat:&str)->Result<ProviderTranscript>{
+    let live:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation WHERE owner_id=?1 AND conversation_id=?2 AND deleted_ms IS NULL)")
+        .bind(owner).bind(chat).fetch_one(&mut *tx).await?;
+    if live!=1{return Err(StoreError::HistoryUnavailable);}
+    let (count,bytes):(i64,i64)=sqlx::query_as("SELECT count(*),coalesce(sum(length(CAST(body AS BLOB))),0) FROM conversation_message WHERE owner_id=?1 AND conversation_id=?2")
+        .bind(owner).bind(chat).fetch_one(&mut *tx).await?;
+    if !(0..=1024).contains(&count)||!(0..=4*1024*1024).contains(&bytes){return Err(StoreError::InvalidHistory);}
+    let rows:Vec<(i64,String,String)>=sqlx::query_as("SELECT seq,role,body FROM conversation_message WHERE owner_id=?1 AND conversation_id=?2 ORDER BY seq LIMIT 1025")
+        .bind(owner).bind(chat).fetch_all(&mut *tx).await?;
+    if rows.len()!=count as usize{return Err(StoreError::Integrity);}
+    let mut tail=0u64;let mut fingerprints=Vec::with_capacity(rows.len());
+    for (seq,role,body) in rows{
+        let seq=unsigned(seq)?;
+        if tail.checked_add(1)!=Some(seq){return Err(StoreError::Integrity);}
+        fingerprints.push(transcript_fingerprint(MessageRole::parse(&role)?,&body)?);
+        tail=seq;
+    }
+    Ok(ProviderTranscript{tail,fingerprints})
+}
+impl Instance{
+    pub async fn provider_transcript(&self,principal:ProviderPrincipal<'_>,owner:&OwnerId,
+        chat:&ConversationId)->Result<ProviderTranscript>{
+        let mut tx=self.pool.begin().await?;
+        if !principal.matches(&mut *tx,owner).await?{return Err(StoreError::OwnerBinding);}
+        let value=provider_transcript_in(&mut *tx,owner.as_str(),chat.as_str()).await?;
+        tx.commit().await?;Ok(value)
+    }
+}
 const MAX_IMPORT: usize = 1024;
 const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
 fn integer(value: u64) -> Result<i64> { i64::try_from(value).map_err(|_| StoreError::IntegerRange) }

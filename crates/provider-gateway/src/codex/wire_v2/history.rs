@@ -21,6 +21,17 @@ pub(super) fn opaque(s: &str) -> Result<(), Error> {
 }
 fn digest(s: &str) -> Digest { Sha256::digest(s.as_bytes()).into() }
 fn id(s: &str) -> Result<Digest, Error> { checked_id(s)?; Ok(digest(s)) }
+/// Canonical digest of one exact UTF-8 chat message. Role, length and
+/// content are covered. Never log the digest or treat it as a credential.
+pub fn message_fingerprint(assistant:bool,text:&str)->Result<Digest,Error>{
+    if text.is_empty()||text.len()>65_536||text.contains('\0'){return Err(Error::Unsupported);}
+    let mut h=Sha256::new();
+    h.update(b"rust-ai/codex-local-transcript-message/v1");
+    h.update([u8::from(assistant)]);
+    h.update((text.len() as u64).to_le_bytes());
+    h.update(text.as_bytes());
+    Ok(h.finalize().into())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,17 +57,37 @@ pub struct ItemMeta {
 }
 /// Metadata snapshot only, not a restored executable session or proof that
 /// effects occurred. No raw cursor or revision exposed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Snapshot {
     revision: Digest,
     turns: Vec<TurnMeta>,
     items: Vec<ItemMeta>,
     text: Option<super::history_text::Batch>,
+    fingerprints:Option<Vec<Digest>>,
+}
+impl std::fmt::Debug for Snapshot{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("HistorySnapshot(redacted)")}
 }
 impl Snapshot {
     pub fn revision(&self) -> Digest { self.revision }
     pub fn turns(&self) -> &[TurnMeta] { &self.turns }
     pub fn items(&self) -> &[ItemMeta] { &self.items }
+    /// Exact sequence of plain messages, not a proof of ownership/effects.
+    /// Unsupported or omitted text never counts as a successful match.
+    pub fn matches_transcript(&self,expected:&[Digest])->bool{
+        !expected.is_empty()&&self.fingerprints.as_deref()==Some(expected)
+    }
+    /// Narrow effect-free metadata class for the simple local-chat route.
+    /// All other historical item kinds require independent effect review.
+    pub fn simple_chat(&self)->bool{
+        !self.turns.is_empty()&&self.turns.iter().all(|t|t.status==Status::Completed)
+            &&self.items.iter().all(|i|matches!(i.kind,Kind::UserMessage|Kind::AgentMessage|Kind::Reasoning|Kind::Plan))
+            &&self.turns.iter().all(|t|{
+                let mut messages=self.items.iter().filter(|i|i.turn==t.key&&matches!(i.kind,Kind::UserMessage|Kind::AgentMessage));
+                messages.next().is_some_and(|i|i.kind==Kind::UserMessage)
+                    &&messages.clone().next().is_some()&&messages.all(|i|i.kind==Kind::AgentMessage)
+            })
+    }
     pub(crate) fn text(&self) -> Option<&super::history_text::Batch> { self.text.as_ref() }
 }
 
@@ -107,7 +138,7 @@ fn cursor(next: Option<String>, backwards: Option<String>, count: usize) -> Resu
 /// A typed page is created only by the decoder. Debug does not expose
 /// provider identifiers, opaque cursor or revision.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Page { data: Data, next: Option<String>, text: Option<super::history_text::Batch> }
+pub struct Page { data: Data, next: Option<String>, text: Option<super::history_text::Batch>, fingerprints:Option<Vec<Digest>> }
 #[derive(Clone, PartialEq, Eq)]
 enum Data { Turns { revision: String, turns: Vec<TurnMeta> }, Items(Vec<ItemMeta>) }
 impl std::fmt::Debug for Page {
@@ -129,7 +160,7 @@ pub(crate) fn decode(op: Operation, line: &str) -> Result<Page, Error> {
                 turns.push(TurnMeta { key: id(&t.id)?, status: t.status,
                     started_unix_seconds: t.started_at, completed_unix_seconds: t.completed_at, duration_ms: t.duration_ms });
             }
-            Ok(Page { data: Data::Turns { revision, turns }, next, text: None })
+            Ok(Page { data: Data::Turns { revision, turns }, next, text: None, fingerprints:None })
         },
         Operation::HistoryItems => {
             let v: ItemsResponse = body(line, false)?;
@@ -140,7 +171,8 @@ pub(crate) fn decode(op: Operation, line: &str) -> Result<Page, Error> {
                 items.push(ItemMeta { key: id(&t.item.id)?, turn: id(&t.turn_id)?, kind: t.item.kind,
                     started_ms: t.started_at_ms, completed_ms: t.completed_at_ms });
             }
-            Ok(Page { data: Data::Items(items), next, text: None })
+            let fingerprints=super::history_text::fingerprints(line,&items).ok();
+            Ok(Page { data: Data::Items(items), next, text: None, fingerprints })
         },
         _ => Err(Error::Unsupported),
     }
@@ -167,6 +199,7 @@ pub(crate) struct Pager {
     first_turn_page: Option<(Vec<TurnMeta>, Option<String>)>,
     pages: usize, snapshot: Option<Snapshot>,
     text: Option<super::history_text::Batch>,
+    fingerprints:Option<Vec<Digest>>,
 }
 impl Pager {
     pub(crate) fn new(raw_thread: &str, resume_revision: &str) -> Result<Self, Error> {
@@ -174,7 +207,7 @@ impl Pager {
         Ok(Self { raw_thread: raw_thread.into(), revision: resume_revision.into(), phase: Phase::Turns,
             next_cursor: None, pending: None, cursors: HashSet::new(), turn_keys: HashSet::new(),
             item_keys: HashSet::new(), turns: vec![], items: vec![], first_turn_page: None,
-            pages: 0, snapshot: None, text: None })
+            pages: 0, snapshot: None, text: None, fingerprints:Some(Vec::new()) })
     }
     pub(crate) fn with_text(mut self) -> Self {
         self.text = Some(super::history_text::Batch::default());
@@ -233,6 +266,14 @@ impl Pager {
                     (None, None) => {},
                     _ => return Err(Error::Correlation),
                 }
+                // Once any page cannot produce the exact plain-text
+                // projection, the complete transcript is unprovable.
+                self.fingerprints=match (self.fingerprints.take(),page.fingerprints){
+                    (Some(mut all),Some(next)) if all.len()+next.len()<=1024=>{
+                        all.extend(next);Some(all)
+                    }
+                    _=>None,
+                };
                 self.item_keys.extend(keys);
                 self.items.extend(items);
                 if page.next.is_none() { self.phase = Phase::Verify; self.cursors.clear(); }
@@ -246,7 +287,8 @@ impl Pager {
                 let known: HashMap<_, _> = self.turns.iter().map(|t| (t.key, t.status)).collect();
                 if self.items.iter().any(|i| !known.contains_key(&i.turn)) { return Err(Error::Correlation); }
                 self.snapshot = Some(Snapshot { revision: digest(&revision),
-                    turns: std::mem::take(&mut self.turns), items: std::mem::take(&mut self.items), text: self.text.take() });
+                    turns: std::mem::take(&mut self.turns), items: std::mem::take(&mut self.items), text: self.text.take(),
+                    fingerprints:self.fingerprints.take() });
                 self.phase = Phase::Complete;
             },
             _ => return Err(Error::Correlation),

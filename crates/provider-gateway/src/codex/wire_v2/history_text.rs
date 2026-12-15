@@ -119,6 +119,27 @@ fn text(item: &WireItem) -> Option<(Role, &str)> {
         _ => None,
     }
 }
+/// Hash exact plain user/assistant messages before any redaction or
+/// import. No text or tool contents are retained by the resume verifier.
+pub(super) fn fingerprints(line:&str,metadata:&[ItemMeta])->Result<Vec<Digest>,Error>{
+    let items:Items=body(line,false)?;
+    if items.data.len()!=metadata.len(){return Err(Error::Correlation);}
+    let mut out=Vec::new();
+    for (entry,meta) in items.data.into_iter().zip(metadata){
+        let turn:Digest=Sha256::digest(checked_id(&entry.turn_id)?.as_bytes()).into();
+        if turn!=meta.turn{return Err(Error::Correlation);}
+        let raw_id=match (&entry.item,meta.kind){
+            (WireItem::UserMessage{id,..},Kind::UserMessage)|(WireItem::AgentMessage{id,..},Kind::AgentMessage)=>id,
+            (WireItem::Other,kind) if !matches!(kind,Kind::UserMessage|Kind::AgentMessage)=>continue,
+            _=>return Err(Error::Correlation),
+        };
+        let item:Digest=Sha256::digest(checked_id(raw_id)?.as_bytes()).into();
+        if item!=meta.key{return Err(Error::Correlation);}
+        let (role,raw)=text(&entry.item).ok_or(Error::Unsupported)?;
+        out.push(super::history::message_fingerprint(role==Role::Assistant,raw)?);
+    }
+    Ok(out)
+}
 fn message_id(binding: &ThreadBinding, turn: Digest, item: Digest) -> Result<MessageId, Error> {
     let mut h = Sha256::new();
     h.update(b"rust-ai/codex-history-message/v1");
