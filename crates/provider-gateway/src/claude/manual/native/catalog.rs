@@ -274,6 +274,48 @@ impl Catalog{
         self.ready()?;
         Ok(inventory)
     }
+    /// Local Linux operator only. Require owner-private directories before
+    /// returning a profile for an external CLI diagnostic or daemon selection.
+    /// The caller already holds both leases; this does not verify login or
+    /// protect against hostile processes with the same UID.
+    #[cfg(target_os="linux")]
+    pub fn check_private_profile(&self,key:&AccountKey)->Result<(),Error>{
+        use std::os::unix::fs::MetadataExt;
+        self.ready()?;self.identity(key)?;
+        let profile=self.profiles.select(key)?;
+        let uid=fs::metadata(self.journal.root()).map_err(|_|Error::Io)?.uid();
+        for path in [&profile.home,&profile.config,&profile.temp]{
+            let m=fs::symlink_metadata(path).map_err(|_|Error::Io)?;
+            if !m.is_dir()||m.file_type().is_symlink()||m.uid()!=uid||m.mode()&0o077!=0{
+                return Err(Error::Path);
+            }
+        }
+        profile.check()?;
+        self.ready()
+    }
+    /// Paths are private local metadata. Only display them to the human
+    /// operator for use in the official CLI, never to a model or network.
+    #[cfg(target_os="linux")]
+    pub fn external_paths(&self,key:&AccountKey)->Result<super::status::ExternalPaths,Error>{
+        self.check_private_profile(key)?;
+        let p=self.profiles.select(key)?;
+        let result=super::status::ExternalPaths{
+            home:p.home.clone(),config:p.config.clone(),temp:p.temp.clone()
+        };
+        self.check_private_profile(key)?;
+        Ok(result)
+    }
+    /// A report supplied by a human is diagnostic, not trusted evidence.
+    /// No account authentication, session admission or credential import.
+    pub fn inspect_auth_report(&self,key:&AccountKey,raw:&[u8],exit_code:i32)
+        ->Result<super::status::Report,Error>{
+        self.ready()?;self.identity(key)?;
+        let profile=self.profiles.select(key)?;
+        let result=super::status::decode(raw,exit_code,&profile.config)
+            .map_err(|_|Error::Corrupt)?;
+        profile.check()?;self.ready()?;
+        Ok(result)
+    }
     pub fn register(&mut self,profile:Profile)->Result<(),Error>{
         self.ready()?;self.identity(profile.account())?;
         if within(self.journal.root(),&profile.home){return Err(Error::Path);}

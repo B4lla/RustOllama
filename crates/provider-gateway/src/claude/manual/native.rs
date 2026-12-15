@@ -255,3 +255,5 @@ impl Prepared {
 
 /// Offline metadata catalogue and explicit authorized account selection.
 pub mod catalog;
+/// Diagnostic decoding of the official external CLI's auth status.
+pub mod status;

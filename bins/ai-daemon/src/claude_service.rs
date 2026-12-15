@@ -76,6 +76,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
             account:request.account.clone()};
         let journal=Journal::open(&dir).map_err(Error::Journal)?;
         let catalog=Catalog::open(journal,owner).map_err(Error::Catalog)?;
+        catalog.check_private_profile(&key).map_err(Error::Catalog)?;
         // Selection takes the same lease into the dispatcher. It rejects
         // pending reservations; never select a new account during recovery.
         let selection=catalog.select(&key,&request.scope,authority,||Ok(platform.now_ms()))

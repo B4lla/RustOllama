@@ -7,9 +7,10 @@ use ai_persistence::{Instance,StoreError};
 use ai_provider_gateway::{AccountId,AccountKey,ProviderId,claude::manual::{
     config_review::Inventory,journal::Journal,native::{Profile,catalog::{Catalog,StagingRecovery}},
 }};
-use std::{ffi::OsString,fs,io,os::unix::fs::DirBuilderExt,path::Path};
+use std::{ffi::OsString,fs,io::{self,Read},os::unix::fs::DirBuilderExt,path::Path};
+use ai_provider_gateway::claude::manual::native::status;
 
-pub(super) const HELP:&str="\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
+pub(super) const HELP:&str="\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-external <dir> <account> --confirm (local operator only)\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin; diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
 
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude profile maintenance refused: {e:?}"))
@@ -23,6 +24,8 @@ fn valid(command:&str,rest:&[OsString])->bool{
     match (command,rest){
         ("lab-claude-profile-list"|"lab-claude-profile-staging",[])=>true,
         ("lab-claude-profile-inspect",[_,_])=>true,
+        ("lab-claude-profile-external",[_,flag])=>flag=="--confirm",
+        ("lab-claude-profile-auth-report",[_,code])=>code=="0"||code=="1",
         ("lab-claude-profile-inspect",[_,_,flag,_])=>flag=="--managed",
         ("lab-claude-profile-add",[_,_,_,_,confirm])|
         ("lab-claude-profile-create"|"lab-claude-profile-remove"|"lab-claude-profile-discard",[_,confirm])=>confirm=="--confirm",
@@ -74,7 +77,7 @@ fn print_settings(inventory:&Inventory){
     }
 }
 /// Accepts only fixed operations, no caller-supplied owner or credentials.
-fn apply(dir:&Path,owner:OwnerId,command:&str,rest:&[OsString])->Result<(),io::Error>{
+fn apply(dir:&Path,owner:OwnerId,command:&str,rest:&[OsString],report:Option<&[u8]>)->Result<(),io::Error>{
     if !valid(command,rest){return Err(error("invalid operation"));}
     let journal=Journal::open(dir).map_err(error)?;
     match (command,rest){
@@ -94,6 +97,28 @@ fn apply(dir:&Path,owner:OwnerId,command:&str,rest:&[OsString])->Result<(),io::E
             let catalog=Catalog::open(journal,owner).map_err(error)?;
             let inventory=catalog.inspect_settings(&account,&workspace,managed.as_deref()).map_err(error)?;
             print_settings(&inventory);
+        }
+        ("lab-claude-profile-external",[account,_])=>{
+            let account=key(&owner,account)?;
+            let catalog=Catalog::open(journal,owner).map_err(error)?;
+            let paths=catalog.external_paths(&account).map_err(error)?;
+            // Explicitly display only private directory metadata, escaped for
+            // human viewing, not executable shell text or a spawn request.
+            println!("external_cli_only=true authorization=unverified");
+            println!("HOME={:?}",paths.home);
+            println!("CLAUDE_CONFIG_DIR={:?}",paths.config);
+            println!("TMPDIR={:?}",paths.temp);
+            println!("Use these directories in a separate trusted native terminal. Remove inherited API keys, OAuth tokens and alternate provider settings. Run official claude auth login, auth status or auth logout there, then verify account and billing in Claude Code itself.");
+            println!("Do not run an external CLI for this profile concurrently with RustOllama's native session service.");
+        }
+        ("lab-claude-profile-auth-report",[account,code])=>{
+            let account=key(&owner,account)?;
+            let code=if code=="0"{0}else{1};
+            let catalog=Catalog::open(journal,owner).map_err(error)?;
+            catalog.check_private_profile(&account).map_err(error)?;
+            let report=catalog.inspect_auth_report(&account,report.ok_or_else(||error("missing report"))?,code).map_err(error)?;
+            println!("reported_login={:?} reported_plan={:?} reported_identity_present={} reported_expiry_present={} authorization=unverified",
+                report.login,report.plan,report.identity_present,report.expiry_present);
         }
         ("lab-claude-profile-create",[account,_])=>{
             let mut catalog=Catalog::open(journal,owner.clone()).map_err(error)?;
@@ -138,6 +163,13 @@ pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error
     let [cmd,dir,rest @ ..]=args else{return Ok(false);};
     let Some(command)=cmd.to_str() else{return Ok(false);};
     if !valid(command,rest){return Ok(false);}
+    // Do not wait for human stdin while holding either ownership lease.
+    let report=if command=="lab-claude-profile-auth-report"{
+        let mut bytes=Vec::new();
+        io::stdin().lock().take((status::MAX_REPORT_BYTES+1) as u64).read_to_end(&mut bytes)?;
+        if bytes.len()>status::MAX_REPORT_BYTES{return Err(error("report too large").into());}
+        Some(bytes)
+    }else{None};
     let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;
     let uid=ai_ipc::linux::local_uid()?;
     // The existing instance lease prevents concurrent daemon/maintenance;
@@ -145,7 +177,7 @@ pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error
     let db=Instance::open(&dir).await?;
     let result=async{
         let owner=db.local_owner_id(uid).await?.ok_or(StoreError::OwnerBinding)?;
-        apply(&dir,owner,command,rest)?;
+        apply(&dir,owner,command,rest,report.as_deref())?;
         Ok::<(),Box<dyn std::error::Error>>(())
     }.await;
     db.close().await;
