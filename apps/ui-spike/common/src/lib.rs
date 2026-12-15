@@ -633,11 +633,16 @@ impl Model {
     pub fn wake_codex_runtime(&mut self,w:codex_runtime_view::Wake)->bool{
         self.display.panel==Panel::Providers&&self.codex_runtime.wake(w)
     }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn codex_saved_receipt(&self)->Option<codex_runtime_view::SavedReceipt>{
+        #[cfg(feature="history-ipc")] {self.service_review.codex_saved_receipt()}
+        #[cfg(not(feature="history-ipc"))] {None}
+    }
     pub fn diagnostic_lines(&self) -> Vec<String> {
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
         lines.extend(self.service_review.lines(self.display.panel,self.locale()));
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if self.display.panel==Panel::Providers{lines.extend(self.codex_runtime.lines(self.locale()));lines.extend(self.claude_runtime.lines(self.locale()));}
+        if self.display.panel==Panel::Providers{lines.extend(self.codex_runtime.lines(self.locale(),self.codex_saved_receipt().as_ref()));lines.extend(self.claude_runtime.lines(self.locale()));}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
             let count=self.parked_history_drafts.values().filter(|(draft,_,title)|draft.has_draft()||title.has_draft()).count();
@@ -749,7 +754,7 @@ impl Model {
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.display.panel==Panel::Providers&&(self.claude_runtime.configured()||self.codex_runtime.configured()){
-            let mut controls=self.codex_runtime.controls();controls.extend(self.claude_runtime.controls());return controls;
+            let mut controls=self.codex_runtime.controls(self.codex_saved_receipt().as_ref());controls.extend(self.claude_runtime.controls());return controls;
         }
         let mut controls=self.diagnostic.controls_for(self.display.panel);
         controls.extend(self.service_review.controls(self.display.panel));
@@ -895,7 +900,10 @@ impl Model {
         }
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         match action{
-            Action::CodexRuntime{generation,command}=>return self.display.panel==Panel::Providers&&self.codex_runtime.apply(generation,command),
+            Action::CodexRuntime{generation,command}=>{
+                let receipt=self.codex_saved_receipt();
+                return self.display.panel==Panel::Providers&&self.codex_runtime.apply(generation,command,receipt.as_ref());
+            }
             Action::ClaudeStop{generation,withdraw}=>return self.display.panel==Panel::Providers&&self.claude_runtime.stop_intent(generation,withdraw),
             Action::ClaudeCatalogPage{generation,next}=>return self.display.panel==Panel::Providers&&self.claude_runtime.catalog_page(generation,next),
             Action::ClaudeCatalogFocus{generation,index,next}=>return self.display.panel==Panel::Providers&&self.claude_runtime.focus_account(generation,index,next),

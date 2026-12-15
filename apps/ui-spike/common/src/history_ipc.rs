@@ -184,8 +184,10 @@ use crate::ComposerToken;
 use std::sync::mpsc::{self,Receiver,TryRecvError};
 struct Frozen{token:Option<ComposerToken>,request:Request}
 enum Phase{Idle,Review(Frozen),Running(Frozen,Receiver<Result<u64,Failure>>),Uncertain(Frozen),Saved(Frozen,u64)}
-pub(crate) struct Outbox{phase:Phase,last_saved:Option<ComposerToken>,durable:bool,journal_error:bool}
-impl Default for Outbox{fn default()->Self{Self{phase:Phase::Idle,last_saved:None,durable:false,journal_error:false}}}
+pub(crate) struct Outbox{phase:Phase,last_saved:Option<ComposerToken>,durable:bool,journal_error:bool,
+    #[cfg(feature="diagnostic-ipc")] last_receipt:Option<crate::codex_runtime_view::SavedReceipt>}
+impl Default for Outbox{fn default()->Self{Self{phase:Phase::Idle,last_saved:None,durable:false,journal_error:false,
+    #[cfg(feature="diagnostic-ipc")] last_receipt:None}}}
 impl Outbox{
     pub(crate) fn recover(config:&Config)->io::Result<Self>{
         let mut out=Self::default();out.durable=config.journal.is_some();
@@ -198,6 +200,7 @@ impl Outbox{
         let mut random=[0u8;16];if getrandom::fill(&mut random).is_err(){return false;}
         let id=format!("ui-{}",random.iter().map(|b|format!("{b:02x}")).collect::<String>());
         let Ok(request)=config.append_request(&id,body)else{return false;};
+        #[cfg(feature="diagnostic-ipc")] {self.last_receipt=None;}
         self.phase=Phase::Review(Frozen{token:Some(token),request});true
     }
     pub(crate) fn idle(&self)->bool{matches!(self.phase,Phase::Idle)}
@@ -214,7 +217,9 @@ impl Outbox{
     // The caller has already fenced pending operations and changed composer generation.
     // Keep durability enabled across target changes; clear only the old token.
     pub(crate) fn reset_idle_target(&mut self){
-        if self.idle(){self.last_saved=None;self.journal_error=false;}
+        if self.idle(){self.last_saved=None;self.journal_error=false;
+            #[cfg(feature="diagnostic-ipc")] {self.last_receipt=None;}
+        }
     }
     pub(crate) fn saved_revision(&self)->Option<u64>{self.last_saved.map(|t|t.revision)}
     pub(crate) fn restore_saved_revision(&mut self,generation:u64,revision:Option<u64>){
@@ -224,12 +229,23 @@ impl Outbox{
     pub(crate) fn uncertain(&self)->bool{matches!(self.phase,Phase::Uncertain(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(..))}
     pub(crate) fn saved(&self)->bool{matches!(self.phase,Phase::Saved(..))}
+    #[cfg(feature="diagnostic-ipc")]
+    pub(crate) fn receipt(&self,config:&Config)->Option<crate::codex_runtime_view::SavedReceipt>{
+        use crate::codex_runtime_view::SavedReceipt;
+        let result=match &self.phase{
+            Phase::Saved(f,seq)=>Some(SavedReceipt{dir:config.directory.clone(),conversation:f.request.chat.clone(),message:f.request.message_id.clone(),sequence:*seq}),
+            Phase::Idle=>self.last_receipt.clone(),
+            _=>None,
+        }?;
+        (result.dir==config.directory&&result.conversation==config.chat.as_str()&&result.sequence>0).then_some(result)
+    }
     pub(crate) fn discard_review(&mut self)->bool{
         if !self.reviewing(){return false;}self.phase=Phase::Idle;self.journal_error=false;true
     }
     pub(crate) fn acknowledge(&mut self,config:&Config)->bool{
         let Phase::Saved(f,_) = &self.phase else{return false;};
         if let Some(j)=&config.journal{if j.acknowledge(&f.request).is_err(){self.journal_error=true;return false;}}
+        #[cfg(feature="diagnostic-ipc")] {self.last_receipt=self.receipt(config);}
         self.last_saved=f.token;self.phase=Phase::Idle;self.journal_error=false;true
     }
     pub(crate) fn start(&mut self,config:&Config,retry:bool)->bool{
@@ -294,7 +310,10 @@ mod outbox_tests{
         let Phase::Uncertain(f)=std::mem::replace(&mut o.phase,Phase::Idle) else{panic!("uncertain")};
         assert_eq!(f.request,req);
         let (tx,rx)=mpsc::sync_channel(1);tx.send(Ok(7)).map_err(|_|io::Error::other("channel"))?;
-        o.phase=Phase::Running(f,rx);assert!(o.poll());assert!(o.saved());assert!(o.acknowledge(&config));
+        o.phase=Phase::Running(f,rx);assert!(o.poll());assert!(o.saved());
+        #[cfg(feature="diagnostic-ipc")] assert!(o.receipt(&config).is_some_and(|r|r.sequence==7&&r.message==req.message_id));
+        assert!(o.acknowledge(&config));
+        #[cfg(feature="diagnostic-ipc")] assert!(o.receipt(&config).is_some_and(|r|r.sequence==7));
         assert!(!o.can_stage(token));assert!(o.can_stage(ComposerToken{chat_generation:1,revision:3}));
         let saved=o.saved_revision();o.reset_idle_target();
         assert!(o.can_stage(token));o.restore_saved_revision(4,saved);

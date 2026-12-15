@@ -13,6 +13,7 @@ pub(crate) struct Target {
     run: String,
     account: String,
     epoch: u64,
+    conversation: Option<String>,
 }
 impl Target {
     fn valid(&self) -> bool {
@@ -21,6 +22,7 @@ impl Target {
             && ai_domain::RunId::parse(&self.run).is_ok()
             && ai_domain::JobId::parse(&self.account).is_ok()
             && self.epoch > 0
+            && self.conversation.as_ref().is_none_or(|v|ai_domain::ConversationId::parse(v).is_ok())
     }
     fn matches(&self, r: &wire::Reply) -> bool {
         r.code == wire::Code::Ok as i32 && r.session == self.session
@@ -29,25 +31,28 @@ impl Target {
 }
 pub(crate) fn split_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsString>, Vec<Target>)> {
     let positions: Vec<_> = args.iter().enumerate()
-        .filter_map(|(i,a)| (a=="--codex-runtimes" || a=="--codex-runtime").then_some(i)).collect();
+        .filter_map(|(i,a)| (a=="--codex-runtimes" || a=="--codex-runtime" || a=="--codex-chat-runtimes").then_some(i)).collect();
     if positions.is_empty() { return Ok((args, Vec::new())); }
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput,
-        "final --codex-runtime DIR SESSION RUN ACCOUNT EPOCH or --codex-runtimes DIR SESSION RUN ACCOUNT EPOCH [...]");
+        "final --codex-runtime DIR SESSION RUN ACCOUNT EPOCH, --codex-runtimes with repeated tuples, or --codex-chat-runtimes DIR SESSION RUN ACCOUNT EPOCH CHAT [...]");
     let i = positions[0];
     if positions.len()!=1 || i==0 { return Err(invalid()); }
     let tail = args.split_off(i);
     let count = tail.len()-1;
-    if count==0 || count%5!=0 || count/5>MAX_TARGETS || (tail[0]=="--codex-runtime" && count!=5) {
+    let mapped=tail[0]=="--codex-chat-runtimes";
+    let width=if mapped{6}else{5};
+    if count==0 || count%width!=0 || count/width>MAX_TARGETS || (tail[0]=="--codex-runtime" && count!=5) {
         return Err(invalid());
     }
     let mut targets: Vec<Target> = Vec::new();
-    for row in tail[1..].chunks_exact(5) {
+    for row in tail[1..].chunks_exact(width) {
         let target = Target {
             dir: PathBuf::from(&row[0]),
             session: row[1].to_str().ok_or_else(invalid)?.into(),
             run: row[2].to_str().ok_or_else(invalid)?.into(),
             account: row[3].to_str().ok_or_else(invalid)?.into(),
             epoch: row[4].to_str().ok_or_else(invalid)?.parse().map_err(|_|invalid())?,
+            conversation: if mapped{Some(row[5].to_str().ok_or_else(invalid)?.into())}else{None},
         };
         if !target.valid() || targets.iter().any(|t|t.dir==target.dir ||
             (t.session==target.session && t.run==target.run)) { return Err(invalid()); }
@@ -58,12 +63,35 @@ pub(crate) fn split_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsString>, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
     PreviousTarget, NextTarget, PreviousResponse, NextResponse,
-    RefreshQuota, Interrupt, Compact, Withdraw,
+    RefreshQuota, Interrupt, Compact, Withdraw, SendSaved, SendAttachments,
 }
-#[derive(Clone, Copy)]
+/// Canonical local-save receipt, not a composer token or raw prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedReceipt {
+    pub(crate) dir: PathBuf,
+    pub(crate) conversation: String,
+    pub(crate) message: String,
+    pub(crate) sequence: u64,
+}
+impl SavedReceipt {
+    fn matches(&self,t:&Target)->bool{
+        self.dir==t.dir && t.conversation.as_deref()==Some(self.conversation.as_str())
+            && ai_domain::MessageId::parse(&self.message).is_ok() && self.sequence>0
+    }
+    fn matches_offer(&self,a:&wire::AttachmentOffer)->bool{
+        a.message_id==self.message&&a.message_sequence==self.sequence
+    }
+}
+#[derive(Clone)]
+enum Payload {
+    None,
+    Saved(SavedReceipt),
+    Attachments(wire::AttachmentOffer),
+}
+#[derive(Clone)]
 enum Work {
     Read,
-    Intent { revision: u64, action: wire::Action, withdraw: bool, deadline: Instant },
+    Intent { revision: u64, action: wire::Action, withdraw: bool, deadline: Instant, payload: Payload },
 }
 struct Live {
     status: wire::Reply,
@@ -79,9 +107,10 @@ pub struct Wake { generation: u64, delay: Duration }
 impl Wake { pub fn delay(self) -> Duration { self.delay } }
 
 fn deadline(anchor: Instant, r: &wire::Reply) -> Result<Instant, ControlError> {
-    let ttl = r.expires_ms.checked_sub(r.observed_ms).filter(|t| *t>0 && *t<=15_000)
+    let max=if matches!(wire::Phase::try_from(r.phase),Ok(wire::Phase::Retained|wire::Phase::AttachmentReview)){120_000}else{15_000};
+    let ttl = r.expires_ms.checked_sub(r.observed_ms).filter(|t| *t>0 && *t<=max)
         .ok_or(ControlError::Invalid)?;
-    let end = anchor.checked_add(Duration::from_millis(ttl)).ok_or(ControlError::Invalid)?;
+    let end = anchor.checked_add(Duration::from_millis(ttl.min(15_000))).ok_or(ControlError::Invalid)?;
     if Instant::now()>=end { return Err(ControlError::Timeout); }
     Ok(end)
 }
@@ -96,7 +125,7 @@ impl Request {
     pub fn generation(&self) -> u64 { self.generation }
     pub fn run_local(self) -> Completion {
         let generation = self.generation;
-        let intent = matches!(self.work, Work::Intent{..});
+        let intent = matches!(&self.work, Work::Intent{..});
         let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(rt) => rt.block_on(self.read()),
             Err(_) => Err(ControlError::Unavailable),
@@ -113,21 +142,33 @@ impl Request {
         if !self.target.matches(&status) { return Err(ControlError::Identity); }
         let end = deadline(anchor, &status)?;
         let snapshot = wire::Snapshot::from_status(&status)?;
-        if let Work::Intent {revision, action, withdraw, deadline: original} = self.work {
+        if let Work::Intent {revision, action, withdraw, deadline: original, payload} = self.work {
             if status.revision!=revision || !allowed(&status,action,withdraw) {
                 return Err(ControlError::Invalid);
             }
             let end = end.min(original);
-            let request = wire::Request {
+            let mut request = wire::Request {
                 version: wire::VERSION, sequence: 2,
                 operation: if withdraw {wire::Operation::Withdraw} else {wire::Operation::Propose} as i32,
                 session: status.session.clone(), run: status.run.clone(), revision,
                 action: action as i32, ..Default::default()
             };
+            match &payload {
+                Payload::Saved(receipt) if !withdraw&&action==wire::Action::SendSavedText&&receipt.matches(&self.target)=>{
+                    request.message_id=receipt.message.clone();request.message_sequence=receipt.sequence;
+                }
+                Payload::Attachments(offer) if action==wire::Action::SendAttachments&&status.attachment_offer.as_ref()==Some(offer)=>{
+                    request.attachment_batch=offer.batch.clone();
+                }
+                Payload::None if action!=wire::Action::SendAttachments&&(withdraw||action!=wire::Action::SendSavedText)=>{}
+                _=>return Err(ControlError::Invalid),
+            }
+            wire::validate_request(&request)?;
             let reply = tokio::time::timeout(remaining(end)?,
                 linux::provider_runtime_request(&self.target.dir,request))
                 .await.map_err(|_|ControlError::Timeout)??;
-            if !self.target.matches(&reply) || reply.revision<=revision {
+            if !self.target.matches(&reply) || reply.revision<=revision
+                || matches!(&payload,Payload::Attachments(a) if reply.attachment_offer.as_ref()!=Some(a)) {
                 return Err(ControlError::Identity);
             }
             let end = end.min(deadline(anchor,&reply)?);
@@ -156,6 +197,8 @@ pub struct View {
     targets: Vec<Target>, active: usize, generation: u64, index: u32,
     busy: bool, pending: Option<Work>, live: Option<Live>, failed: bool,
     uncertain_intent: bool, inflight_intent: bool, wake: Option<u64>,
+    // Bound attempts to this UI lifetime; never auto-replay ambiguous sends.
+    attempted: Vec<SavedReceipt>,
 }
 impl View {
     pub fn configured(&self) -> bool { !self.targets.is_empty() }
@@ -183,20 +226,33 @@ impl View {
         if next {self.active.checked_add(1).filter(|i|*i<self.targets.len())}
         else {self.active.checked_sub(1)}
     }
-    fn effect(&self, command: Command) -> Option<Work> {
+    fn effect(&self, command: Command, receipt: Option<&SavedReceipt>) -> Option<Work> {
         let live=self.current()?;
         let (action,withdraw)=match command {
             Command::RefreshQuota=>(wire::Action::RefreshQuota,false),
             Command::Interrupt=>(wire::Action::Interrupt,false),
             Command::Compact=>(wire::Action::Compact,false),
             Command::Withdraw=>(wire::Action::try_from(live.status.pending).ok()?,true),
+            Command::SendSaved=>(wire::Action::SendSavedText,false),
+            Command::SendAttachments=>(wire::Action::SendAttachments,false),
             _=>return None,
         };
-        if action==wire::Action::SendAttachments {return None;}
         if !allowed(&live.status,action,withdraw) {return None;}
-        Some(Work::Intent{revision:live.status.revision,action,withdraw,deadline:live.deadline})
+        let eligible=||receipt.filter(|r|self.targets.get(self.active).is_some_and(|t|r.matches(t))
+            &&self.attempted.len()<256&&!self.attempted.contains(r));
+        let payload=match action{
+            wire::Action::SendSavedText if !withdraw=>Payload::Saved(eligible()?.clone()),
+            wire::Action::SendAttachments=>{
+                let offer=live.status.attachment_offer.as_ref()?;
+                if !withdraw&&!eligible()?.matches_offer(offer){return None;}
+                Payload::Attachments(offer.clone())
+            }
+            wire::Action::Unknown=>return None,
+            _=>Payload::None,
+        };
+        Some(Work::Intent{revision:live.status.revision,action,withdraw,deadline:live.deadline,payload})
     }
-    pub fn apply(&mut self,generation:u64,command:Command)->bool {
+    pub(crate) fn apply(&mut self,generation:u64,command:Command,receipt:Option<&SavedReceipt>)->bool {
         if generation!=self.generation || !self.ready() {return false;}
         match command {
             Command::PreviousTarget|Command::NextTarget=>{
@@ -211,7 +267,10 @@ impl View {
                 let Some(i)=index else{return false;}; self.index=i; self.live=None;
             }
             _=>{
-                let Some(work)=self.effect(command)else{return false;};
+                let Some(work)=self.effect(command,receipt)else{return false;};
+                if matches!(command,Command::SendSaved|Command::SendAttachments){
+                    let Some(receipt)=receipt else{return false;};self.attempted.push(receipt.clone());
+                }
                 self.pending=Some(work);
             }
         }
@@ -223,7 +282,7 @@ impl View {
         self.generation=self.generation.checked_add(1)?;
         self.busy=true; self.failed=false; self.live=None; self.wake=None;
         let work=self.pending.take().unwrap_or(Work::Read);
-        self.inflight_intent=matches!(work,Work::Intent{..});
+        self.inflight_intent=matches!(&work,Work::Intent{..});
         Some(Request{generation:self.generation,target,index:self.index,work})
     }
     pub fn complete(&mut self,c:Completion)->bool{
@@ -232,8 +291,7 @@ impl View {
         match c.result {
             Ok(v) if Instant::now()<v.deadline && self.targets.get(self.active).is_some_and(|t|t.matches(&v.status))=>{
                 self.index=v.response_index; self.live=Some(v); self.failed=false;
-                // A later status is not proof of an earlier ambiguous effect.
-                if c.intent{self.uncertain_intent=false;}
+                // A later successful intent does not resolve an earlier ambiguous effect.
             }
             _=>{self.live=None;self.failed=true;self.uncertain_intent|=c.intent;}
         }
@@ -254,7 +312,7 @@ impl View {
         if self.wake!=Some(w.generation)||self.generation!=w.generation||!self.ready(){return false;}
         self.wake=None;self.live=None;true
     }
-    pub fn controls(&self)->Vec<ControlSpec>{
+    pub(crate) fn controls(&self,receipt:Option<&SavedReceipt>)->Vec<ControlSpec>{
         if !self.configured(){return Vec::new();}
         let mut controls=Vec::new();
         for (id,label,command) in [
@@ -265,6 +323,8 @@ impl View {
             ("codex-quota",Text::CodexRefreshQuota,Command::RefreshQuota),
             ("codex-interrupt",Text::CodexInterrupt,Command::Interrupt),
             ("codex-compact",Text::CodexCompact,Command::Compact),
+            ("codex-send-saved",Text::CodexSendSaved,Command::SendSaved),
+            ("codex-send-attachments",Text::CodexSendAttachments,Command::SendAttachments),
             ("codex-withdraw",Text::CodexWithdraw,Command::Withdraw),
         ]{
             let enabled=self.ready()&&match command{
@@ -272,18 +332,27 @@ impl View {
                 Command::NextTarget=>self.adjacent(true).is_some(),
                 Command::PreviousResponse=>self.current().is_some_and(|v|v.response_index>0),
                 Command::NextResponse=>self.current().is_some_and(|v|v.response_index+1<v.status.message_count),
-                _=>self.effect(command).is_some(),
+                _=>self.effect(command,receipt).is_some(),
             };
             controls.push(ControlSpec{id,label,selected:false,
                 action:enabled.then_some(Action::CodexRuntime{generation:self.generation,command})});
         }
         controls
     }
-    pub fn lines(&self,l:Locale)->Vec<String>{
+    pub(crate) fn lines(&self,l:Locale,receipt:Option<&SavedReceipt>)->Vec<String>{
         let Some(t)=self.targets.get(self.active)else{return Vec::new();};
         let tr=|en:&str,es:&str|if l==Locale::Es{es.to_owned()}else{en.to_owned()};
         let mut rows=vec![format!("Codex · {} / {} · {} · {}",t.account,t.epoch,t.session,t.run),
             format!("{} {}/{}",tr("Configured target","Destino configurado"),self.active+1,self.targets.len())];
+        if let Some(chat)=&t.conversation{
+            rows.push(format!("{}: {chat}",tr("Configured conversation","Conversación configurada")));
+            if let Some(r)=receipt.filter(|r|r.matches(t)){
+                rows.push(format!("{}: {} / #{}",tr("Saved user message","Mensaje de usuario guardado"),r.message,r.sequence));
+                if self.attempted.contains(r){rows.push(tr("Already proposed in this UI lifetime; no repeat","Ya propuesto en esta sesión de interfaz; sin repetición"));}
+                else{rows.push(tr("Separate provider review required","Requiere revisión independiente del proveedor"));}
+            }else{rows.push(tr("No matching saved receipt","No hay recibo guardado coincidente"));}
+        }else{rows.push(tr("Read/control target; sending requires an explicit conversation mapping","Destino de lectura/control; enviar requiere conversación explícita"));}
+        if self.attempted.len()>=256{rows.push(tr("Proposal limit reached for this UI lifetime","Límite de propuestas de esta sesión de interfaz alcanzado"));}
         if self.uncertain_intent{rows.push(tr("Prior intent uncertain; no automatic replay","Intención anterior incierta; sin reintento automático"));}
         if self.busy{rows.push(tr("Reading runtime…","Consultando runtime…"));}
         let Some(v)=self.current()else{
@@ -292,6 +361,10 @@ impl View {
         };
         rows.push(format!("{}: {:?} · r{}",tr("State","Estado"),wire::Phase::try_from(v.status.phase).unwrap_or(wire::Phase::Unknown),v.status.revision));
         if v.status.pending!=0{rows.push(tr("Intent pending independent confirmation","Intención pendiente de confirmación independiente"));}
+        if let Some(a)=&v.status.attachment_offer{
+            rows.push(format!("{}: {} · {} #{} · {} · {} B",tr("Host-reviewed attachment offer","Oferta de adjuntos revisada por host"),a.batch,a.message_id,a.message_sequence,a.attachment_count,a.outgoing_bytes));
+            rows.push(tr("File contents and export approval remain with the host","Contenido y aprobación de exportación permanecen en el host"));
+        }
         let count=|v:&wire::Count|match wire::CountState::try_from(v.state){
             Ok(wire::CountState::Reported)=>v.value.map_or_else(||tr("Unknown","Desconocido"),|n|n.to_string()),
             Ok(wire::CountState::NotApplicable)=>tr("Not applicable","No aplicable"),
@@ -332,6 +405,23 @@ impl View {
 mod tests{
     use super::*;
     #[test]
+    fn saved_receipt_and_host_offer_are_exact(){
+        let dir=tempfile::tempdir().unwrap_or_else(|e|panic!("{e}"));
+        let target=Target{dir:dir.path().to_owned(),session:"s".into(),run:"r".into(),account:"a".into(),epoch:1,conversation:Some("chat".into())};
+        let receipt=SavedReceipt{dir:dir.path().to_owned(),conversation:"chat".into(),message:"m".into(),sequence:7};
+        let offer=wire::AttachmentOffer{batch:"batch".into(),message_id:"m".into(),message_sequence:7,attachment_count:1,outgoing_bytes:10};
+        assert!(receipt.matches(&target)&&receipt.matches_offer(&offer));
+        let mut v=View::default();assert!(v.configure(vec![target]).is_ok());
+        let deadline=Instant::now()+Duration::from_secs(5);
+        v.live=Some(Live{status:wire::Reply{revision:4,allowed:vec![wire::Action::SendAttachments as i32],attachment_offer:Some(offer),..Default::default()},deadline,usage:vec![],response:None,response_index:0});
+        let mut wrong=receipt.clone();wrong.sequence=8;
+        assert!(v.effect(Command::SendAttachments,Some(&wrong)).is_none());
+        wrong=receipt.clone();wrong.conversation="other".into();
+        assert!(v.effect(Command::SendAttachments,Some(&wrong)).is_none());
+        assert!(v.apply(v.generation,Command::SendAttachments,Some(&receipt)));
+        assert!(v.effect(Command::SendAttachments,Some(&receipt)).is_none());
+    }
+    #[test]
     fn exact_target_and_stale_generation(){
         let dir=tempfile::tempdir().unwrap_or_else(|e|panic!("{e}"));
         let args=vec!["fixtures".into(),"--codex-runtimes".into(),dir.path().as_os_str().to_owned(),"s".into(),"r".into(),"a".into(),"1".into()];
@@ -340,7 +430,7 @@ mod tests{
         let Some(q)=v.begin()else{panic!("request")};
         let g=q.generation();v.suspend();
         assert!(!v.complete(Completion{generation:g,result:Err(ControlError::Unavailable),intent:false}));
-        assert!(!v.apply(g,Command::Interrupt));
+        assert!(!v.apply(g,Command::Interrupt,None));
         let t=&v.targets[0];
         let mut reply=wire::Reply{code:wire::Code::Ok as i32,session:"s".into(),run:"r".into(),account:"a".into(),account_epoch:1,..Default::default()};
         assert!(t.matches(&reply));reply.account_epoch=2;assert!(!t.matches(&reply));

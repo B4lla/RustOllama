@@ -29,7 +29,7 @@ c0d713ca1e9ab50991ab0e12a249f01b333dc566f789cecd3d59c6a5a03f7a6f  apps/ui-spike/
 7e5ed9cab27123868683f6cc3346cd71cd10f404807f3cba1f99f30bd6a63bd8  apps/ui-spike/common/src/claude_runtime_view.rs
 6910bced2c995a38be322b677fa912913acbe37d433358c705b791d424c7fb8c  apps/ui-spike/common/src/cluster_view.rs
 41ecc3050f9a18a41a942f21014499521cf77fa23b4dff1a2c3031a86234f519  apps/ui-spike/common/src/code_view.rs
-95618e4d575c5dc45e0d4424b4f7573f07c9aae8a2200aebe6ab2fcf6e2181cc  apps/ui-spike/common/src/codex_runtime_view.rs
+12b5b7917d6815de98b8b195bd5d368028060ef800013845a8c853f46740752d  apps/ui-spike/common/src/codex_runtime_view.rs
 84844d294190a63b865b9c3f6706654d2e9a48381e8df3b613ea56644f09364e  apps/ui-spike/common/src/composer.rs
 e3d5c86a2d38776c92826650155727481ed071a46db7e2f010f275d35a656cec  apps/ui-spike/common/src/composition.rs
 7489f372784fb31808bc11a58a8ffe4025670b17e156fa8d4f9b797e381996ef  apps/ui-spike/common/src/context_checkpoint.rs
@@ -45,13 +45,13 @@ eab176d61792d789f7594faff40aa035e6d0fe65b8a99cdd0bad56e4071c00cf  apps/ui-spike/
 98afdc942e05f9f9d57bde6ebf102b7e7cf3ebbf2317bed2e14ba4bded5adb42  apps/ui-spike/common/src/explorer.rs
 36d4ad47b2cb3266bfb26fa10e02fded371ab494d2f26dc124f3b1e32a76be88  apps/ui-spike/common/src/git_capture.rs
 2922742c2f1ec2a4bfb28cec7554bc398afe0632c5041da688f5861c3fa43e29  apps/ui-spike/common/src/history_capture.rs
-2d75db1ba1bbb949ff3de783a901cc4aff840f0579b202604474f028bf0ba15b  apps/ui-spike/common/src/history_ipc.rs
+3b7ee790c086cabf9829764c98ee5b7cbf1850942e00523866c61b952d917ebc  apps/ui-spike/common/src/history_ipc.rs
 12a575e105ff3469264249efc684f67de378ac709c5ffa6dfd03de25c02cd407  apps/ui-spike/common/src/history_ipc/admin.rs
 a5c7ce931a4dc064aa4285187702786ac8eb685c9ea71191bdb2dd2710964264  apps/ui-spike/common/src/history_ipc/journal.rs
 cbcf5d8bf84aa9653ef8ca60242569057201e6c76b07d53cbab27db2ceb53d6a  apps/ui-spike/common/src/input.rs
 22f034ddb4b0fb4435899e4c18650cce349c1aa6324d8da44a25a488181f979b  apps/ui-spike/common/src/jobs_view.rs
 6d879899ed9ff40ba3b971561c09e45f261458d22105a821daf98b291ea93ed0  apps/ui-spike/common/src/layout.rs
-3a330314ea14206d0e0b4775f899b532bff429ef555551566110bf31bb3234ef  apps/ui-spike/common/src/lib.rs
+a8dc3861a7e9b033b6a0652a6a90d43c0968164b73631552208b71f31dcbf675  apps/ui-spike/common/src/lib.rs
 efd359ce04b68d85874b0b7eaed631ae9afb4e4d32dc8bba2c0b4f4af3f27116  apps/ui-spike/common/src/library.rs
 c0d7afa3ccfbba282447877a4b168d58be367a97eefb94e76588a9eb0cc20635  apps/ui-spike/common/src/local_resources.rs
 455a44a7032e75d99e19eee12f59610a5aeb7390b5a6ee00741f7b2a22035a26  apps/ui-spike/common/src/manual_pty.rs
@@ -80,7 +80,7 @@ d09532649da0ab15f98f28da6262fec9a4b26280a36f02392e79ea9dc37f80a9  apps/ui-spike/
 736c70c57cddf5feee7fe5b5fcb34bbeaac8a2f52ea4848c0378f9e706119cdc  apps/ui-spike/common/src/pointer.rs
 23f7a7b84f28e1b6f396a361c3688f7669026e478e85a461428d21941d286acb  apps/ui-spike/common/src/preferences_capture.rs
 c96a3990a07541bb2383b81df8192f8413072514e190144b774b64b80786b60f  apps/ui-spike/common/src/preferences_ipc.rs
-c451a26e1c66063032412e4f3537d980e0043da2afcc064465f2467b4d42e0b5  apps/ui-spike/common/src/presentation.rs
+316a7d1cdf24cfe62578a64c5c2f233b510ec14e18938462f202803e83645b62  apps/ui-spike/common/src/presentation.rs
 a30a5a9365b6a4ad9898d5991221aec402b5b20e018e58895382245a7d7b9a4f  apps/ui-spike/common/src/product_credentials_view.rs
 c48790155c0e57a28632bf083803713eac923943d9432356f929d905482a4b1a  apps/ui-spike/common/src/provider_auth_ipc.rs
 f3423a9658a4a3e0d96c3d790378a0af95adde54306512e879d7b81499b8aa64  apps/ui-spike/common/src/providers_view.rs
@@ -88,7 +88,7 @@ f3423a9658a4a3e0d96c3d790378a0af95adde54306512e879d7b81499b8aa64  apps/ui-spike/
 1c71356f48737d1d1ae713de15d9e4b58921cfec01ea4e7b54e8f62c93e51e0d  apps/ui-spike/common/src/schedule_review.rs
 7886763ffc8be241e77709a742ba28d3c807110bc7cb5fa8c71c66a8bfdac318  apps/ui-spike/common/src/search.rs
 8151c055c995dc80dde194c10cccb7f5f0ff68761f3112d927f86e560cb3d014  apps/ui-spike/common/src/security_view.rs
-df17805e663e9ac3298aaa9626901bfaad9015bc753616c991b387134cafb40c  apps/ui-spike/common/src/service_review.rs
+de0441feb389278cfd2c09d21128a5d10aa9bef753f3d17bf9981fb0aa411fd6  apps/ui-spike/common/src/service_review.rs
 2a2cb3e677d5e0a145383dfb97828d0df2b828800f722d4bc3f407d8c27ef896  apps/ui-spike/common/src/session.rs
 8393fd362161fd0d9fb9bfd0373864689494c9d335718c3719c1f19016ea3828  apps/ui-spike/common/src/settings.rs
 a8333927df9f1dbd3c86acc87a621be2f0ab2d13d8dbd22125316ced24a17213  apps/ui-spike/common/src/source_index.rs
@@ -1534,7 +1534,7 @@ b70bba706431f20642bfd4363e13b4d42c9c143d3d9ef470bd86896c2fbf55ad  docs/integrati
 6c11bda9e1202a753e52d605e876f7247188410da2e9ac264fe985be1a69c039  docs/integration/f01-f13-f18.md
 d232ce2cc933319d8a00660d05ee535bc1df3603ceb7287e88322645aad2fcae  docs/integration/f01-f13-live-usage.md
 f6e8f4f7a5925e7bbd5f88b77c1b0424825bae039efbfc0fb06557acbad97d18  docs/integration/f01-f13-reviewed-stream.md
-64e0223eab082332019d2b8c08edc12df37a4e533bd63a562652830c5785a525  docs/integration/f01-f13-runtime-intents.md
+5cae28e1ee5b84ac8c31dbc252886a370bb2bb446a61ef84194d5f9c92a29c44  docs/integration/f01-f13-runtime-intents.md
 61bffd15073880cddcbeb6493f9e0783a982a4d5bacd68f1141e46a8632530ec  docs/integration/f01-f14-claude-accounts.md
 16f2a2e18d32309c6f7542b371a869884ba5fb71b9bd5d6c45444c3b91a94f11  docs/integration/f01-f16-project-view.md
 38fe980ae6e096ff6fbca3a76cef6ac3abff4182c9d1109bc9509e9867cb2985  docs/integration/f01-gguf-ranked-inventory.md
