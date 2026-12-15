@@ -565,3 +565,32 @@ impl Instance {
             &key.account,key.epoch,b.manifest,environment,vault_ref,now,record,limits).await
     }
 }
+
+
+#[cfg(feature="credential-mcp-oauth")]
+impl Instance {
+    /// Principal-wide orphan check, for a connector slot already selected
+    /// by the authenticated F18 inventory. Never classify a historical
+    /// published account as an orphan: its normal cleanup owns that case.
+    pub async fn brokered_connector_orphan_ready(&self,uid:u32,expected_owner:&OwnerId,
+        vault_ref:&str)->Result<()> {
+        let object=broker_object(vault_ref)?;
+        let mut tx=self.pool.begin().await?;
+        let principal=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        if principal!=expected_owner.as_str(){return Err(StoreError::OwnerBinding);}
+        let refs:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM connector_account
+            WHERE owner_id=? AND credential_ref=?) OR EXISTS(SELECT 1 FROM cas_ref
+            WHERE owner_id=? AND namespace='artifact' AND object_id=?)")
+            .bind(&principal).bind(vault_ref).bind(&principal).bind(&object.id)
+            .fetch_one(&mut *tx).await?;
+        // Without a published binding we cannot attribute unresolved
+        // connector effects to this locator. Fail closed for the owner.
+        let unresolved:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_call_intent i
+            JOIN tool_call_status s USING(owner_id,call_id)
+            WHERE i.owner_id=? AND i.account_epoch IS NOT NULL
+            AND s.state IN ('pending','dispatch_intent','unknown'))")
+            .bind(&principal).fetch_one(&mut *tx).await?;
+        if refs!=0||unresolved!=0{return Err(StoreError::AuthorityTransition);}
+        tx.commit().await?;Ok(())
+    }
+}

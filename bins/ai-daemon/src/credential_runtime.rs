@@ -435,6 +435,17 @@ pub enum McpLoginError {
         cause:host::Error,
     },
 }
+/// A new login may follow verified deletion, never a live/uncertain slot
+/// or principal-wide account revocation. Keep F18 generation monotonic.
+#[cfg(feature="credential-mcp-oauth")]
+fn next_oauth_generation(inventory:&host::AccountInventory)->Option<u64>{
+    use ai_provider_gateway::credential_vault::{Purpose,lifecycle::Health};
+    if inventory.revoked||!inventory.available||inventory.slots.iter().any(|status|
+        status.slot.purpose!=Purpose::Connector||status.health!=Health::Deleted){
+        return None;
+    }
+    inventory.slots.iter().map(|status|status.slot.generation).max().unwrap_or(0).checked_add(1)
+}
 #[cfg(feature="credential-mcp-oauth")]
 impl<B:OsStore> Runtime<B>{
     /// Connect the existing connector_session::connect/Book login to the
@@ -469,16 +480,16 @@ impl<B:OsStore> Runtime<B>{
         let now=clock.now_ms().map_err(E::Authority)?;
         if now<before||!service.available()||service.dispatch_held(){return Err(E::Denied);}
         let inventory=service.account_inventory(now,&account,0).await.map_err(E::Authority)?;
-        // This profile does not override an existing account's vault slots,
-        // including an orphan from an uncertain prior publication.
-        if inventory.revoked||!inventory.slots.is_empty(){return Err(E::Denied);}
+        // No overwrite of a live or uncertain slot. Deleted history is
+        // retained; the next login uses a strictly higher generation.
+        let generation=next_oauth_generation(&inventory).ok_or(E::Denied)?;
         let view=book.view(binding,now).map_err(E::OAuth)?;
         if view.state!=State::Connected||view.generation!=Some(0){return Err(E::Denied);}
         let expires_ms=view.expires_ms.filter(|n|*n>now).ok_or(E::Denied)?;
         let mut locator=[0;32];getrandom::fill(&mut locator).map_err(|_|E::Denied)?;
         if locator==[0;32]{return Err(E::Denied);}
-        let slot=Slot{locator,generation:1,account:account.clone(),purpose:Purpose::Connector,expires_ms};
-        let credential=CredentialRef{id:locator,generation:1,account,service:PurposeService::Connector};
+        let slot=Slot{locator,generation,account:account.clone(),purpose:Purpose::Connector,expires_ms};
+        let credential=CredentialRef{id:locator,generation,account,service:PurposeService::Connector};
         // No resident Book token after take; no raw bearer leaves the
         // typed F18 prepare_secret/Service::create path.
         let token=book.take_broker_login(manager,binding,now,true).map_err(E::OAuth)?;
@@ -585,7 +596,7 @@ impl<B:OsStore> Runtime<B>{
             let at=clock.now_ms().map_err(E::Authority)?;
             if at<now||at>=deadline||!service.available()||service.dispatch_held(){return Err(E::Denied);}
             let inventory=service.account_inventory(at,&account,0).await.map_err(E::Authority)?;
-            if inventory.revoked||!inventory.slots.is_empty(){return Err(E::Denied);}
+            next_oauth_generation(&inventory).ok_or(E::Denied)?;
         }
         let resource=metadata.resource().to_owned();
         if let Some(request)=&discover{
@@ -899,7 +910,8 @@ impl<B:OsStore> Runtime<B>{
         if now<before||now>=pending.record.expires_ms()||!service.available()
             ||service.reconciliation_required(){return Err(E::Denied);}
         let inventory=service.account_inventory(now,&credential.account,0).await.map_err(E::Authority)?;
-        if inventory.revoked||inventory.slots.len()!=1||!inventory.slots.iter().any(|status|
+        if inventory.revoked||inventory.slots.iter().filter(|s|s.health!=Health::Deleted).count()!=1
+            ||!inventory.slots.iter().any(|status|
             status.slot.locator==credential.id&&status.slot.generation==credential.generation
             &&status.slot.account==credential.account&&status.slot.purpose==Purpose::Connector
             &&status.slot.expires_ms==pending.record.expires_ms()
@@ -923,5 +935,97 @@ impl<B:OsStore> Runtime<B>{
             &pending.record,pending.environment,&reference,fresh).await.map_err(E::Storage)?;
         Ok(McpLogin{installation_scope:pending.scope.clone(),key,credential:credential.clone(),
             record:pending.record.clone()})
+    }
+}
+
+
+/// Local, linear orphan removal review. Created only after F01 confirms
+/// no historical publication and F18 reports the exact existing slot.
+/// This is not a principal-wide account revoke or a remote OAuth logout.
+#[cfg(feature="credential-mcp-oauth")]
+pub struct McpOrphanCleanup {
+    installation:[u8;32],
+    uid:u32,
+    credential:ai_provider_gateway::credential_broker::CredentialRef,
+    slot:ai_provider_gateway::credential_vault::Slot,
+    revisions:(u64,u64),
+    reviewed_ms:u64,
+    until:std::time::Instant,
+}
+#[cfg(feature="credential-mcp-oauth")]
+impl McpOrphanCleanup{
+    pub fn slot(&self)->&ai_provider_gateway::credential_vault::Slot{&self.slot}
+}
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore> Runtime<B>{
+    /// After restart, a missing pending-login receipt cannot be recreated
+    /// from a bare token. Permit only removal of the exact unpublished slot
+    /// using canonical F18 removal and an independent operator confirmation.
+    pub async fn plan_oauth_mcp_orphan_cleanup(&self,uid:u32,
+        credential:&ai_provider_gateway::credential_broker::CredentialRef,clock:&impl host::Clock)
+        ->std::result::Result<McpOrphanCleanup,McpRevocationError>{
+        use ai_provider_gateway::{credential_broker::Service as PurposeService,
+            credential_vault::{Purpose,lifecycle::Health}};
+        use crate::connector_dispatch_backend::credential_ref;
+        use McpRevocationError as E;
+        if credential.service!=PurposeService::Connector||credential.id==[0;32]||credential.generation==0{
+            return Err(E::Denied);
+        }
+        let before=clock.now_ms().map_err(E::Authority)?;
+        let service=&mut *self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<before||service.reconciliation_required(){return Err(E::Denied);}
+        self.instance.brokered_connector_orphan_ready(uid,&credential.account.owner,
+            &credential_ref(credential)).await.map_err(E::Storage)?;
+        let inventory=service.account_inventory(now,&credential.account,0).await.map_err(E::Authority)?;
+        let status=inventory.slots.iter().find(|status|status.slot.locator==credential.id
+            &&status.slot.generation==credential.generation&&status.slot.account==credential.account
+            &&status.slot.purpose==Purpose::Connector
+            &&matches!(status.health,Health::Active|Health::Expiring|Health::Expired|Health::Revoked))
+            .ok_or(E::Denied)?;
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<now||service.reconciliation_required(){return Err(E::Denied);}
+        let until=std::time::Instant::now().checked_add(std::time::Duration::from_secs(60)).ok_or(E::Denied)?;
+        Ok(McpOrphanCleanup{installation:self.installation,uid,credential:credential.clone(),
+            slot:status.slot.clone(),revisions:service.revisions(),reviewed_ms:at,until})
+    }
+
+    pub async fn cleanup_oauth_mcp_orphan(&self,uid:u32,review:McpOrphanCleanup,
+        clock:&impl host::Clock,confirmed:bool)->std::result::Result<(),McpRevocationError>{
+        use ai_provider_gateway::credential_vault::lifecycle::Health;
+        use crate::connector_dispatch_backend::credential_ref;
+        use McpRevocationError as E;
+        if !confirmed||uid!=review.uid||self.installation!=review.installation
+            ||std::time::Instant::now()>=review.until{return Err(E::Denied);}
+        let service=&mut *self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<review.reviewed_ms||now-review.reviewed_ms>=60_000
+            ||service.reconciliation_required()||service.revisions()!=review.revisions{
+            return Err(E::Denied);
+        }
+        let inventory=service.account_inventory(now,&review.credential.account,0).await.map_err(E::Authority)?;
+        if !inventory.slots.iter().any(|status|status.slot==review.slot
+            &&matches!(status.health,Health::Active|Health::Expiring|Health::Expired|Health::Revoked)){
+            return Err(E::Denied);
+        }
+        self.instance.brokered_connector_orphan_ready(uid,&review.credential.account.owner,
+            &credential_ref(&review.credential)).await.map_err(E::Storage)?;
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<now||at-review.reviewed_ms>=60_000||std::time::Instant::now()>=review.until
+            ||service.reconciliation_required()||service.revisions()!=review.revisions{return Err(E::Denied);}
+        // Exact locator revocation + durable physical deletion. No
+        // principal-wide account revoke or mutation of another generation.
+        service.remove(at,&review.slot,true).await.map_err(E::Authority)?;
+        let fresh=clock.now_ms().map_err(|_|E::CleanupPostcheck{removed:1})?;
+        if fresh<at{return Err(E::CleanupPostcheck{removed:1});}
+        let inventory=service.account_inventory(fresh,&review.credential.account,0).await
+            .map_err(|_|E::CleanupPostcheck{removed:1})?;
+        if service.reconciliation_required()||!inventory.slots.iter().any(|s|
+            s.slot==review.slot&&s.health==Health::Deleted){
+            return Err(E::CleanupPostcheck{removed:1});
+        }
+        self.instance.brokered_connector_orphan_ready(uid,&review.credential.account.owner,
+            &credential_ref(&review.credential)).await.map_err(|cause|E::MetadataPending{removed:1,cause})?;
+        Ok(())
     }
 }
