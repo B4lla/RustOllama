@@ -159,8 +159,22 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
             history:self.segment.history,evidence};
         Ok(Some(NativeLink{protocol,mapping}))
     }
-    pub(crate) fn terminal_fact(&self)->Option<&crate::lifecycle::dispatch::transport::TerminalFact>{
-        self.transport.as_ref()?.terminal_fact()
+    #[cfg(any(target_os="linux",windows))]
+    pub(crate) fn completion_context(&self)->Result<super::turn_driver::CompletionContext,Error>{
+        let fact=self.transport.as_ref().and_then(Transport::terminal_fact).ok_or(Error::State)?.clone();
+        let pending=self.book.pending_run(self.segment.thread.id()).ok_or(Error::State)?.clone();
+        let mapping=self.book.native_ref(self.segment.thread.id()).ok_or(Error::State)?.clone();
+        let worker=self.pool.worker(self.lease.worker).map_err(|_|Error::State)?;
+        if fact.lease()!=&self.lease||pending.worker!=self.lease.worker||pending.run!=self.lease.run
+            ||pending.segment!=self.segment||worker.thread!=self.segment.thread
+            ||worker.uncertain||!matches!(&worker.state,State::Running(l) if l==&self.lease)
+            ||mapping.profile!=worker.review.profile_root||mapping.identity!=worker.review.native_identity
+            ||mapping.history!=self.segment.history{return Err(Error::State);}
+        Ok(super::turn_driver::CompletionContext{fact,pending,mapping,
+            previous:Observation{worker:self.lease.worker,release:worker.review.release,
+                profile_root:worker.review.profile_root,native_identity:worker.review.native_identity,
+                policy_revision:worker.review.policy_revision,sequence:worker.last_sequence,
+                evidence:worker.last_evidence.clone().ok_or(Error::State)?}})
     }
     pub fn history_ready(&self) -> bool { self.transport.as_ref().is_some_and(Transport::history_ready) }
 

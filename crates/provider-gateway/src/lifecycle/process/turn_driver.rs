@@ -108,6 +108,49 @@ pub struct ApprovalAnswer {
     pub grant: Option<ai_tool_broker::Approval>,
 }
 
+/// Read-only state of the exact accepted terminal, pending run, native
+/// mapping and most recent worker observation. The host need not invent
+/// or reconstruct any of these values, including the initial mapping.
+pub struct CompletionContext{
+    pub fact:crate::lifecycle::dispatch::transport::TerminalFact,
+    pub pending:crate::lifecycle::sessions::PendingRun,
+    pub mapping:crate::lifecycle::sessions::NativeRef,
+    pub previous:Observation,
+}
+impl CompletionContext{
+    /// Compose a checkpoint from the verified existing mapping and the
+    /// independently reviewed new history/revision and evidence.
+    /// Calling this does not establish that the new history is authoritative.
+    pub fn checkpoint(&self,history:crate::lifecycle::Digest,
+        workspace_revision:crate::lifecycle::Digest,checkpoint:crate::lifecycle::Digest,
+        mapping_evidence:EvidenceId,terminal_evidence:EvidenceId,evidence:EvidenceId,
+        history_verified:bool)->Checkpoint{
+        let mut mapping=self.mapping.clone();
+        mapping.history=history;mapping.checkpoint=checkpoint;mapping.evidence=mapping_evidence;
+        Checkpoint{pending:self.pending.clone(),history,workspace_revision,native:Some(mapping),
+            terminal_evidence,evidence,history_verified}
+    }
+    fn check(&self,review:&CompletionReview)->Result<(),Error>{
+        let observation=&review.observation;
+        let checkpoint=&review.checkpoint;
+        let next=checkpoint.native.as_ref().ok_or(Error::Review)?;
+        if observation.worker!=self.previous.worker||observation.release!=self.previous.release
+            ||observation.profile_root!=self.previous.profile_root
+            ||observation.native_identity!=self.previous.native_identity
+            ||observation.policy_revision!=self.previous.policy_revision
+            ||observation.sequence<=self.previous.sequence||observation.evidence==self.previous.evidence
+            ||checkpoint.pending!=self.pending||!checkpoint.history_verified
+            ||checkpoint.terminal_evidence!=observation.evidence
+            ||next.thread!=self.mapping.thread||next.native!=self.mapping.native
+            ||next.profile!=self.mapping.profile||next.identity!=self.mapping.identity
+            ||next.history!=checkpoint.history||next.checkpoint==self.mapping.checkpoint
+            ||next.evidence==self.mapping.evidence||checkpoint.evidence==next.evidence
+            ||checkpoint.evidence==observation.evidence||next.evidence==observation.evidence{
+            return Err(Error::Review);
+        }
+        Ok(())
+    }
+}
 /// Host derives turn-specific usage and reconciliation from actual tracked
 /// events. Thread totals/last model-call totals alone are NOT turn usage.
 pub struct CompletionReview {
@@ -174,10 +217,9 @@ pub trait Host: startup::Host {
     /// The normal driver supplies the actual correlated terminal fact
     /// and captured message count. Older hosts still provide the same
     /// independent completion review; the fact never grants approval.
-    fn completion_observed(&mut self,segment:&Segment,lease:&Lease,
-        fact:&crate::lifecycle::dispatch::transport::TerminalFact,
+    fn completion_observed(&mut self,context:&CompletionContext,
         usage:Option<&TokenSnapshot>,now:u64)->Result<CompletionReview,Error>{
-        self.completion(segment,lease,fact.outcome(),usage,now)
+        self.completion(&context.pending.segment,context.fact.lease(),context.fact.outcome(),usage,now)
     }
     fn review_exit(&mut self, scope: &process::ExitScope, direct: process::DirectExit,
         now: u64) -> Result<process::ExitReview, process::Error>;
@@ -372,11 +414,12 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
                 let _ = clean_outcome(outcome)?;
                 profile.check_live(clock.now_ms()?)?;
                 let UsageView{tokens:usage,quota}=usage_view(active,clock.now_ms()?);
-                let fact=active.terminal_fact().ok_or(Error::Review)?.clone();
+                let context=active.completion_context()?;
+                let fact=&context.fact;
                 if fact.lease()!=active.lease()||fact.connection()!=connection||fact.thread()!=&native
                     ||fact.outcome()!=outcome||fact.observed_ms()>clock.now_ms()?{return Err(Error::Review);}
-                let completion = host.completion_observed(active.segment(),active.lease(),&fact,
-                    usage.as_ref(), clock.now_ms()?)?;
+                let completion = host.completion_observed(&context,usage.as_ref(),clock.now_ms()?)?;
+                context.check(&completion)?;
                 if !completion.zero_additional_cost || !completion.effects_resolved
                     || !completion.permissions_resolved { return Err(Error::Review); }
                 let tokens = completion.tokens;
