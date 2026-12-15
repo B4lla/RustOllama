@@ -1,7 +1,9 @@
 //! Local human-only Claude control service. Selection, storage leases,
 //! native lifecycle and actual Linux IPC are composed in one owner.
 //! No default login, authority, platform, remote/model route or auto-start.
-use ai_persistence::{Instance, StoreError};
+use crate::{claude_accounts, claude_observations};
+use ai_domain::SessionId;
+use ai_persistence::{BillingKind, Instance, ProviderAccountKey, ProviderKind, StoreError};
 use ai_provider_gateway::{
     AccountId, AccountKey, ProviderId, Scope,
     claude::manual::{
@@ -27,11 +29,22 @@ use ai_provider_gateway::{
         observed::ObservedHost,
     },
 };
+use ai_provider_gateway::{credential_broker::host as credentials, credential_vault::OsStore};
+use serde::Serialize;
 use std::{future::Future, path::Path, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 
 const TICK: Duration = Duration::from_millis(20);
 const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+const AUTHORITY_BUDGET: Duration = Duration::from_millis(250);
+fn within_review_budget(before: u64, after: u64, elapsed: Duration) -> bool {
+    after
+        .checked_sub(before)
+        .is_some_and(|delta| delta < AUTHORITY_BUDGET.as_millis() as u64)
+        && elapsed < AUTHORITY_BUDGET
+}
+pub type SharedCredentials<V> = Arc<Mutex<credentials::Service<V>>>;
 type NativeHost<P, A> = AuthorizedHost<ObservedHost<PreparedHost<P>>, A>;
 
 #[derive(Debug)]
@@ -47,6 +60,9 @@ pub enum Error {
     Broker(wire::Error),
     Clock,
     Unresolved,
+    Canonical(claude_accounts::Error),
+    AuthorityTimeout,
+    Observation(claude_observations::Error),
 }
 /// Parameters supplied by trusted application code after explicit account
 /// selection. No network request decoder or caller-supplied identity grant.
@@ -63,6 +79,7 @@ pub struct Service<P: Platform, A: authorization::Authority, B: wire::Authority,
     endpoint: Endpoint<NativeHost<P, A>, B, C>,
     instance: Arc<Instance>,
     stopping: bool,
+    local_session: Option<SessionId>,
 }
 impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission>
     Service<P, A, B, C>
@@ -143,24 +160,159 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission>
         let selection = catalog
             .select(&key, &request.scope, authority, || Ok(platform.now_ms()))
             .map_err(Error::Catalog)?;
+        Self::finish_open(
+            dir,
+            instance,
+            request.epoch,
+            selection,
+            platform,
+            observer,
+            broker,
+            admission,
+            None,
+        )
+    }
+    /// Product-oriented entry point: require the exact canonical logical
+    /// session and registered native login generation before binding IPC.
+    /// The caller still supplies a real independent authority for all
+    /// subsequent effects. Retain the same anchored F18 owner for the
+    /// entire lifetime; the returned wrapper has no unguarded input/tick.
+    pub async fn open_registered<V: OsStore>(
+        dir: &Path,
+        request: Request,
+        session: &SessionId,
+        credentials: SharedCredentials<V>,
+        platform: P,
+        authority: A,
+        observer: Box<dyn config_review::Observer>,
+        broker: B,
+        admission: C,
+    ) -> Result<RegisteredService<P, A, B, C, V>, Error> {
+        let dir = ai_ipc::linux::checked_directory(dir).map_err(|_| Error::Directory)?;
+        let instance = Arc::new(Instance::open(&dir).await.map_err(Error::Store)?);
+        Self::open_registered_shared(
+            instance,
+            request,
+            session,
+            credentials,
+            platform,
+            authority,
+            observer,
+            broker,
+            admission,
+        )
+        .await
+    }
+    /// Reuse the canonical instance lease held by the product host.
+    pub async fn open_registered_shared<V: OsStore>(
+        instance: Arc<Instance>,
+        request: Request,
+        session: &SessionId,
+        credentials: SharedCredentials<V>,
+        platform: P,
+        authority: A,
+        observer: Box<dyn config_review::Observer>,
+        broker: B,
+        admission: C,
+    ) -> Result<RegisteredService<P, A, B, C, V>, Error> {
+        let dir = ai_ipc::linux::checked_directory(instance.instance_directory())
+            .map_err(|_| Error::Directory)?;
+        if instance.instance_directory() != dir {
+            return Err(Error::Directory);
+        }
+        let uid = ai_ipc::linux::local_uid().map_err(|_| Error::Owner)?;
+        let owner = instance
+            .local_owner_id(uid)
+            .await
+            .map_err(Error::Store)?
+            .ok_or(Error::Owner)?;
+        if owner != request.scope.owner {
+            return Err(Error::Owner);
+        }
+        let key = AccountKey {
+            owner: owner.clone(),
+            provider: ProviderId::parse("claude").map_err(|_| Error::Owner)?,
+            account: request.account,
+        };
+        let journal = Journal::open(&dir).map_err(Error::Journal)?;
+        let catalog = Catalog::open(journal, owner).map_err(Error::Catalog)?;
+        let selection = catalog
+            .select(&key, &request.scope, authority, || Ok(platform.now_ms()))
+            .map_err(Error::Catalog)?;
+        let mut lease = tokio::time::timeout(AUTHORITY_BUDGET, credentials.lock())
+            .await
+            .map_err(|_| Error::AuthorityTimeout)?;
+        let mut selection = tokio::time::timeout(
+            AUTHORITY_BUDGET,
+            claude_accounts::select_registered(
+                &instance,
+                uid,
+                session,
+                &mut *lease,
+                selection,
+                || platform.now_ms(),
+            ),
+        )
+        .await
+        .map_err(|_| Error::AuthorityTimeout)?
+        .map_err(Error::Canonical)?;
+        let binding = claude_accounts::registered_binding(&instance, uid, session, &selection)
+            .await
+            .map_err(Error::Canonical)?;
+        selection
+            .revalidate(|| Ok(platform.now_ms()))
+            .map_err(Error::Catalog)?;
+        selection
+            .bind_local_session(session.clone(), request.epoch.clone())
+            .map_err(Error::Catalog)?;
+        let inner = Self::finish_open(
+            dir.as_path(),
+            instance,
+            request.epoch,
+            selection,
+            platform,
+            observer,
+            broker,
+            admission,
+            Some(session.clone()),
+        )?;
+        drop(lease);
+        Ok(RegisteredService {
+            inner,
+            credentials,
+            binding,
+        })
+    }
+    fn finish_open(
+        dir: &Path,
+        instance: Arc<Instance>,
+        epoch: EpochId,
+        selection: catalog::Selection<A>,
+        platform: P,
+        observer: Box<dyn config_review::Observer>,
+        broker: B,
+        admission: C,
+        local_session: Option<SessionId>,
+    ) -> Result<Self, Error> {
         let before = platform.now_ms();
         let dispatcher = selection
-            .into_dispatcher(platform, observer, request.epoch.clone())
+            .into_dispatcher(platform, observer, epoch.clone())
             .map_err(Error::Dispatch)?;
         let now = broker.now_ms().map_err(|_| Error::Clock)?;
         if now < before {
             return Err(Error::Clock);
         }
-        let control = Control::new(dispatcher, request.epoch, now).map_err(Error::Control)?;
+        let control = Control::new(dispatcher, epoch, now).map_err(Error::Control)?;
         let worker = Worker::new(control, broker);
         // Bind only after account, storage and control are ready. Failed bind
         // cannot leave an externally reachable half-configured service.
-        let listener = Listener::bind(dir).map_err(Error::Endpoint)?;
+        let listener = Listener::bind(&dir).map_err(Error::Endpoint)?;
         let endpoint = Endpoint::new(listener, worker, admission);
         Ok(Self {
             endpoint,
             instance,
             stopping: false,
+            local_session,
         })
     }
     pub fn quiescent(&self) -> bool {
@@ -168,6 +320,21 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission>
     }
     pub fn stopping(&self) -> bool {
         self.stopping
+    }
+    /// Trusted owner view, not a wire response or a terminal grant.
+    pub fn lifecycle_view(&self) -> LifecycleView {
+        let s = self.endpoint.owner_status();
+        LifecycleView {
+            session: self.local_session.as_ref().map(|id| id.as_str().to_owned()),
+            stage: stage_label(s.stage),
+            sampled_at_ms: s.sampled_at_ms,
+            controller_session: s.has_controller_session,
+            recovery_required: s.recovery_required,
+            direct_child_exited: s.direct_child_exited,
+            quiescent: self.quiescent(),
+            stopping: self.stopping,
+            can_reselect: self.stopping && self.quiescent() && s.can_reselect,
+        }
     }
     /// Trusted local UI event only, not a daemon IPC or tool action.
     /// Broker authenticates the exact physical gesture and session.
@@ -280,12 +447,354 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission>
     }
 }
 
+/// Product-facing registered owner. Native authority callbacks must not
+/// recursively acquire this F18 mutex. Holding it through each bounded
+/// synchronous effect serializes in-process F18 revocation with that effect;
+/// external OS/official-provider revocation remains independently checked by
+/// AuthorizedHost and the native platform. No task is spawned in background.
+pub struct RegisteredService<
+    P: Platform,
+    A: authorization::Authority,
+    B: wire::Authority,
+    C: Admission,
+    V: OsStore,
+> {
+    inner: Service<P, A, B, C>,
+    credentials: SharedCredentials<V>,
+    binding: claude_accounts::RegisteredBinding,
+}
+impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission, V: OsStore>
+    RegisteredService<P, A, B, C, V>
+{
+    pub fn lifecycle_view(&self) -> LifecycleView {
+        self.inner.lifecycle_view()
+    }
+    #[cfg(all(feature="linux-product-credentials",feature="claude-native-linux-lab"))]
+    pub(crate) fn same_product(&self,instance:&Arc<Instance>,credentials:&SharedCredentials<V>)->bool{
+        Arc::ptr_eq(&self.inner.instance,instance)&&Arc::ptr_eq(&self.credentials,credentials)
+    }
+    pub(crate) fn logical_session(&self) -> &SessionId {
+        self.binding.session()
+    }
+    pub(crate) fn logical_conversation(&self)->&ai_domain::ConversationId{
+        self.binding.conversation()
+    }
+    pub(crate) fn review_feed(&self)->Result<(claude_observations::ReviewPublisher,claude_observations::ReviewFeed),Error>{
+        if self.stopping(){return Err(Error::Unresolved);}
+        claude_observations::review_feed(self.binding.session(),self.binding.pin(),self.runtime_attempt().cloned()).map_err(Error::Observation)
+    }
+    pub(crate) fn account_id(&self) -> &str {
+        self.binding.pin().verified().account.key.account.as_str()
+    }
+    pub(crate) fn runtime_attempt(
+        &self,
+    ) -> Option<&ai_provider_gateway::claude::manual::AttemptId> {
+        self.inner.endpoint.owner_attempt()
+    }
+    pub(crate) fn instance_directory(&self) -> &Path {
+        self.inner.instance.instance_directory()
+    }
+    pub(crate) fn runtime_now(&mut self) -> Result<u64, Error> {
+        self.inner.endpoint.owner_now().map_err(Error::Endpoint)
+    }
+    /// Fresh local metadata authority, not a native input or effect grant.
+    pub(crate) async fn review_metadata(&mut self) -> Result<(), Error> {
+        if self.stopping() {
+            return Err(Error::Unresolved);
+        }
+        let start = Instant::now();
+        let shared = Arc::clone(&self.credentials);
+        let mut broker = match tokio::time::timeout(AUTHORITY_BUDGET, shared.lock()).await {
+            Ok(b) => b,
+            Err(_) => return Err(self.denied(Error::AuthorityTimeout)),
+        };
+        if let Err(e) = self.review(&mut *broker, start).await {
+            drop(broker);
+            return Err(self.denied(e));
+        }
+        Ok(())
+    }
+    pub fn quiescent(&self) -> bool {
+        self.inner.quiescent()
+    }
+    pub fn stopping(&self) -> bool {
+        self.inner.stopping()
+    }
+    fn denied(&mut self, error: Error) -> Error {
+        // Irreversibly close the listener and request native cleanup even
+        // when metadata or the broker are unavailable. Keep both leases.
+        let _ = self.inner.stop_admission();
+        error
+    }
+    async fn review(
+        &mut self,
+        broker: &mut credentials::Service<V>,
+        start: Instant,
+    ) -> Result<(), Error> {
+        let before = self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
+        let remaining = AUTHORITY_BUDGET
+            .checked_sub(start.elapsed())
+            .ok_or(Error::AuthorityTimeout)?;
+        tokio::time::timeout(
+            remaining,
+            self.binding.verify(&self.inner.instance, broker, claude_accounts::storage_now().map_err(Error::Canonical)?),
+        )
+        .await
+        .map_err(|_| Error::AuthorityTimeout)?
+        .map_err(Error::Canonical)?;
+        let after = self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
+        if !within_review_budget(before, after, start.elapsed()) {
+            return Err(Error::AuthorityTimeout);
+        }
+        Ok(())
+    }
+    /// Explicit principal-local metadata catalogue. Review the current
+    /// registered service before and after the paginated database read.
+    /// Other rows remain unverified; this never switches the live owner.
+    pub async fn registered_accounts(
+        &mut self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<claude_accounts::RegisteredAccountPage, Error> {
+        self.review_metadata().await?;
+        let start = Instant::now();
+        let uid = ai_ipc::linux::local_uid().map_err(|_| Error::Owner)?;
+        let page = tokio::time::timeout(
+            AUTHORITY_BUDGET,
+            claude_accounts::registered_catalog(&self.inner.instance, uid, after, limit),
+        )
+        .await
+        .map_err(|_| Error::AuthorityTimeout)?
+        .map_err(Error::Canonical)?;
+        if start.elapsed() >= AUTHORITY_BUDGET {
+            return Err(Error::AuthorityTimeout);
+        }
+        self.review_metadata().await?;
+        Ok(page)
+    }
+    /// Accept a typed batch only from the trusted local reviewer, then
+    /// apply the same live broker and attempt checks as other observations.
+    pub async fn observe_reviewed(
+        &mut self,
+        batch: claude_observations::Batch,
+    ) -> Result<claude_observations::View, Error> {
+        let now = self.runtime_now()?;
+        let mut source = claude_observations::ReviewedObserver::default();
+        let request = claude_observations::Request {
+            session: self.binding.session(),
+            pin: self.binding.pin(),
+            attempt: self.runtime_attempt(),
+        };
+        source
+            .replace(&request, batch, now)
+            .map_err(Error::Observation)?;
+        self.observe(&mut source).await
+    }
+    /// Explicit local metadata refresh. No provider command, process
+    /// mutation, background polling or terminal scraping. The trusted
+    /// observer must independently establish native login and attribution.
+    pub async fn observe(
+        &mut self,
+        source: &mut impl claude_observations::Observer,
+    ) -> Result<claude_observations::View, Error> {
+        if self.stopping() {
+            return Err(Error::Unresolved);
+        }
+        let start = Instant::now();
+        let shared = Arc::clone(&self.credentials);
+        let mut broker = match tokio::time::timeout(AUTHORITY_BUDGET, shared.lock()).await {
+            Ok(b) => b,
+            Err(_) => return Err(self.denied(Error::AuthorityTimeout)),
+        };
+        if let Err(e) = self.review(&mut *broker, start).await {
+            drop(broker);
+            return Err(self.denied(e));
+        }
+        let before = self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
+        let attempt = self.inner.endpoint.owner_attempt().cloned();
+        // Observation sources never run under the shared credential
+        // mutex. A fresh review on the same budget follows the handoff.
+        drop(broker);
+        let batch=source.current(&claude_observations::Request{
+            session:self.binding.session(),pin:self.binding.pin(),attempt:attempt.as_ref(),
+        });
+        let remaining=AUTHORITY_BUDGET.checked_sub(start.elapsed()).ok_or(Error::AuthorityTimeout)?;
+        let mut broker=match tokio::time::timeout(remaining,shared.lock()).await{
+            Ok(b)=>b,Err(_)=>return Err(self.denied(Error::AuthorityTimeout)),
+        };
+        if let Err(e)=self.review(&mut *broker,start).await{
+            drop(broker);return Err(self.denied(e));
+        }
+        let after = self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
+        if !within_review_budget(before, after, start.elapsed())
+            || self.inner.endpoint.owner_attempt() != attempt.as_ref()
+        {
+            return Err(Error::AuthorityTimeout);
+        }
+        let request=claude_observations::Request{
+            session:self.binding.session(),pin:self.binding.pin(),attempt:attempt.as_ref(),
+        };
+        claude_observations::project(&request,batch.map_err(Error::Observation)?,after).map_err(Error::Observation)
+    }
+    pub async fn tick(&mut self) -> Result<worker::Progress, Error> {
+        // Cleanup is intentionally independent of live credentials.
+        if self.inner.stopping() {
+            return self.inner.tick();
+        }
+        let start = Instant::now();
+        let shared = Arc::clone(&self.credentials);
+        let mut broker = match tokio::time::timeout(AUTHORITY_BUDGET, shared.lock()).await {
+            Ok(b) => b,
+            Err(_) => return Err(self.denied(Error::AuthorityTimeout)),
+        };
+        if let Err(e) = self.review(&mut *broker, start).await {
+            drop(broker);
+            return Err(self.denied(e));
+        }
+        let progress = self.inner.tick();
+        drop(broker);
+        progress
+    }
+    /// Physical local gesture only, on the same registered owner.
+    pub async fn local_terminal(
+        &mut self,
+        key: &control::SessionKey,
+        sequence: u64,
+        action: ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction,
+    ) -> Result<ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult, Error>
+    {
+        if self.inner.stopping() {
+            return Err(Error::Unresolved);
+        }
+        let start = Instant::now();
+        let shared = Arc::clone(&self.credentials);
+        let mut broker = match tokio::time::timeout(AUTHORITY_BUDGET, shared.lock()).await {
+            Ok(b) => b,
+            Err(_) => return Err(self.denied(Error::AuthorityTimeout)),
+        };
+        if let Err(e) = self.review(&mut *broker, start).await {
+            drop(broker);
+            return Err(self.denied(e));
+        }
+        let result = self.inner.local_terminal(key, sequence, action);
+        drop(broker);
+        if matches!(
+            &result,
+            Err(Error::Endpoint(linux::Error::Worker(
+                worker::Error::Uncertain | worker::Error::Clock
+            )))
+        ) {
+            let _ = self.inner.stop_admission();
+        }
+        result
+    }
+    /// Irreversibly stop admission first, then fence the same canonical
+    /// account in F01 and F18. Neither successful write proves physical exit.
+    pub async fn revoke_and_stop(&mut self, confirmed: bool) -> Result<(), Error> {
+        if !confirmed {
+            return Err(Error::Canonical(claude_accounts::Error::Review));
+        }
+        let stopped = self.inner.stop_admission();
+        let now = claude_accounts::storage_now().map_err(Error::Canonical)?;
+        let shared = Arc::clone(&self.credentials);
+        let mut broker = tokio::time::timeout(AUTHORITY_BUDGET, shared.lock())
+            .await
+            .map_err(|_| Error::AuthorityTimeout)?;
+        let revoked = match tokio::time::timeout(
+            AUTHORITY_BUDGET,
+            self.binding.revoke(&self.inner.instance, &mut *broker, now),
+        ).await {
+            Ok(result) => result.map_err(Error::Canonical),
+            Err(_) => {
+                // A cancelled durable write can have queued emergency
+                // stops. Deliver known stops without replaying revocation.
+                let _ = broker.deliver_registered_stops();
+                Err(Error::Canonical(claude_accounts::Error::ReconciliationRequired))
+            }
+        };
+        stopped.and(revoked)
+    }
+    pub fn stop_admission(&mut self) -> Result<(), Error> {
+        self.inner.stop_admission()
+    }
+    pub fn recover(&mut self) -> Result<(), Error> {
+        self.inner.recover()
+    }
+    pub async fn drain(&mut self) -> Result<(), Error> {
+        self.inner.drain().await
+    }
+    pub async fn serve_until(&mut self, stop: impl Future<Output = ()>) -> Result<(), Error> {
+        if self.stopping() {
+            return Err(Error::Unresolved);
+        }
+        tokio::pin!(stop);
+        let mut ticks = interval(TICK);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _=&mut stop=>{
+                    let stopped=self.stop_admission();
+                    let drained=self.drain().await;
+                    stopped?;return drained;
+                }
+                _=ticks.tick()=>{
+                    if let Err(e)=self.tick().await{
+                        let _=self.drain().await;return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    pub async fn close(self) -> Result<(), Self> {
+        let Self {
+            inner,
+            credentials,
+            binding,
+        } = self;
+        match inner.close().await {
+            Ok(()) => Ok(()),
+            Err(inner) => Err(Self {
+                inner,
+                credentials,
+                binding,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LifecycleView {
+    pub session: Option<String>,
+    pub stage: &'static str,
+    pub sampled_at_ms: u64,
+    pub controller_session: bool,
+    pub recovery_required: bool,
+    pub direct_child_exited: bool,
+    pub quiescent: bool,
+    pub stopping: bool,
+    pub can_reselect: bool,
+}
+fn stage_label(stage: control::Stage) -> &'static str {
+    use control::Stage::*;
+    match stage {
+        Idle => "idle",
+        Review => "review",
+        Preparing => "preparing",
+        Suspended => "suspended",
+        Interactive => "interactive",
+        Stopping => "stopping",
+        Uncertain => "uncertain",
+        RecoveryRequired => "recovery_required",
+    }
+}
 /// Separate offline startup recovery owner. It does not construct a selected
 /// dispatcher or bind a listener, and does not require the old account to
 /// be logged in. Native release must still be independently established.
 pub struct RecoveryService<P: Platform> {
     recovery: ai_provider_gateway::claude::manual::recovery::Recovery<P>,
     instance: Instance,
+    uid: u32,
 }
 #[derive(Debug)]
 pub enum RecoveryError {
@@ -310,10 +819,53 @@ impl<P: Platform> RecoveryService<P> {
             journal, &owner, epoch, platform,
         )
         .map_err(RecoveryError::Native)?;
-        Ok(Self { recovery, instance })
+        Ok(Self {
+            recovery,
+            instance,
+            uid,
+        })
     }
     pub fn status(&self) -> ai_provider_gateway::claude::manual::recovery::Status {
         self.recovery.status()
+    }
+    /// Correlation is diagnostic. Revocation, closed sessions and catalogue
+    /// absence never prevent privileged physical cleanup.
+    pub async fn correlation(&self) -> Result<Option<RecoveryCorrelation>, RecoveryError> {
+        let Some(c) = self.recovery.correlation() else {
+            return Ok(None);
+        };
+        let account = ProviderAccountKey {
+            id: c.account.account.as_str().into(),
+            epoch: c.local.account_epoch,
+        };
+        let saved = self
+            .instance
+            .provider_account(self.uid, &account)
+            .await
+            .map_err(RecoveryError::Store)?;
+        let live = self
+            .instance
+            .browser_session_scope(self.uid, &c.local.session)
+            .await
+            .map_err(RecoveryError::Store)?;
+        let account_matches = saved.as_ref().is_some_and(|s| {
+            s.provider == ProviderKind::Claude && s.billing == BillingKind::Subscription
+        });
+        let scope_matches = live.as_ref().is_some_and(|s| {
+            s.owner == c.scope.owner
+                && s.workspace == c.scope.workspace
+                && Some(&s.project) == c.scope.project.as_ref()
+                && s.conversation == c.scope.conversation
+        });
+        Ok(Some(RecoveryCorrelation {
+            session: c.local.session.as_str().into(),
+            account: account.id,
+            account_epoch: account.epoch,
+            account_matches,
+            account_revoked: saved.is_some_and(|s| s.revoked_ms.is_some()),
+            live_scope_matches: scope_matches,
+            recovery_required: self.status().recovery_required,
+        }))
     }
     pub fn reconcile(&mut self) -> Result<(), RecoveryError> {
         self.recovery.reconcile().map_err(RecoveryError::Native)
@@ -322,13 +874,25 @@ impl<P: Platform> RecoveryService<P> {
         if !self.recovery.resolved() {
             return Err(self);
         }
-        let Self { recovery, instance } = self;
+        let Self {
+            recovery, instance, ..
+        } = self;
         drop(recovery);
         instance.close().await;
         Ok(())
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct RecoveryCorrelation {
+    pub session: String,
+    pub account: String,
+    pub account_epoch: u64,
+    pub account_matches: bool,
+    pub account_revoked: bool,
+    pub live_scope_matches: bool,
+    pub recovery_required: bool,
+}
 /// Explicit offline socket cleanup. It is intentionally forbidden while
 /// a native reservation is pending, even if the old socket is unreachable.
 pub async fn remove_stale_socket(dir: &Path) -> Result<bool, Error> {
@@ -408,6 +972,13 @@ pub mod pinned {
         Broker<SessionClock, U>,
         Admit<SessionClock, U>,
     >;
+    pub type RegisteredPinnedService<L, V, A, U, S> = RegisteredService<
+        LinuxPlatform<L, SessionClock, V>,
+        A,
+        Broker<SessionClock, U>,
+        Admit<SessionClock, U>,
+        S,
+    >;
     pub struct NativeRequest {
         pub session: Request,
         pub ui_process: ProcessRef,
@@ -451,6 +1022,294 @@ pub mod pinned {
         .await?;
         Ok((service, revoke))
     }
+    /// Registered-account counterpart of the laboratory entry point.
+    /// The OS-pinned human broker is reused; no unauthenticated input path.
+    pub async fn open_registered<
+        L: AtomicLauncher,
+        V: Painter,
+        A: authorization::Authority,
+        U: NativeUi,
+        S: OsStore,
+    >(
+        dir: &Path,
+        request: NativeRequest,
+        session: &SessionId,
+        credentials: SharedCredentials<S>,
+        clock: SessionClock,
+        launcher: L,
+        painter: V,
+        authority: A,
+        observer: Box<dyn config_review::Observer>,
+        ui: U,
+    ) -> Result<
+        (
+            RegisteredPinnedService<L, V, A, U, S>,
+            Revocation<SessionClock, U>,
+        ),
+        Error,
+    > {
+        let (admit, broker, revoke) = broker::bind(
+            clock.clone(),
+            ui,
+            request.session.scope.owner.clone(),
+            request.ui_process,
+            request.ui_executable,
+        )
+        .map_err(Error::Broker)?;
+        let platform = LinuxPlatform::new(
+            launcher,
+            clock,
+            painter,
+            request.delegated_parent,
+            request.size,
+        );
+        let service = Service::open_registered(
+            dir,
+            request.session,
+            session,
+            credentials,
+            platform,
+            authority,
+            observer,
+            broker,
+            admit,
+        )
+        .await?;
+        Ok((service, revoke))
+    }
+    /// Same physical composition, but retain the product's canonical lease.
+    pub async fn open_registered_shared<
+        L: AtomicLauncher,
+        V: Painter,
+        A: authorization::Authority,
+        U: NativeUi,
+        S: OsStore,
+    >(
+        instance: Arc<Instance>,
+        request: NativeRequest,
+        session: &SessionId,
+        credentials: SharedCredentials<S>,
+        clock: SessionClock,
+        launcher: L,
+        painter: V,
+        authority: A,
+        observer: Box<dyn config_review::Observer>,
+        ui: U,
+    ) -> Result<
+        (
+            RegisteredPinnedService<L, V, A, U, S>,
+            Revocation<SessionClock, U>,
+        ),
+        Error,
+    > {
+        let (admit, broker, revoke) = broker::bind(
+            clock.clone(),
+            ui,
+            request.session.scope.owner.clone(),
+            request.ui_process,
+            request.ui_executable,
+        )
+        .map_err(Error::Broker)?;
+        let platform = LinuxPlatform::new(
+            launcher,
+            clock,
+            painter,
+            request.delegated_parent,
+            request.size,
+        );
+        let service = Service::open_registered_shared(
+            instance,
+            request.session,
+            session,
+            credentials,
+            platform,
+            authority,
+            observer,
+            broker,
+            admit,
+        )
+        .await?;
+        Ok((service, revoke))
+    }
+    pub type HostedPinnedService<L, V, A, U, S> = crate::claude_runtime::HostedClaude<
+        LinuxPlatform<L, SessionClock, V>,
+        A,
+        Broker<SessionClock, U>,
+        Admit<SessionClock, U>,
+        S,
+    >;
+    /// If either metadata listener fails, return the native owner and
+    /// revocation handle so the application can stop, drain and reconcile.
+    pub enum HostedOpenError<T, R> {
+        Open(Error),
+        Bind {
+            owner: T,
+            revocation: R,
+            error: crate::claude_runtime::Error,
+        },
+    }
+    pub async fn open_hosted<
+        L: AtomicLauncher,
+        V: Painter,
+        A: authorization::Authority,
+        U: NativeUi,
+        S: OsStore,
+    >(
+        dir: &Path,
+        request: NativeRequest,
+        account: &ProviderAccountKey,
+        session: &SessionId,
+        credentials: SharedCredentials<S>,
+        clock: SessionClock,
+        launcher: L,
+        painter: V,
+        authority: A,
+        observer: Box<dyn config_review::Observer>,
+        ui: U,
+        revision: u64,
+    ) -> Result<
+        (
+            HostedPinnedService<L, V, A, U, S>,
+            Revocation<SessionClock, U>,
+        ),
+        HostedOpenError<RegisteredPinnedService<L, V, A, U, S>, Revocation<SessionClock, U>>,
+    > {
+        if account.epoch != 1
+            || account.id != request.session.account.as_str()
+            || revision == 0
+            || revision == u64::MAX
+        {
+            return Err(HostedOpenError::Open(Error::Canonical(
+                claude_accounts::Error::Review,
+            )));
+        }
+        let (owner, revocation) = open_registered(
+            dir,
+            request,
+            session,
+            credentials,
+            clock,
+            launcher,
+            painter,
+            authority,
+            observer,
+            ui,
+        )
+        .await
+        .map_err(HostedOpenError::Open)?;
+        match crate::claude_runtime::HostedClaude::new(owner, revision) {
+            Ok(host) => Ok((host, revocation)),
+            Err((mut owner, error)) => {
+                let _ = revocation.revoke();
+                let _ = owner.stop_admission();
+                Err(HostedOpenError::Bind {
+                    owner,
+                    revocation,
+                    error,
+                })
+            }
+        }
+    }
+    /// Product counterpart: keep F01 and F18 leases together instead of reopening the DB.
+    pub async fn open_hosted_shared<
+        L: AtomicLauncher,
+        V: Painter,
+        A: authorization::Authority,
+        U: NativeUi,
+        S: OsStore,
+    >(
+        instance: Arc<Instance>,
+        request: NativeRequest,
+        account: &ProviderAccountKey,
+        session: &SessionId,
+        credentials: SharedCredentials<S>,
+        clock: SessionClock,
+        launcher: L,
+        painter: V,
+        authority: A,
+        observer: Box<dyn config_review::Observer>,
+        ui: U,
+        revision: u64,
+    ) -> Result<
+        (
+            HostedPinnedService<L, V, A, U, S>,
+            Revocation<SessionClock, U>,
+        ),
+        HostedOpenError<RegisteredPinnedService<L, V, A, U, S>, Revocation<SessionClock, U>>,
+    > {
+        if account.epoch != 1
+            || account.id != request.session.account.as_str()
+            || revision == 0
+            || revision == u64::MAX
+        {
+            return Err(HostedOpenError::Open(Error::Canonical(
+                claude_accounts::Error::Review,
+            )));
+        }
+        let (owner, revocation) = open_registered_shared(
+            instance,
+            request,
+            session,
+            credentials,
+            clock,
+            launcher,
+            painter,
+            authority,
+            observer,
+            ui,
+        )
+        .await
+        .map_err(HostedOpenError::Open)?;
+        match crate::claude_runtime::HostedClaude::new(owner, revision) {
+            Ok(host) => Ok((host, revocation)),
+            Err((mut owner, error)) => {
+                let _ = revocation.revoke();
+                let _ = owner.stop_admission();
+                Err(HostedOpenError::Bind {
+                    owner,
+                    revocation,
+                    error,
+                })
+            }
+        }
+    }
+    /// Local UI owner loss is not provider logout. Stop even if revoking
+    /// the UI handle fails, and leave the caller responsible for close.
+    pub async fn revoke_hosted_and_drain<
+        L: AtomicLauncher,
+        V: Painter,
+        A: authorization::Authority,
+        U: NativeUi,
+        S: OsStore,
+    >(
+        service: &mut HostedPinnedService<L, V, A, U, S>,
+        revoke: &Revocation<SessionClock, U>,
+    ) -> Result<(), crate::claude_runtime::RunFailure> {
+        let cause = revoke
+            .revoke()
+            .err()
+            .map(|e| crate::claude_runtime::Error::Service(Error::Broker(e)));
+        let cleanup = service.drain().await.err();
+        if cause.is_some() || cleanup.is_some() {
+            Err(crate::claude_runtime::RunFailure { cause, cleanup })
+        } else {
+            Ok(())
+        }
+    }
+    pub fn revoke_registered_and_stop<
+        L: AtomicLauncher,
+        V: Painter,
+        A: authorization::Authority,
+        U: NativeUi,
+        S: OsStore,
+    >(
+        service: &mut RegisteredPinnedService<L, V, A, U, S>,
+        revoke: &Revocation<SessionClock, U>,
+    ) -> Result<(), Error> {
+        let denied = revoke.revoke().map_err(Error::Broker);
+        let stopped = service.stop_admission();
+        stopped.and(denied)
+    }
     /// Explicit owner loss/shutdown. Do not rely on the next poll alone.
     /// Both revocation and stop admission run even if one of them fails.
     /// The caller still owns service and must drain/reconcile before close.
@@ -469,426 +1328,59 @@ pub mod pinned {
     }
 }
 
-/// Explicit canonical account mode. The same F01 lease is retained through
-/// catalog selection, endpoint activation, stop and credential revocation.
+#[cfg(test)]
+mod registered_review_tests {
+    use super::*;
+    #[test]
+    fn authority_budget_requires_monotonic_clock_and_elapsed_budget() {
+        assert!(within_review_budget(10, 259, Duration::from_millis(249)));
+        assert!(!within_review_budget(10, 260, Duration::from_millis(249)));
+        assert!(!within_review_budget(10, 11, Duration::from_millis(250)));
+        assert!(!within_review_budget(10, 9, Duration::ZERO));
+        assert!(!within_review_budget(0, u64::MAX, Duration::ZERO));
+    }
+}
+
 #[cfg(feature = "canonical-provider-host")]
 pub mod canonical {
+    //! Single registered service owner, no alternate unguarded tick path.
     use super::*;
-    use crate::canonical_auth;
-    use ai_persistence::ProviderAccountKey;
-    use ai_provider_gateway::{
-        credential_broker::host::{Clock, Service as CredentialService, StopRegistry, SystemClock},
-        credential_vault::OsStore,
-    };
-    use authorization::{AccountObservation, Pin};
-    #[derive(Debug)]
-    pub enum CanonicalError {
-        Service(Error),
-        Auth(canonical_auth::Error),
-        Credential(ai_provider_gateway::credential_broker::host::Error),
-    }
-    /// Every native authority read must match the initial canonical pin.
-    /// The existing AuthorizedHost additionally checks the actual platform clock.
-    pub struct PinnedAuthority<A> {
-        inner: A,
-        pin: Pin,
-    }
-    impl<A: authorization::Authority> authorization::Authority for PinnedAuthority<A> {
-        fn current(
-            &mut self,
-            account: &AccountKey,
-            scope: &Scope,
-        ) -> Result<AccountObservation, authorization::Error> {
-            let current = self.inner.current(account, scope)?;
-            self.pin.matches(&current, current.observed_at_ms)?;
-            Ok(current)
-        }
-    }
-    pub struct CanonicalService<
+    pub type CanonicalService<P, A, B, C, V> = RegisteredService<P, A, B, C, V>;
+    /// Explicit account epoch and canonical logical session are required.
+    /// Currently only the first epoch of each internal account is admitted:
+    /// F18 revocation permanently fences that ID.
+    pub async fn open<
         P: Platform,
         A: authorization::Authority,
         B: wire::Authority,
         C: Admission,
-    > {
-        service: Service<P, PinnedAuthority<A>, B, C>,
-        epoch: ProviderAccountKey,
-        previous: AccountObservation,
-        credential_registry: Option<StopRegistry>,
-        last_storage_ms: u64,
-    }
-    impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission>
-        CanonicalService<P, A, B, C>
-    {
-        pub async fn open(
-            dir: &Path,
-            request: Request,
-            epoch: ProviderAccountKey,
-            platform: P,
-            authority: A,
-            observer: Box<dyn config_review::Observer>,
-            broker: B,
-            admission: C,
-        ) -> Result<Self, CanonicalError> {
-            let dir = ai_ipc::linux::checked_directory(dir)
-                .map_err(|_| CanonicalError::Service(Error::Directory))?;
-            let uid =
-                ai_ipc::linux::local_uid().map_err(|_| CanonicalError::Service(Error::Owner))?;
-            let instance = Instance::open(&dir)
-                .await
-                .map_err(|e| CanonicalError::Service(Error::Store(e)))?;
-            Self::open_leased(
-                dir.as_path(),
-                uid,
-                Arc::new(instance),
-                request,
-                epoch,
-                platform,
-                authority,
-                observer,
-                broker,
-                admission,
-                None,
-            )
-            .await
+        V: OsStore,
+    >(
+        dir: &Path,
+        request: Request,
+        epoch: &ProviderAccountKey,
+        session: &SessionId,
+        credentials: SharedCredentials<V>,
+        platform: P,
+        authority: A,
+        observer: Box<dyn config_review::Observer>,
+        broker: B,
+        admission: C,
+    ) -> Result<CanonicalService<P, A, B, C, V>, Error> {
+        if epoch.epoch != 1 || epoch.id != request.account.as_str() {
+            return Err(Error::Canonical(claude_accounts::Error::Review));
         }
-        /// Product composition on the SAME retained instance returned by
-        /// attach_credential_host. The trusted caller must pass its broker,
-        /// not another principal/installation's service. No second open.
-        pub async fn open_shared<V: OsStore>(
-            instance: Arc<Instance>,
-            request: Request,
-            epoch: ProviderAccountKey,
-            platform: P,
-            authority: A,
-            observer: Box<dyn config_review::Observer>,
-            broker: B,
-            admission: C,
-            credentials: &mut CredentialService<V>,
-        ) -> Result<Self, CanonicalError> {
-            let dir = ai_ipc::linux::checked_directory(instance.instance_directory())
-                .map_err(|_| CanonicalError::Service(Error::Directory))?;
-            let uid =
-                ai_ipc::linux::local_uid().map_err(|_| CanonicalError::Service(Error::Owner))?;
-            let key = AccountKey {
-                owner: request.scope.owner.clone(),
-                provider: ProviderId::parse("claude")
-                    .map_err(|_| CanonicalError::Service(Error::Owner))?,
-                account: request.account.clone(),
-            };
-            credentials.maintain_once(&SystemClock, 0).await
-                .map_err(CanonicalError::Credential)?;
-            canonical_auth::scope(&instance, &key, &request.scope)
-                .await
-                .map_err(CanonicalError::Auth)?;
-            canonical_auth::check_native_broker(credentials, &key, Self::storage_now()?)
-                .await
-                .map_err(CanonicalError::Auth)?;
-            Self::open_leased(
-                dir.as_path(),
-                uid,
-                instance,
-                request,
-                epoch,
-                platform,
-                authority,
-                observer,
-                broker,
-                admission,
-                Some(credentials.stop_registry()),
-            )
-            .await
-        }
-        async fn open_leased(
-            dir: &Path,
-            uid: u32,
-            instance: Arc<Instance>,
-            request: Request,
-            epoch: ProviderAccountKey,
-            platform: P,
-            mut authority: A,
-            observer: Box<dyn config_review::Observer>,
-            broker: B,
-            admission: C,
-            credential_registry: Option<StopRegistry>,
-        ) -> Result<Self, CanonicalError> {
-            let key = AccountKey {
-                owner: request.scope.owner.clone(),
-                provider: ProviderId::parse("claude")
-                    .map_err(|_| CanonicalError::Service(Error::Owner))?,
-                account: request.account.clone(),
-            };
-            let now = Self::storage_now()?;
-            let (pin, previous) = canonical_auth::review_claude_at(
-                &instance,
-                &key,
-                &request.scope,
-                &mut authority,
-                &epoch,
-                || platform.now_ms(),
-                now,
-            )
-            .await
-            .map_err(CanonicalError::Auth)?;
-            let service = Service::open_instance(
-                dir,
-                uid,
-                instance,
-                request,
-                platform,
-                PinnedAuthority {
-                    inner: authority,
-                    pin,
-                },
-                observer,
-                broker,
-                admission,
-            )
-            .await
-            .map_err(CanonicalError::Service)?;
-            Ok(Self {
-                service,
-                epoch,
-                previous,
-                credential_registry,
-                last_storage_ms: now,
-            })
-        }
-        fn storage_now() -> Result<u64, CanonicalError> {
-            SystemClock
-                .now_ms()
-                .map_err(|_| CanonicalError::Service(Error::Clock))
-        }
-        async fn check_epoch(&mut self) -> Result<(), CanonicalError> {
-            if self.service.stopping() {
-                return Err(CanonicalError::Service(Error::Unresolved));
-            }
-            let now = Self::storage_now()?;
-            if now < self.last_storage_ms {
-                return Err(CanonicalError::Service(Error::Clock));
-            }
-            canonical_auth::check_claude_epoch(
-                &self.service.instance,
-                &self.epoch,
-                &self.previous,
-                now,
-            )
-            .await
-            .map_err(CanonicalError::Auth)?;
-            let after = Self::storage_now()?;
-            if after < now {
-                return Err(CanonicalError::Service(Error::Clock));
-            }
-            self.last_storage_ms = after;
-            Ok(())
-        }
-        fn deny<T>(&mut self, error: CanonicalError) -> Result<T, CanonicalError> {
-            let _ = self.service.stop_admission();
-            Err(error)
-        }
-        async fn guard_local(&mut self) -> Result<(), CanonicalError> {
-            if self.credential_registry.is_some() {
-                return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));
-            }
-            if let Err(e) = self.check_epoch().await {
-                return self.deny(e);
-            }
-            Ok(())
-        }
-        fn matches_broker<V: OsStore>(&self, credentials: &CredentialService<V>) -> bool {
-            self.credential_registry
-                .as_ref()
-                .is_some_and(|registry| registry.same_instance(&credentials.stop_registry()))
-        }
-        async fn guard_shared<V: OsStore>(
-            &mut self,
-            credentials: &mut CredentialService<V>,
-        ) -> Result<(), CanonicalError> {
-            if !self.matches_broker(credentials) {
-                return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));
-            }
-            if let Err(e) = self.check_epoch().await {
-                return self.deny(e);
-            }
-            let now = match Self::storage_now() {
-                Ok(now) if now >= self.last_storage_ms => now,
-                _ => return self.deny(CanonicalError::Service(Error::Clock)),
-            };
-            if let Err(e) = canonical_auth::check_native_broker(
-                credentials,
-                &self.previous.verified.account.key,
-                now,
-            )
-            .await
-            {
-                return self.deny(CanonicalError::Auth(e));
-            }
-            if let Err(e) = self.check_epoch().await {
-                return self.deny(e);
-            }
-            Ok(())
-        }
-        /// No raw mutable service escape: admission is fenced before each
-        /// bounded IPC tick and terminal gesture. Cleanup remains explicit.
-        pub async fn tick(&mut self) -> Result<worker::Progress, CanonicalError> {
-            self.guard_local().await?;
-            self.service.tick().map_err(CanonicalError::Service)
-        }
-        pub async fn tick_with_broker<V: OsStore>(
-            &mut self,
-            credentials: &mut CredentialService<V>,
-        ) -> Result<worker::Progress, CanonicalError> {
-            if !self.matches_broker(credentials) {
-                return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));
-            }
-            if let Err(e) = credentials.maintain_once(&SystemClock, 0).await {
-                return self.deny(CanonicalError::Credential(e));
-            }
-            let result = async {
-                self.guard_shared(credentials).await?;
-                self.service.tick().map_err(CanonicalError::Service)
-            }.await;
-            let maintenance = credentials.maintain_once(&SystemClock, 0).await;
-            if let Err(e) = maintenance {
-                let _ = self.service.stop_admission();
-                return result.and(Err(CanonicalError::Credential(e)));
-            }
-            result
-        }
-        pub async fn local_terminal(
-            &mut self,
-            key: &control::SessionKey,
-            sequence: u64,
-            action: ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction,
-        ) -> Result<
-            ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult,
-            CanonicalError,
-        > {
-            self.guard_local().await?;
-            self.service
-                .local_terminal(key, sequence, action)
-                .map_err(CanonicalError::Service)
-        }
-        pub async fn local_terminal_with_broker<V: OsStore>(
-            &mut self,
-            credentials: &mut CredentialService<V>,
-            key: &control::SessionKey,
-            sequence: u64,
-            action: ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction,
-        ) -> Result<
-            ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult,
-            CanonicalError,
-        > {
-            if !self.matches_broker(credentials) {
-                return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));
-            }
-            if let Err(e) = credentials.maintain_once(&SystemClock, 0).await {
-                return self.deny(CanonicalError::Credential(e));
-            }
-            let result = async {
-                self.guard_shared(credentials).await?;
-                self.service.local_terminal(key, sequence, action)
-                    .map_err(CanonicalError::Service)
-            }.await;
-            let maintenance = credentials.maintain_once(&SystemClock, 0).await;
-            if let Err(e) = maintenance {
-                let _ = self.service.stop_admission();
-                return result.and(Err(CanonicalError::Credential(e)));
-            }
-            result
-        }
-        pub fn stopping(&self) -> bool {
-            self.service.stopping()
-        }
-        pub fn quiescent(&self) -> bool {
-            self.service.quiescent()
-        }
-        pub fn stop_admission(&mut self) -> Result<(), CanonicalError> {
-            self.service
-                .stop_admission()
-                .map_err(CanonicalError::Service)
-        }
-        pub fn recover(&mut self) -> Result<(), CanonicalError> {
-            self.service.recover().map_err(CanonicalError::Service)
-        }
-        pub async fn drain(&mut self) -> Result<(), CanonicalError> {
-            self.service.drain().await.map_err(CanonicalError::Service)
-        }
-        /// Local-only fence; product mode must also revoke the broker.
-        pub async fn revoke_and_stop(
-            &mut self,
-            now: u64,
-            confirmed: bool,
-        ) -> Result<(), CanonicalError> {
-            if !confirmed || self.credential_registry.is_some() {
-                return Err(CanonicalError::Auth(canonical_auth::Error::Mismatch));
-            }
-            let stopped = self.service.stop_admission();
-            let revoked = canonical_auth::revoke_claude(
-                &self.service.instance,
-                &self.epoch,
-                &self.previous,
-                now,
-                true,
-            )
-            .await;
-            revoked.map_err(CanonicalError::Auth)?;
-            stopped.map_err(CanonicalError::Service)
-        }
-        /// Close admission BEFORE an await. Attempt the durable principal
-        /// fences even if stopping fails; retain ownership until drain/close.
-        pub async fn revoke_and_stop_with_broker<V: OsStore>(
-            &mut self,
-            credentials: &mut CredentialService<V>,
-            confirmed: bool,
-        ) -> Result<(), CanonicalError> {
-            if !confirmed {
-                return Err(CanonicalError::Auth(canonical_auth::Error::Mismatch));
-            }
-            if !self.matches_broker(credentials) {
-                return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));
-            }
-            let stopped = self.service.stop_admission();
-            let now = match Self::storage_now() {
-                Ok(now) if now >= self.last_storage_ms => now,
-                _ => {
-                    let _ = credentials.suspend_registered(&SystemClock).await;
-                    return Err(CanonicalError::Service(Error::Clock));
-                }
-            };
-            let revoked = canonical_auth::revoke_claude_with_broker(
-                &self.service.instance,
-                credentials,
-                &self.epoch,
-                &self.previous,
-                now,
-                true,
-            )
-            .await
-            .map_err(CanonicalError::Auth);
-            if revoked.is_err() || stopped.is_err() {
-                let _ = credentials.suspend_registered(&SystemClock).await;
-            }
-            revoked?;
-            stopped.map_err(CanonicalError::Service)
-        }
-        pub async fn close(self) -> Result<(), Self> {
-            let Self {
-                service,
-                epoch,
-                previous,
-                credential_registry,
-                last_storage_ms,
-            } = self;
-            match service.close().await {
-                Ok(()) => Ok(()),
-                Err(service) => Err(Self {
-                    service,
-                    epoch,
-                    previous,
-                    credential_registry,
-                    last_storage_ms,
-                }),
-            }
-        }
+        Service::open_registered(
+            dir,
+            request,
+            session,
+            credentials,
+            platform,
+            authority,
+            observer,
+            broker,
+            admission,
+        )
+        .await
     }
 }
