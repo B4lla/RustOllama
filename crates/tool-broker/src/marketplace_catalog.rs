@@ -67,6 +67,11 @@ pub enum Operation{Install,Update,Rollback,Remove}
 pub struct Change{scope:Scope,epoch:Hash,revision:u64,op:Operation,previous:Option<Installed>,
     next:Option<Installed>,entry:Option<Entry>,request:Request}
 pub struct Review{approval:Approval,expires:u64}
+pub struct AuthorizedRemote{change:Change,issued:u64,deadline:u64}
+impl AuthorizedRemote{
+    pub fn change(&self)->&Change{&self.change}
+    pub fn deadline(&self)->u64{self.deadline}
+}
 impl Change{
     pub fn operation(&self)->Operation{self.op}
     pub fn previous(&self)->Option<&Installed>{self.previous.as_ref()}
@@ -317,9 +322,17 @@ impl Catalog{
     /// install metadata separately. No automatic account reconnection.
     pub fn apply(&mut self,scope:&Scope,change:Change,review:Review,manager:&mut ConnectorManager,policy:&Policy,now:u64,
         host_authorized:bool)->Result<u64,Error>{
+        if now>=review.expires||policy.decide(&change.request)!=Decision::Ask{return Err(Error::Denied);}
+        self.validate_change(scope,&change,manager,now,host_authorized)?;
+        let auth=policy.authorize(&change.request,Some(review.approval),now).map_err(|_|Error::Denied)?;
+        if !auth.matches(&change.request,now){return Err(Error::Denied);}
+        self.apply_projection(scope,change,manager,now,host_authorized)
+    }
+    /// Validate state before consuming approval or starting a durable change.
+    fn validate_change(&self,scope:&Scope,change:&Change,manager:&ConnectorManager,now:u64,host_authorized:bool)->Result<String,Error>{
         self.check(scope,change.revision,now)?;
-        if manager.scope()!=scope||!host_authorized||change.scope!=*scope||change.epoch!=self.epoch||policy.decide(&change.request)!=Decision::Ask{return Err(Error::Denied);}
-        if now>=review.expires||(change.op!=Operation::Remove&&now>=self.expires){return Err(Error::Expired);}
+        if manager.scope()!=scope||!host_authorized||change.scope!=*scope||change.epoch!=self.epoch{return Err(Error::Denied);}
+        if (change.op!=Operation::Remove&&now>=self.expires){return Err(Error::Expired);}
         let id=change.previous.as_ref().or(change.next.as_ref()).ok_or(Error::Invalid)?.key.id.clone();
         if self.installed.get(&id)!=change.previous.as_ref(){return Err(Error::Stale);}
         // Detect divergence between this catalog and the connector manager.
@@ -327,9 +340,49 @@ impl Catalog{
         if match(&change.previous,live){
             (None,None)=>false,(Some(p),Some(m))=>p.key.version!=m.version||p.manifest!=m.manifest_sha256,_=>true,
         }{return Err(Error::Stale);}
+        self.next()?;
+        match (&change.next,&change.entry){
+            (Some(n),Some(entry))=>{
+                let (_,d,t)=self.entries.get(&n.key).ok_or(Error::Stale)?;
+                if *d!=n.digest||*t==Trust::Unverified||(entry.channel==Channel::LocalStdio&&*t!=Trust::SignatureVerified)
+                    ||entry_digest(entry)?!=*d{return Err(Error::Stale);}
+            },
+            (None,None)=>{},
+            _=>return Err(Error::Invalid),
+        }
+        Ok(id)
+    }
+
+    /// Consume real catalog approval before any authoritative DB effect.
+    /// This opaque object cannot be serialized, cloned or used for another change.
+    pub fn authorize_remote(&self,scope:&Scope,change:Change,manager:&ConnectorManager,
+        policy:&Policy,approval:Approval,now:u64,deadline:u64)->Result<AuthorizedRemote,Error>{
+        let id=self.validate_change(scope,&change,manager,now,true)?;
+        if deadline.checked_sub(now).is_none_or(|n|n==0||n>MAX_REVIEW)
+            ||(change.op!=Operation::Remove&&deadline>self.expires)
+            ||change.entry().is_some_and(|e|e.channel!=Channel::RemoteHttp)
+            ||change.previous().is_some()&&!manager.installed().any(|m|m.connector==id&&m.transport==Transport::RemoteHttp)
+            ||policy.decide(&change.request)!=Decision::Ask{return Err(Error::Denied);}
+        if !policy.authorize(&change.request,Some(approval),now).map_err(|_|Error::Denied)?.matches(&change.request,now){
+            return Err(Error::Denied);
+        }
+        Ok(AuthorizedRemote{change,issued:now,deadline})
+    }
+
+    /// Project only a correlated authoritative journal receipt. No new
+    /// permission is inferred from this step. On any failure, the caller
+    /// must keep the account fenced and reload authoritative state.
+    pub fn project_remote(&mut self,scope:&Scope,authorized:AuthorizedRemote,manager:&mut ConnectorManager,
+        receipt:crate::installation_journal::Receipt,now:u64)->Result<u64,Error>{
+        let AuthorizedRemote{change,issued,deadline}=authorized;
+        if now<issued||now>=deadline||!receipt.validates(scope,&change){return Err(Error::Stale);}
+        self.apply_projection(scope,change,manager,now,true)
+    }
+
+    fn apply_projection(&mut self,scope:&Scope,change:Change,manager:&mut ConnectorManager,now:u64,
+        host_authorized:bool)->Result<u64,Error>{
+        let id=self.validate_change(scope,&change,manager,now,host_authorized)?;
         let next=self.next()?;
-        let auth=policy.authorize(&change.request,Some(review.approval),now).map_err(|_|Error::Denied)?;
-        if !auth.matches(&change.request,now){return Err(Error::Denied);}
         match (&change.next,&change.entry){
             (Some(n),Some(e))=>{
                 let (_,d,t)=self.entries.get(&n.key).ok_or(Error::Stale)?;
@@ -346,4 +399,5 @@ impl Catalog{
         }
         self.revision=next;self.observed=now;Ok(next)
     }
+
 }
