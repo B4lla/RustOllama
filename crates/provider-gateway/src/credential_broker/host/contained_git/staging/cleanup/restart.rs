@@ -51,6 +51,11 @@ pub struct Evidence {
     pub no_pending_external_effects: bool,
 }
 pub trait Observer {
+    /// Called only after final empty inventory and external observation.
+    /// A retained slot may preserve this proof across a failed final CAS.
+    fn seal_cleared(&mut self,_effect:&Effect,_inventory:&LinuxGitInventory)->Result<(),Error>{
+        Ok(())
+    }
     fn observe<'a>(&'a mut self,effect:&'a Effect,inventory:&'a LinuxGitInventory)
         -> impl std::future::Future<Output=Result<Evidence,Error>> + 'a;
 }
@@ -152,7 +157,7 @@ impl Custody {
     /// custody; still needs evidence of external effects, namespace/UID
     /// exclusivity, and copies/handles outside these retained fds.
     pub fn observer<'a,B: Boundary>(&'a mut self,boundary:&'a mut B)->RetainedObserver<'a,B>{
-        RetainedObserver { custody:self,boundary }
+        RetainedObserver { custody:self,boundary,closure_verified:None }
     }
 }
 
@@ -264,6 +269,17 @@ impl CustodySlot {
 
     /// The host checks both authenticated journals are idle and the
     /// service is suspended. Never infer closure from missing files alone.
+    pub(crate) fn require_sealed(&self,grant:&Grant,effect:&Effect)->Result<(),Error>{
+        let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        let pending=slot.as_mut().ok_or(Error::Recovery)?;
+        let inventory=effect.git_inventory.as_ref().ok_or(Error::Recovery)?;
+        if !pending.claimed || !pending.closure_verified || pending.custody.grant!=*grant
+            || !pending.custody.exact(effect,inventory){
+            return Err(Error::Recovery);
+        }
+        Self::verify_empty(pending)
+    }
+
     pub(crate) fn release_sealed(&self,grant:&Grant)->Result<(),Error>{
         let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
         let pending=slot.as_mut().ok_or(Error::Recovery)?;
@@ -375,7 +391,13 @@ impl CustodySlot {
         if !pending.custody.exact(effect,inventory) || (effect.vault_use && !pending.claimed){
             return Err(RecoveryError::Mismatch);
         }
-        let mut observer=pending.custody.observer(boundary);
+        if session.plan().await?!=approval.plan{return Err(RecoveryError::Mismatch);}
+        pending.claimed=true;
+        // The physical clear must seal the original slot BEFORE either
+        // journal advances. Cancellation after a final CAS can then
+        // be resolved using the retained, already verified closure.
+        let mut observer=RetainedObserver{custody:&mut pending.custody,boundary,
+            closure_verified:Some(&mut pending.closure_verified)};
         let mut service=session.reconcile_git_inventory(now,approval,&mut observer).await?;
         *slot=None;
         drop(slot);
@@ -402,8 +424,18 @@ pub trait Boundary {
 pub struct RetainedObserver<'a,B> {
     custody: &'a mut Custody,
     boundary: &'a mut B,
+    closure_verified: Option<&'a mut bool>,
 }
 impl<B:Boundary> Observer for RetainedObserver<'_,B> {
+    fn seal_cleared(&mut self,effect:&Effect,inventory:&LinuxGitInventory)->Result<(),Error>{
+        self.custody.check(effect,inventory)?;
+        if self.custody.credential.is_some() || self.custody.marker.is_some()
+            || !list(Path::new(&inventory.root),Instant::now()+BUDGET)?.is_empty(){
+            return Err(Error::Recovery);
+        }
+        if let Some(seal)=self.closure_verified.as_deref_mut(){*seal=true;}
+        Ok(())
+    }
     async fn observe<'a>(&'a mut self,effect:&'a Effect,inventory:&'a LinuxGitInventory)
         -> Result<Evidence,Error>{
         self.custody.check(effect,inventory)?;
@@ -508,7 +540,7 @@ pub(crate) async fn clear(effect:&Effect,record:&LinuxGitInventory,observer:&mut
         .await.map_err(|_|Error::Recovery)??;
     if !matches(&after,effect,record){return Err(Error::Recovery);}
     if !snapshot(record,&dir,Instant::now()+BUDGET)?.is_empty(){return Err(Error::Recovery);}
-    Ok(())
+    observer.seal_cleared(effect,record)
 }
 
 #[cfg(test)]

@@ -186,3 +186,12 @@ Lease fija descriptores de namespaces mount/user/net/pid del thread actual, exig
 ### Sincronización F01 de continuidad UID y namespaces — 2026-12-15
 
 Dos blobs exactos de F18 (42d5d66) sincronizados sobre c7676da tras comprobar coincidencia de ambos originales con 1437780. El aprovisionamiento y la recuperación de F01 reutilizan los mismos descriptores de namespace y comprobaciones de UID/alias de tmpfs. No se toca el código independiente de F01 ni se afirma aislamiento externo. Sin pruebas, compilaciones ni validadores.
+
+
+### Cierre de recuperación Git con cuarentena de ambos journals — 2026-12-15
+
+La recuperación live registrada y sin handle exige sello físico del slot canónico, identidad exacta y evidencia fresca. Si Use se ancló antes de crear intent, acepta únicamente el locator idle coincidente; un intent ajeno o registro ausente sigue bloqueado. Authority persiste Reconciled y revocación del locator en el mismo CAS, luego vault persiste Revoked/Deleted y limpia el intent; sólo después se libera hold. La ruta release_vault normal no puede cerrar un efecto Git custodiado reconciliado. El arranque conserva el sello físico en CustodySlot antes de cualquier CAS mediante RetainedObserver, y restringe Session::reconcile_git_inventory al observador de custodia original. Tras fallo de CAS se conserva el slot; reapertura exige plan fresco. No acceso a secretos, borrado del backend ni repetición de operación. Aislamiento externo real sigue pendiente; no se ejecutan pruebas, compilaciones ni validadores.
+
+### Sincronización F01 del cierre reconciliado — 2026-12-15
+
+Cinco blobs de F18 b1b80a3 sincronizados sobre 92f7113 tras comprobar los cinco originales contra 42d5d66. Runtime reutiliza el cierre con sello físico, tombstone del locator y cuarentena del vault incluso si no existió intent; startup retiene sello original antes del CAS. Cambios concurrentes F01 preservados. Sin pruebas, compilaciones ni validadores.
