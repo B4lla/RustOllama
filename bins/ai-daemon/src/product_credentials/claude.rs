@@ -26,6 +26,8 @@ pub struct ProductClaude<L:AtomicLauncher,V:Painter,A:authorization::Authority,U
     ended:bool,
     feed_issued:bool,
     ui_revoked:bool,
+    switch_blocked:bool,
+    account_revocation_attempted:bool,
 }
 /// One-use, same-product handoff after proven native release. This is
 /// not a login grant, a credential transfer or permission to resume text.
@@ -59,9 +61,24 @@ pub enum ClaudeReleaseError<L:AtomicLauncher,V:Painter,A:authorization::Authorit
 pub struct ClaudeEnd{
     pub service:Result<(),claude_runtime::RunFailure>,
     pub broker_fault:Option<Error>,
+    /// Independent result of the emergency shared-broker fence.
+    pub suspension_fault:Option<Error>,
     pub revocation_fault:Option<claude_service_error::BrokerError>,
     pub inventory_fault:bool,
     pub quiescent:bool,
+}
+#[derive(Debug)]
+pub struct IdleRevokeFailure{
+    pub error:crate::claude_accounts::Error,
+    pub product_fault:Option<Error>,
+    pub suspension_fault:Option<Error>,
+}
+impl IdleRevokeFailure{
+    fn new(error:crate::claude_accounts::Error)->Self{Self{error,product_fault:None,suspension_fault:None}}
+    fn review()->Self{Self::new(crate::claude_accounts::Error::Review)}
+}
+fn switch_release_allowed(confirmed:bool,ended:bool,quiescent:bool,blocked:bool)->bool{
+    confirmed&&ended&&quiescent&&!blocked
 }
 // Reuse the daemon's typed error rather than publishing raw terminal data.
 mod claude_service_error{
@@ -78,7 +95,57 @@ impl SharedProductCredentials{
     )->Result<ProductClaude<L,V,A,U>,pinned::HostedOpenError<Registered<L,V,A,U>,Revoker<U>>>{
         let (host,revocation)=self.open_claude(request,account,session,clock,launcher,painter,
             authority,observer,ui,revision).await?;
-        Ok(ProductClaude{host,revocation,ended:false,feed_issued:false,ui_revoked:false})
+        Ok(ProductClaude{host,revocation,ended:false,feed_issued:false,ui_revoked:false,switch_blocked:false,account_revocation_attempted:false})
+    }
+    /// Revoke a registered idle Claude account using the existing native
+    /// catalog lease and canonical revocation. No second SQLite instance,
+    /// token inspection, logout or arbitrary account selection.
+    pub async fn revoke_idle_claude(&self,account:&ProviderAccountKey,terminal:&mut Terminal)
+        ->Result<(),IdleRevokeFailure>{
+        use ai_provider_gateway::claude::manual::{journal::Journal,native::catalog::Catalog};
+        use crate::claude_accounts::{self as accounts,RevokeReview};
+        let before=||IdleRevokeFailure::review();
+        if account.epoch!=1{return Err(before());}
+        let uid=ai_ipc::linux::local_uid().map_err(|_|before())?;
+        let owner=self.instance.local_owner_id(uid).await.map_err(|e|
+            IdleRevokeFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
+        let journal=Journal::open(self.instance.instance_directory()).map_err(|_|before())?;
+        let catalog=Catalog::open(journal,owner).map_err(|e|
+            IdleRevokeFailure::new(accounts::Error::Catalog(e)))?;
+        let saved=self.instance.provider_account(uid,account).await.map_err(|e|
+            IdleRevokeFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
+        if saved.provider!=ai_persistence::ProviderKind::Claude
+            ||saved.billing!=ai_persistence::BillingKind::Subscription||saved.revoked_ms.is_some()
+            ||!catalog.accounts().map_err(|e|IdleRevokeFailure::new(accounts::Error::Catalog(e)))?
+                .iter().any(|a|a.account.as_str()==account.id&&a.provider.as_str()=="claude"){
+            return Err(before());
+        }
+        let observed_ms=accounts::storage_now().map_err(IdleRevokeFailure::new)?;
+        let expires_ms=observed_ms.checked_add(30_000).ok_or_else(before)?;
+        let description=format!("Revoke local authorization for idle Claude account {} epoch {}. This is not provider logout.",
+            account.id.escape_default(),account.epoch);
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await.map_err(|_|before())?{
+            return Err(before());
+        }
+        let mut bytes=[0u8;16];getrandom::fill(&mut bytes).map_err(|_|before())?;
+        let evidence=ai_domain::EvidenceId::parse(&format!("claude-revoke-{:032x}",u128::from_le_bytes(bytes)))
+            .map_err(|_|before())?;
+        let review=RevokeReview{account:account.clone(),observed_ms,expires_ms,evidence,confirmed:true};
+        self.maintain_once().await.map_err(|e|IdleRevokeFailure{error:accounts::Error::Review,product_fault:Some(e),suspension_fault:None})?;
+        let mut broker=tokio::time::timeout(std::time::Duration::from_millis(250),self.credentials.lock())
+            .await.map_err(|_|before())?;
+        let result=accounts::revoke_idle(&self.instance,uid,&catalog,&mut *broker,&review,
+            ||accounts::storage_now().unwrap_or(u64::MAX)).await;
+        drop(broker);
+        match result{
+            Ok(())=>Ok(()),
+            Err(error)=>{
+                let suspension_fault=if matches!(&error,accounts::Error::ReconciliationRequired){
+                    self.suspend().await.err()
+                }else{None};
+                Err(IdleRevokeFailure{error,product_fault:None,suspension_fault})
+            }
+        }
     }
     /// Explicit second account selection after a released owner. Consume
     /// the handoff even on refusal; no automatic retry or prompt transfer.
@@ -145,12 +212,10 @@ impl<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi> ProductCl
         self.ui_revoked=revocation_fault.is_none();
         // On failed supervision/cleanup, fence the same shared broker.
         // Do not infer native release from the broker fence.
-        if service.is_err()||revocation_fault.is_some()||!self.host.quiescent(){
-            if let Err(e)=owner.suspend().await{
-                if broker_fault.is_none(){broker_fault=Some(e);}
-            }
-        }
-        Ok(ClaudeEnd{service,broker_fault,revocation_fault,inventory_fault,quiescent:self.host.quiescent()})
+        let failed=service.is_err()||broker_fault.is_some()||revocation_fault.is_some()||!self.host.quiescent();
+        self.switch_blocked|=failed;
+        let suspension_fault=if failed{owner.suspend().await.err()}else{None};
+        Ok(ClaudeEnd{service,broker_fault,suspension_fault,revocation_fault,inventory_fault,quiescent:self.host.quiescent()})
     }
     /// Explicit shutdown of this owner, also before the supervisor starts.
     /// Revocation/stop/drain are independently attempted; a failed step
@@ -165,10 +230,10 @@ impl<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi> ProductCl
         self.ui_revoked=revocation_fault.is_none();
         let cleanup=self.host.drain().await.err();
         let service=if cleanup.is_some(){Err(claude_runtime::RunFailure{cause:None,cleanup})}else{Ok(())};
-        let broker_fault=if service.is_err()||revocation_fault.is_some()||!self.host.quiescent(){
-            owner.suspend().await.err()
-        }else{None};
-        Ok(ClaudeEnd{service,broker_fault,revocation_fault,inventory_fault:false,quiescent:self.host.quiescent()})
+        let failed=service.is_err()||revocation_fault.is_some()||!self.host.quiescent();
+        self.switch_blocked|=failed;
+        let suspension_fault=if failed{owner.suspend().await.err()}else{None};
+        Ok(ClaudeEnd{service,broker_fault:None,suspension_fault,revocation_fault,inventory_fault:false,quiescent:self.host.quiescent()})
     }
     /// Explicit local account revocation, not provider-side logout. This
     /// uses the existing registered F01/F18 operation, then always drains.
@@ -177,6 +242,8 @@ impl<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi> ProductCl
         if !confirmed||!self.host.same_product(&owner.instance,&owner.credentials){
             return Err(Error::Denied);
         }
+        if self.account_revocation_attempted{return Err(Error::Denied);}
+        self.account_revocation_attempted=true;
         self.ended=true;
         let revocation_fault=self.revocation.revoke().err().map(crate::claude_service::Error::Broker);
         self.ui_revoked=revocation_fault.is_none();
@@ -185,16 +252,16 @@ impl<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi> ProductCl
         let service=if cause.is_some()||cleanup.is_some(){
             Err(claude_runtime::RunFailure{cause,cleanup})
         }else{Ok(())};
-        let broker_fault=if service.is_err()||revocation_fault.is_some()||!self.host.quiescent(){
-            owner.suspend().await.err()
-        }else{None};
-        Ok(ClaudeEnd{service,broker_fault,revocation_fault,inventory_fault:false,quiescent:self.host.quiescent()})
+        let failed=service.is_err()||revocation_fault.is_some()||!self.host.quiescent();
+        self.switch_blocked|=failed;
+        let suspension_fault=if failed{owner.suspend().await.err()}else{None};
+        Ok(ClaudeEnd{service,broker_fault:None,suspension_fault,revocation_fault,inventory_fault:false,quiescent:self.host.quiescent()})
     }
     /// Release the old owner before selecting a different account. No
     /// implicit cross-account native history or context reuse.
     pub async fn release_for_switch(mut self,owner:&SharedProductCredentials,confirmed:bool)
         ->Result<ReleasedClaude,ClaudeReleaseError<L,V,A,U>>{
-        if !confirmed||!self.ended||!self.host.quiescent()
+        if !switch_release_allowed(confirmed,self.ended,self.host.quiescent(),self.switch_blocked)
             ||!self.host.same_product(&owner.instance,&owner.credentials){
             return Err(ClaudeReleaseError::Retained{owner:self,error:claude_runtime::Error::Denied});
         }
@@ -236,5 +303,18 @@ impl<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi> ProductCl
         match host.close().await{
             Ok(())=>Ok(()),Err(owner)=>Err((owner,revocation)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn switching_requires_clean_explicit_release(){
+        assert!(switch_release_allowed(true,true,true,false));
+        assert!(!switch_release_allowed(false,true,true,false));
+        assert!(!switch_release_allowed(true,false,true,false));
+        assert!(!switch_release_allowed(true,true,false,false));
+        assert!(!switch_release_allowed(true,true,true,true));
     }
 }
