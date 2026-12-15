@@ -234,6 +234,17 @@ impl Drop for WorkspaceView{
 impl WorkspaceView{
     pub(crate) fn configure(&mut self,root:PathBuf,control:PathBuf){self.config=Some((root,control));}
     #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn mapped_scope(&self)->Option<&str>{self.mapped_scope.as_deref()}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn can_unmap_files(&self)->bool{
+        self.mapped_scope.is_some()&&self.revision<u64::MAX&&self.can_change_worktree()
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn unmap_files(&mut self)->bool{
+        if !self.can_unmap_files(){return false;}
+        let revision=self.revision+1;let mut next=Self::default();next.revision=revision;*self=next;true
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn can_switch_files(&self,binding:&crate::db_review::FileBinding)->bool{
         if self.busy()||self.mutation_in_flight()||self.revision>=u64::MAX-1{return false;}
         if self.write_enabled==binding.write_lab&&self.mapped_scope.as_deref()==Some(binding.label().as_str())&&
