@@ -998,6 +998,7 @@ impl Render for Shell {
             .bg(rgb(palette.surface))
             .child(div().text_xl().child(page.heading_for(locale)))
             .children(self.model.diagnostic_lines().into_iter().map(|line| div().child(line)))
+            .children(self.model.offline_markdown_blocks().iter().map(|block|markdown_block(block,palette,None)))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.diagnostic_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
             .children((!self.model.git_capture_active() && !self.model.workspace_active() && !manual_pty_visible).then_some(toolbar))
