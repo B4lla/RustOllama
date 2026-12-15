@@ -39,7 +39,26 @@ pub trait Access{
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Mode{Open,ResumePicker}
+pub enum Mode{Open,ResumePicker,AuthStatus,AuthLogin,AuthLogout}
+impl Mode{
+    /// Fixed official CLI arguments. No arbitrary flags, prompts, token,
+    /// email address, console billing switch or headless SDK invocation.
+    /// The authentication actions are explicitly human-operated in the
+    /// separate external console, not an embedded login flow.
+    pub fn args(self)->&'static [&'static str]{
+        match self{
+            Self::Open=>&[],
+            Self::ResumePicker=>&["--resume"],
+            Self::AuthStatus=>&["auth","status","--text"],
+            Self::AuthLogin=>&["auth","login"],
+            Self::AuthLogout=>&["auth","logout"],
+        }
+    }
+    fn review_tag(self)->u8{
+        match self{Self::Open=>0,Self::ResumePicker=>1,
+            Self::AuthStatus=>2,Self::AuthLogin=>3,Self::AuthLogout=>4}
+    }
+}
 #[derive(Clone,PartialEq,Eq)]
 pub struct Runtime{
     pub system_root:PathBuf,
@@ -57,6 +76,7 @@ impl Review{
     pub fn executable(&self)->&Path{&self.exe}
     pub fn workspace(&self)->&Path{&self.workspace}
     pub fn mode(&self)->Mode{self.mode}
+    pub fn args(&self)->&'static [&'static str]{self.mode.args()}
     pub fn runtime(&self)->&Runtime{&self.runtime}
     pub fn token(&self)->&str{&self.token}
     pub fn executable_sha256(&self)->[u8;32]{self.sha256}
@@ -65,7 +85,7 @@ impl Review{
         let mut command=Command::new(&self.exe);
         command.current_dir(&self.workspace).env_clear();
         for (key,value) in &self.env{command.env(key,value);}
-        if self.mode==Mode::ResumePicker{command.arg("--resume");}
+        command.args(self.args());
         command
     }
 }
@@ -111,7 +131,7 @@ fn token(review:&Review)->Result<String,Error>{
     for path in [&review.exe,&review.workspace]{
         field(&mut h,path.to_str().ok_or(Error::Path)?);
     }
-    h.update([match review.mode{Mode::Open=>0,Mode::ResumePicker=>1}]);
+    h.update([review.mode.review_tag()]);
     h.update(review.sha256);
     for (key,value) in &review.env{
         field(&mut h,key);field(&mut h,value.to_str().ok_or(Error::Path)?);
@@ -362,7 +382,7 @@ impl<A:Access> WindowsCatalog<A>{
         command.current_dir(&review.workspace).env_clear()
             .stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
         for (key,value) in &review.env{command.env(key,value);}
-        if review.mode==Mode::ResumePicker{command.arg("--resume");}
+        command.args(review.args());
         let child=command.spawn_suspended_with(SpawnOptions::new().job(job.outer()))
             .map_err(|_|Error::Uncertain)?;
         let observed=os_identity::sample_executable(child.id(),&review.exe).map_err(|_|Error::Uncertain)?;
@@ -486,6 +506,26 @@ mod tests{
             env:vec![("CLAUDE_CONFIG_DIR",r"C:\profiles\first\config".into())],
             sha256:[1;32],token:String::new()};
         r.token=token(&r).unwrap();r
+    }
+    #[test]
+    fn authentication_is_explicit_and_never_uses_api_billing_flags(){
+        let base=review();
+        let cases=[
+            (Mode::AuthStatus,&["auth","status","--text"][..]),
+            (Mode::AuthLogin,&["auth","login"][..]),
+            (Mode::AuthLogout,&["auth","logout"][..]),
+        ];
+        let mut receipts=vec![base.token.clone()];
+        for (mode,expected) in cases{
+            let mut selected=base.clone();selected.mode=mode;
+            let actual=selected.command();
+            let argv=actual.get_args().collect::<Vec<_>>();
+            assert_eq!(argv,expected.iter().map(|arg|std::ffi::OsStr::new(arg)).collect::<Vec<_>>());
+            assert_eq!(selected.args(),expected);
+            let receipt=token(&selected).unwrap();
+            assert!(!receipts.contains(&receipt));
+            receipts.push(receipt);
+        }
     }
     #[test]
     fn exact_review_binds_account_workspace_mode_environment_and_binary(){
