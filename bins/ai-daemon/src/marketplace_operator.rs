@@ -1,9 +1,9 @@
 //! Explicit foreground public metadata consumer for the offline daemon.
 //! Instance and sidecar leases remain held for the complete operation.
-//! Only the authenticated local terminal can grant the exact Network
-//! requests; saved safety settings may deny or further restrict them.
-//! Never installs, downloads a model, mutates catalog trust or contacts a
-//! discovered MCP endpoint. No grants are persisted or exposed to IPC.
+//! Only the authenticated local terminal can approve exact Network and
+//! inert catalog Write requests; saved settings can further restrict them.
+//! Never installs, downloads a model, persists trust or contacts a
+//! discovered/custom MCP endpoint. No grants are persisted or exposed to IPC.
 use ai_daemon::{catalog_sync::{self,Host,QueryContext},catalog_cache,operational_policy};
 use ai_model_store::upstream::{self,Query};
 use ai_persistence::{Instance,LocalMarketplaceCache,marketplace_cache::{Kind,payload_digest},remote_tool_preferences::SessionScope};
@@ -112,13 +112,14 @@ async fn cache_review(cache:&mut LocalMarketplaceCache<'_>,kind:Kind,session:&Se
     Ok((generation,payload_digest(&bytes)))
 }
 async fn approve_cache(host:&mut TerminalHost<'_>,effective:&operational_policy::Effective,scope:&Scope,
-    fingerprint:[u8;32],description:&str,deadline:u64)->Result<u64>{
+    fingerprint:[u8;32],description:&str,deadline:u64)->Result<(u64,u64)>{
     let req=Request{scope:scope.clone(),action:Action::Write,fingerprint};
     if effective.policy.decide(&req)!=Decision::Ask{return Err(denied().into());}
     let a=host.approve(&req,description,deadline).await.map_err(|_|denied())?;
-    let t=host.current(scope,effective.revision).ok_or_else(denied)?;
+    let expires=a.expires_ms().min(deadline);
+    let t=host.current(scope,effective.revision).filter(|n|*n<expires).ok_or_else(denied)?;
     if !effective.policy.authorize(&req,Some(a),t).map_err(|_|denied())?.matches(&req,t){return Err(denied().into());}
-    Ok(t)
+    Ok((t,expires))
 }
 pub(super) async fn run(args:&[OsString])->Result<bool>{
     let Some(command)=args.first().and_then(|v|v.to_str())else{return Ok(false);};
@@ -199,10 +200,14 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
                 let deadline=deadline.min(pending.expires_ms());
                 if effective.policy.decide(pending.request())!=Decision::Ask{return Err(denied().into());}
                 let approval=host.approve(pending.request(),&description,deadline).await.map_err(|_|denied())?;
+                let approval_end=approval.expires_ms().min(deadline);
                 db.verify_marketplace_session(uid,owner,&binding).await.map_err(|_|denied())?;
-                let t=host.current(&scope,effective.revision).ok_or_else(denied)?;
+                let t=host.current(&scope,effective.revision).filter(|n|*n<approval_end).ok_or_else(denied)?;
                 let next=catalog_cache::connectors::apply_custom(&mut cache,&scope,pending,&effective.policy,approval,t,true)
                     .await.map_err(|_|io::Error::other("custom catalog write rejected or uncertain; inspect catalog before retrying"))?;
+                db.verify_marketplace_session(uid,owner,&binding).await.map_err(|_|io::Error::other("catalog may be saved; inspect before retrying"))?;
+                host.current(&scope,effective.revision).filter(|n|*n<approval_end)
+                    .ok_or_else(||io::Error::other("catalog may be saved; inspect before retrying"))?;
                 println!("cache_generation={} saved=true trust_restored=false network_used=false installation_performed=false",next);
                 return Ok(());
             }
@@ -234,13 +239,18 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
                         let description=format!("Attest independent provenance/license and standalone GGUF; save inert catalog card at generation {generation}; replace entire expired catalog={replace_expired} (if true, all other old cards omitted; installed models and marks unchanged): {:?}, {:?}, {:?}, {:?}, {:?}, bytes {}, SHA-256 {}, provenance {}",
                             proposed.artifact,proposed.publisher,proposed.license,proposed.architecture,proposed.quantization,
                             artifact.bytes,artifact.digest,hex(proposed.provenance));
-                        let t=approve_cache(&mut host,&effective,&scope,fingerprint,&description,deadline).await?;
+                        let(_,approval_end)=approve_cache(&mut host,&effective,&scope,fingerprint,&description,deadline).await?;
+                        db.verify_marketplace_session(uid,owner,&binding).await.map_err(|_|denied())?;
+                        let t=host.current(&scope,effective.revision).filter(|n|*n<approval_end).ok_or_else(denied)?;
                         let candidate=s.review(cache.owner(),proposed,t,true).map_err(|_|denied())?;
                         let next=if replace_expired{
                             catalog_cache::models::replace_expired_reviewed(&mut cache,generation,&[candidate],t,true).await
                         }else{
                             catalog_cache::models::merge_reviewed(&mut cache,generation,&[candidate],t,true).await
                         }.map_err(|_|io::Error::other("catalog write rejected or uncertain; inspect saved catalog before retrying"))?;
+                        db.verify_marketplace_session(uid,owner,&binding).await.map_err(|_|io::Error::other("catalog may be saved; inspect before retrying"))?;
+                        host.current(&scope,effective.revision).filter(|n|*n<approval_end)
+                            .ok_or_else(||io::Error::other("catalog may be saved; inspect before retrying"))?;
                         println!("cache_generation={} saved=true trust_restored=false",next);
                     }else{
                         println!("snapshot={} source={} online={} payload={:?}",
@@ -264,7 +274,9 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
                         let fingerprint=s.remote_review_fingerprint(&scope,&edit.key,&review,nonce,t).map_err(|_|denied())?;
                         let description=format!("Attest independent publisher/endpoint/license review; save selected inert connector card at generation {generation}; replace entire expired catalog={replace_expired} (if true, all other old cards omitted; installed connectors unchanged): {:?}@{:?}, endpoint {:?}, publisher {:?}, license {:?}, manifest {}, evidence {}",
                             edit.key.name,edit.key.version,endpoint,edit.publisher,edit.license,hex(review.manifest),hex(review.evidence));
-                        let t=approve_cache(&mut host,&effective,&scope,fingerprint,&description,deadline.min(s.expires())).await?;
+                        let(_,approval_end)=approve_cache(&mut host,&effective,&scope,fingerprint,&description,deadline.min(s.expires())).await?;
+                        db.verify_marketplace_session(uid,owner,&binding).await.map_err(|_|denied())?;
+                        let t=host.current(&scope,effective.revision).filter(|n|*n<approval_end).ok_or_else(denied)?;
                         review.confirmed=true;
                         let reviewed=s.review_remote(&scope,&edit.key,review,t).map_err(|_|denied())?;
                         let next=if replace_expired{
@@ -272,6 +284,9 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
                         }else{
                             catalog_cache::connectors::merge_registry_selected(&mut cache,&scope,generation,&s,vec![reviewed],t,true).await
                         }.map_err(|_|io::Error::other("catalog write rejected or uncertain; inspect saved catalog before retrying"))?;
+                        db.verify_marketplace_session(uid,owner,&binding).await.map_err(|_|io::Error::other("catalog may be saved; inspect before retrying"))?;
+                        host.current(&scope,effective.revision).filter(|n|*n<approval_end)
+                            .ok_or_else(||io::Error::other("catalog may be saved; inspect before retrying"))?;
                         println!("cache_generation={} saved=true trust_restored=false",next);
                     }else{
                         println!("snapshot={} expires_ms={}",hex(s.digest()),s.expires());
