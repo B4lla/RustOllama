@@ -45,6 +45,9 @@ pub struct Exposure {
     binding: Binding,
     descriptor: ToolDescriptor,
 }
+impl Exposure {
+    pub(crate) fn descriptor(&self) -> &ToolDescriptor { &self.descriptor }
+}
 struct Account {
     binding: Binding,
     expires_ms: u64,
