@@ -10,5 +10,5 @@ message ReplayEvent { uint64 sequence = 1; uint64 timestamp_ms = 2; string state
 message ReplayMetadata { uint64 acknowledged = 1; ReplayEvent next = 2; }
 enum ResultCode { UNKNOWN = 0; OK = 1; UNAVAILABLE = 2; }
 message ProviderUsageObservation { uint64 sequence = 1; string metric = 2; string observation = 3; optional uint64 value = 4; uint64 recorded_ms = 5; }
-message ProviderRunUsage { string session_id = 1; string provider = 2; string session_state = 3; uint64 after_sequence = 4; repeated ProviderUsageObservation observations = 5; optional uint64 next = 6; }
+message ProviderRunUsage { string session_id = 1; string provider = 2; string session_state = 3; uint64 after_sequence = 4; repeated ProviderUsageObservation observations = 5; optional uint64 next = 6; optional uint64 capability_revision = 7; }
 message Reply { Operation operation = 1; ResultCode code = 2; uint32 schema_version = 3; bool wal_enabled = 4; uint64 owner_runs = 5; uint64 owner_interrupted = 6; ReplayMetadata replay = 7; ProviderRunUsage provider_usage = 8; }

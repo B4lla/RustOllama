@@ -146,6 +146,8 @@ impl Instance {
     }
     /// Observations remain distinct; no cost calculation or summing repeated
     /// counters. Historical usage may arrive after revocation, with evidence.
+    /// A retry with the exact original sequence, observation, evidence and time
+    /// acknowledges that receipt only; it never creates another observation.
     pub async fn append_provider_usage(&mut self,uid:u32,session:&SessionId,run:&RunId,expected:u64,d:&UsageDraft,now:u64)->Result<u64> {
         if !valid_id(&d.evidence_ref) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;
@@ -153,16 +155,42 @@ impl Instance {
         let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding WHERE owner_id=? AND session_id=? AND run_id=?)").bind(&owner).bind(session.as_str()).bind(run.as_str()).fetch_one(&mut *tx).await?;
         if exists!=1 {return Err(StoreError::ProviderTransition);}
         let current:i64=sqlx::query_scalar("SELECT coalesce(max(seq),0) FROM provider_usage_receipt WHERE owner_id=? AND run_id=?").bind(&owner).bind(run.as_str()).fetch_one(&mut *tx).await?;
-        let seq=next(current,expected)?;
         let (kind,value)=d.observation.parts()?;
+        let expected = int(expected)?;
+        let recorded = int(now)?;
+        if current > expected {
+            let seq = expected.checked_add(1).ok_or(StoreError::IntegerRange)?;
+            let exact: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM provider_usage_receipt
+                 WHERE owner_id=? AND run_id=? AND seq=? AND metric=? AND value IS ?
+                 AND observation=? AND evidence_ref=? AND recorded_ms=?)",
+            ).bind(&owner).bind(run.as_str()).bind(seq).bind(d.metric.as_str())
+                .bind(value).bind(kind).bind(&d.evidence_ref).bind(recorded)
+                .fetch_one(&mut *tx).await?;
+            if exact != 1 { return Err(StoreError::ProviderTransition); }
+            tx.commit().await?;
+            return uint(seq);
+        }
+        let seq=next(current,uint(expected)?)?;
         sqlx::query("INSERT INTO provider_usage_receipt VALUES(?,?,?,?,?,?,?,?)").bind(&owner).bind(run.as_str()).bind(seq).bind(d.metric.as_str()).bind(value).bind(kind).bind(&d.evidence_ref).bind(int(now)?).execute(&mut *tx).await?;
         tx.commit().await?;uint(seq)
     }
     /// Historical observations remain readable after session closure or account revocation.
     /// A deleted conversation, mismatched session or owner is not readable.
     pub async fn list_provider_usage(&self,uid:u32,session:&SessionId,run:&RunId,after:u64,limit:u32)->Result<UsagePage> {
-        if !(1..=64).contains(&limit) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;
+        let page = list_provider_usage_on(&mut tx, uid, session, run, after, limit).await?;
+        tx.commit().await?;
+        Ok(page)
+    }
+}
+
+/// Shared read primitive for an already pinned transaction.
+pub(super) async fn list_provider_usage_on(
+    conn: &mut sqlx::SqliteConnection, uid: u32, session: &SessionId, run: &RunId,
+    after: u64, limit: u32,
+) -> Result<UsagePage> {
+        if !(1..=64).contains(&limit) {return Err(StoreError::ProviderTransition);}
         // Reading historical usage is distinct from granting live session access.
         // Require the exact owner, run and session; deleted conversations remain hidden.
         let owner: String = sqlx::query_scalar(
@@ -175,13 +203,12 @@ impl Instance {
                AND c.deleted_ms IS NULL",
         )
             .bind(i64::from(uid)).bind(session.as_str()).bind(run.as_str())
-            .fetch_optional(&mut *tx).await?.ok_or(StoreError::ProviderTransition)?;
+            .fetch_optional(&mut *conn).await?.ok_or(StoreError::ProviderTransition)?;
         let rows:Vec<(i64,String,Option<i64>,String,i64)>=sqlx::query_as("SELECT seq,metric,value,observation,recorded_ms FROM provider_usage_receipt WHERE owner_id=? AND run_id=? AND seq>? ORDER BY seq LIMIT ?")
-            .bind(&owner).bind(run.as_str()).bind(int(after)?).bind(i64::from(limit)+1).fetch_all(&mut *tx).await?;
+            .bind(&owner).bind(run.as_str()).bind(int(after)?).bind(i64::from(limit)+1).fetch_all(&mut *conn).await?;
         let mut records=Vec::new();let mut prior=after;
         for (seq,m,v,o,at) in rows {let seq=uint(seq)?;if prior.checked_add(1)!=Some(seq) {return Err(StoreError::Integrity);}prior=seq;
             records.push(UsageRecord{sequence:seq,metric:UsageMetric::parse(&m)?,observation:TokenObservation::parse(&o,v)?,recorded_ms:uint(at)?});}
         let next=if records.len()>limit as usize {let _=records.pop();Some(records.last().ok_or(StoreError::Integrity)?.sequence)}else{None};
-        tx.commit().await?;Ok(UsagePage{records,next})
-    }
+        Ok(UsagePage{records,next})
 }

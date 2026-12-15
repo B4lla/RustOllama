@@ -1,7 +1,8 @@
 //! Offline recovery of saved provider bindings. Never reconnects or grants access.
 use crate::cas_metadata::valid_id;
 use crate::scheduled_jobs::{int, uint};
-use crate::{Instance, ProviderAccountKey, ProviderBinding, ProviderKind, Result, StoreError};
+use crate::{Instance, ProviderAccountKey, ProviderBinding, ProviderKind, Result, StoreError, UsagePage};
+use crate::provider_metadata::list_provider_usage_on;
 use ai_domain::{RunId, SessionId};
 use sqlx::SqliteConnection;
 
@@ -144,33 +145,22 @@ impl Instance {
         now: u64,
     ) -> Result<Option<SavedProviderTurn>> {
         let mut tx = self.pool.begin().await?;
-        let row: Option<(String, String, i64, Option<i64>)> = sqlx::query_as(
-            "SELECT t.session_id,t.turn_ref,t.created_ms,t.capability_revision FROM local_owner l
-             JOIN provider_turn_binding t USING(owner_id)
-             JOIN run_session r ON r.owner_id=t.owner_id AND r.run_id=t.run_id
-                 AND r.session_id=t.session_id
-             WHERE l.singleton=1 AND l.linux_uid=?1 AND t.run_id=?2",
-        )
-        .bind(i64::from(uid))
-        .bind(run.as_str())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let result = if let Some((id, turn_ref, created, capability)) = row {
-            let session_id = SessionId::parse(&id).map_err(|_| StoreError::Integrity)?;
-            let session = inspect_on(&mut tx, uid, &session_id, now)
-                .await?
-                .ok_or(StoreError::Integrity)?;
-            let created_ms = uint(created)?;
-            if !valid_id(&turn_ref) || created_ms < session.binding.created_ms || capability.is_some_and(|r| r <= 0) {
-                return Err(StoreError::Integrity);
-            }
-            Some(SavedProviderTurn {
-                run: run.clone(),
-                session,
-                turn_ref,
-                created_ms,
-                capability_revision: capability.map(uint).transpose()?,
-            })
+        let result = inspect_turn_on(&mut tx, uid, run, now).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// The binding and receipt page are read from one SQLite snapshot.
+    /// No remote request, resume or authentication of provider evidence.
+    pub async fn inspect_provider_run_usage(
+        &self, uid: u32, run: &RunId, now: u64, after: u64, limit: u32,
+    ) -> Result<Option<(SavedProviderTurn, UsagePage)>> {
+        if !(1..=64).contains(&limit) { return Err(StoreError::ProviderTransition); }
+        let _ = int(after)?;
+        let mut tx = self.pool.begin().await?;
+        let result = if let Some(turn) = inspect_turn_on(&mut tx, uid, run, now).await? {
+            let page = list_provider_usage_on(&mut tx, uid, &turn.session.session, run, after, limit).await?;
+            Some((turn, page))
         } else {
             None
         };
@@ -240,3 +230,38 @@ fn session_page(rows: Vec<SnapshotRow>, limit: u32) -> Result<SavedProviderSessi
     };
     Ok(SavedProviderSessionPage { records, next })
 }
+
+async fn inspect_turn_on(conn: &mut SqliteConnection, uid: u32, run: &RunId, now: u64) -> Result<Option<SavedProviderTurn>> {
+        let row: Option<(String, String, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT t.session_id,t.turn_ref,t.created_ms,t.capability_revision FROM local_owner l
+             JOIN provider_turn_binding t USING(owner_id)
+             JOIN run_session r ON r.owner_id=t.owner_id AND r.run_id=t.run_id
+                 AND r.session_id=t.session_id
+             WHERE l.singleton=1 AND l.linux_uid=?1 AND t.run_id=?2",
+        )
+        .bind(i64::from(uid))
+        .bind(run.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let result = if let Some((id, turn_ref, created, capability)) = row {
+            let session_id = SessionId::parse(&id).map_err(|_| StoreError::Integrity)?;
+            let session = inspect_on(&mut *conn, uid, &session_id, now)
+                .await?
+                .ok_or(StoreError::Integrity)?;
+            let created_ms = uint(created)?;
+            if !valid_id(&turn_ref) || created_ms < session.binding.created_ms || capability.is_some_and(|r| r <= 0) {
+                return Err(StoreError::Integrity);
+            }
+            Some(SavedProviderTurn {
+                run: run.clone(),
+                session,
+                turn_ref,
+                created_ms,
+                capability_revision: capability.map(uint).transpose()?,
+            })
+        } else {
+            None
+        };
+        Ok(result)
+}
+

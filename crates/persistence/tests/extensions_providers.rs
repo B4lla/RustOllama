@@ -123,6 +123,13 @@ async fn usage_unknown_is_not_zero_and_exact_session() -> TestResult {
     assert!(db.append_provider_usage(UID,&s,&r,0,&d,110).await.is_err());
     assert!(db.append_provider_usage(UID,&SessionId::parse("other")?,&r,1,&d,110).await.is_err());
     assert_eq!(db.append_provider_usage(UID,&s,&r,1,&d,110).await?,2);
+    assert_eq!(db.append_provider_usage(UID,&s,&r,1,&d,110).await?,2);
+    assert!(db.append_provider_usage(UID,&s,&r,1,&d,111).await.is_err());
+    let mut different=d.clone();
+    different.evidence_ref="different".into();
+    assert!(db.append_provider_usage(UID,&s,&r,1,&different,110).await.is_err());
+    let original=UsageDraft{metric:UsageMetric::Input,observation:TokenObservation::Unknown,evidence_ref:"evidence".into()};
+    assert_eq!(db.append_provider_usage(UID,&s,&r,0,&original,109).await?,1);
     let first=db.list_provider_usage(UID,&s,&r,0,1).await?;
     assert_eq!(first.records[0].observation,TokenObservation::Unknown);
     assert_eq!(db.list_provider_usage(UID,&s,&r,first.next.ok_or(StoreError::Integrity)?,1).await?.records[0].observation,TokenObservation::Measured(0));
@@ -130,6 +137,12 @@ async fn usage_unknown_is_not_zero_and_exact_session() -> TestResult {
     db.close_session(UID,&s,112).await?;
     let historical=db.list_provider_usage(UID,&s,&r,0,10).await?;
     assert_eq!(historical.records.len(),2);
+    let (turn, page)=db.inspect_provider_run_usage(UID,&r,113,0,1).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(turn.capability_revision,Some(1));
+    assert_eq!(turn.session.state,ProviderSessionState::SessionClosed);
+    assert_eq!(page.records.len(),1);
+    assert_eq!(page.next,Some(1));
+    assert!(db.inspect_provider_run_usage(UID+1,&r,113,0,1).await?.is_none());
     assert_eq!(historical.records[0].observation,TokenObservation::Unknown);
     assert_eq!(historical.records[1].observation,TokenObservation::Measured(0));
     assert!(db.list_provider_usage(UID+1,&s,&r,0,10).await.is_err());

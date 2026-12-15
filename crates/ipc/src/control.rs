@@ -62,6 +62,7 @@ pub struct ProviderRunUsage {
     #[prost(uint64, tag = "4")] pub after_sequence: u64,
     #[prost(message, repeated, tag = "5")] pub observations: Vec<ProviderUsageObservation>,
     #[prost(uint64, optional, tag = "6")] pub next: Option<u64>,
+    #[prost(uint64, optional, tag = "7")] pub capability_revision: Option<u64>,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Reply {
@@ -144,7 +145,8 @@ pub fn validate_reply(op: Operation, reply: &Reply) -> Result<(), ControlError> 
             if !matches!(data.provider.as_str(), "codex" | "claude" | "local" | "other")
                 || !matches!(data.session_state.as_str(), "saved" | "session_closed" | "account_revoked"
                     | "capability_expired" | "capability_changed" | "not_yet_observed" | "unavailable")
-                || data.observations.len() > 16 || data.after_sequence > i64::MAX as u64 {
+                || data.observations.len() > 16 || data.after_sequence > i64::MAX as u64
+                || data.capability_revision.is_some_and(|r| r == 0 || r > i64::MAX as u64) {
                 return Err(ControlError::Invalid);
             }
             let mut last = data.after_sequence;

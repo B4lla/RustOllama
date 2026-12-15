@@ -132,11 +132,15 @@ fn provider_usage_is_negotiated_and_validates_observations() -> Result<(), Contr
         after_sequence: 2, observations: vec![ProviderUsageObservation {
             sequence: 3, metric: "input_tokens".into(), observation: "measured".into(),
             value: Some(0), recorded_ms: 100,
-        }], next: None,
+        }], next: None, capability_revision: Some(2),
     }), ..Default::default() };
     assert!(control::validate_reply(Operation::ProviderRunUsage, &reply).is_ok());
     let decoded = Reply::decode(reply.encode_to_vec().as_slice()).map_err(|_| ControlError::Invalid)?;
     assert_eq!(decoded, reply);
+    reply.provider_usage.as_mut().ok_or(ControlError::Invalid)?.capability_revision = Some(0);
+    assert!(control::validate_reply(Operation::ProviderRunUsage, &reply).is_err());
+    reply.provider_usage.as_mut().ok_or(ControlError::Invalid)?.capability_revision = None;
+    assert!(control::validate_reply(Operation::ProviderRunUsage, &reply).is_ok());
     reply.provider_usage.as_mut().ok_or(ControlError::Invalid)?.observations[0].value = None;
     assert!(control::validate_reply(Operation::ProviderRunUsage, &reply).is_err());
     reply.provider_usage.as_mut().ok_or(ControlError::Invalid)?.observations[0].observation = "unknown".into();

@@ -44,8 +44,7 @@ async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> R
         }
         Operation::ProviderRunUsage => {
             if let (Ok(run), Ok(now)) = (ai_domain::RunId::parse(&request.run_id), super::now_ms()) {
-                if let Ok(Some(record)) = db.inspect_provider_turn(uid, &run, now).await {
-                    if let Ok(page) = db.list_provider_usage(uid, &record.session.session, &run, request.after_sequence, 16).await {
+                if let Ok(Some((record, page))) = db.inspect_provider_run_usage(uid, &run, now, request.after_sequence, 16).await {
                         let observations = page.records.into_iter().map(|row| {
                             let (observation, value) = match row.observation {
                                 TokenObservation::Unknown => ("unknown", None),
@@ -61,8 +60,8 @@ async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> R
                             provider: record.session.provider.as_str().into(),
                             session_state: record.session.state.as_str().into(),
                             after_sequence: request.after_sequence, observations, next: page.next,
+                            capability_revision: record.capability_revision,
                         });
-                    }
                 }
             }
         }
@@ -190,7 +189,8 @@ pub async fn provider_usage(dir: &Path, run: &ai_domain::RunId, after: u64) -> R
     if reply.code != ResultCode::Ok as i32 { return Err(ControlError::Unavailable.into()); }
     let data = reply.provider_usage.ok_or(ControlError::Invalid)?;
     if data.after_sequence != after { return Err(ControlError::Invalid.into()); }
-    println!("session={} provider={} session_state={} metadata_only=true", data.session_id, data.provider, data.session_state);
+    println!("session={} provider={} session_state={} capability_revision={} metadata_only=true", data.session_id, data.provider, data.session_state,
+        data.capability_revision.map_or_else(|| "unknown".into(), |r| r.to_string()));
     for row in data.observations {
         println!("sequence={} metric={} observation={} value={} recorded_ms={}", row.sequence, row.metric,
             row.observation, row.value.map_or_else(|| "none".into(), |n| n.to_string()), row.recorded_ms);
@@ -347,6 +347,7 @@ mod tests {
             assert_eq!(data.session_id, "session");
             assert_eq!(data.provider, "claude");
             assert_eq!(data.session_state, "account_revoked");
+            assert_eq!(data.capability_revision, Some(1));
             if after == 0 {
                 assert_eq!(data.observations.len(), 16);
                 assert_eq!(data.observations[0].value, None);

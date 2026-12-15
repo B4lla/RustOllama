@@ -18,3 +18,5 @@ Optional `OWNER_SUMMARY=3` uses the peer UID authenticated by the Linux socket a
 ## F01 optional provider usage diagnostic
 
 `PROVIDER_RUN_USAGE=5` is negotiated independently. The authenticated local UID selects the owner; the request contains only a local run ID and an optional usage sequence cursor. The daemon resolves the saved session and returns at most 16 observations, provider kind and local session state; no account, vault, external thread, turn or evidence references. A deleted conversation, wrong UID or unknown run is unavailable. Unknown observations have no value; measured zero is explicitly present. No login, resume, writes or quota information. Windows and production IPC/UI remain separate.
+
+The v45 extension adds optional `capability_revision` (tag 7) to the usage reply. It describes the historical turn, not the current session or login authority. Absent means unknown or an older server. Session state, revision and receipt page are obtained from one read transaction; exact original receipt retries do not duplicate observations.
