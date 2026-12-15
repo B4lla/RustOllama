@@ -542,9 +542,48 @@ impl ProductCredentials {
         if let Err(e)=self.codex_gate(&key).await{runtime.fence_supervision();return Err(e);}
         Ok(())
     }
+    /// Stage a new maintenance proposal owned by the trusted product
+    /// caller. No canonical run exists until the local operator approves.
+    pub async fn offer_codex_maintenance<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,maintenance:ai_domain::RunId,
+        correlation:ai_domain::CorrelationId,
+    )->Result<(),crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_provider::Error as RuntimeError;
+        let key=run.segment().thread.binding().selection().account.clone();
+        let db=self.instance_handle();
+        self.codex_gate(&key).await?;
+        let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|RuntimeError::Binding)?;
+        runtime.enter_deferred_maintenance(&db,maintenance,correlation,run,decoder,nonce,
+            ||SystemClock.now_ms().unwrap_or(u64::MAX)).await?;
+        if let Err(e)=self.codex_gate(&key).await{runtime.fence_supervision();return Err(e);}
+        Ok(())
+    }
+    /// Discard an unadmitted offer after withdrawal or expiry, retaining
+    /// the exact previous native owner and canonical conversation.
+    pub async fn discard_codex_maintenance<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,
+    )->Result<(),crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        let key=run.segment().thread.binding().selection().account.clone();
+        let db=self.instance_handle();
+        self.codex_gate(&key).await?;
+        runtime.discard_deferred_maintenance(&db,run,decoder,
+            ||SystemClock.now_ms().unwrap_or(u64::MAX)).await?;
+        if let Err(e)=self.codex_gate(&key).await{runtime.fence_supervision();return Err(e);}
+        Ok(())
+    }
     /// Drive the maintenance proposal and publish a distinct canonical
-    /// receipt. Caller retains the physical authority and fresh reviews;
-    /// neither a GUI click nor this driver creates a maintenance run.
+    /// receipt. Only independent local approval can admit a deferred run;
+    /// the caller retains physical authority and fresh reviews.
     #[allow(clippy::too_many_arguments)]
     pub async fn drive_codex_maintenance<A,S>(
         &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
