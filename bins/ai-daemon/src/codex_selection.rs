@@ -168,6 +168,17 @@ async fn verify_target<B: OsStore>(
         .revalidate(&review.snapshot, negotiated, now)
         .map_err(|_| Error::Review)?;
     journal.review_idle_selection(store, now, review)?;
+    crate::canonical_auth::review_codex_epoch(db, journal, store, review, key, now)
+        .await.map_err(|_| Error::Review)?;
+    let checked = clock();
+    if checked < now { return Err(Error::Review); }
+    crate::canonical_auth::check_native_broker(broker, &selection.account, checked)
+        .await.map_err(|_| Error::Review)?;
+    let final_now = clock();
+    if final_now < checked { return Err(Error::Review); }
+    journal.review_idle_selection(store, final_now, review)?;
+    target.thread.binding().revalidate(&review.snapshot, negotiated, final_now)
+        .map_err(|_| Error::Review)?;
     Ok(())
 }
 
@@ -204,7 +215,11 @@ pub async fn select_new<B: OsStore>(
     {
         return Err(Error::Review);
     }
+    let checked = clock();
+    crate::canonical_auth::check_native_broker(broker, &review.snapshot.key, checked)
+        .await.map_err(|_| Error::Review)?;
     let now = clock();
+    if now < checked { return Err(Error::Review); }
     journal.review_idle_selection(store, now, review)?;
     target
         .thread
@@ -311,8 +326,11 @@ pub async fn switch<B: OsStore>(
     {
         return Err(Error::Review);
     }
+    let checked = clock();
+    crate::canonical_auth::check_native_broker(broker, &review.target.snapshot.key, checked)
+        .await.map_err(|_| Error::Review)?;
     let now = clock();
-    if now >= h.expires_ms || !no_workers(pool, &a.account) {
+    if now < checked || now >= h.expires_ms || !no_workers(pool, &a.account) {
         return Err(Error::Review);
     }
     // The existing journal transaction also verifies generation, source

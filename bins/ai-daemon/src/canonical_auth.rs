@@ -214,6 +214,102 @@ async fn match_codex(
     .await?
     .ok_or(Error::Mismatch)
 }
+/// Local metadata only. ReadyProfile does not assert live login, quota,
+/// entitlement or permission to launch. F01 remains the account catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexAccountState {
+    ReadyProfile, Held, Revoked, LoggedOut, Removed, Unavailable, ReconciliationRequired,
+}
+#[derive(Debug, serde::Serialize)]
+pub struct CodexAccountView {
+    pub account: String,
+    pub epoch: u64,
+    pub generation: Option<u64>,
+    pub state: CodexAccountState,
+    pub observed_ms: u64,
+}
+fn catalog_state(saved_revoked: bool, broker_revoked: bool, available: bool,
+    profile: Option<&View>, proof_matches: bool) -> CodexAccountState {
+    use CodexAccountState::*;
+    if saved_revoked != broker_revoked || !proof_matches { return ReconciliationRequired; }
+    let Some(p) = profile else { return ReconciliationRequired; };
+    match (saved_revoked, p.status, p.held) {
+        (true, Status::Revoked | Status::LoggingOut, _) => Revoked,
+        (true, Status::LoggedOut, false) => LoggedOut,
+        (true, Status::Removed, false) => Removed,
+        (false, Status::Ready, false) if available => ReadyProfile,
+        (false, Status::Ready, false) => Unavailable,
+        (false, Status::InUse | Status::Parked, true) => Held,
+        _ => ReconciliationRequired,
+    }
+}
+/// Correlate the existing F01, F18 and published native journal, with no
+/// mutation or independent account registry.
+pub async fn inspect_codex_account<B: ai_provider_gateway::credential_vault::OsStore>(
+    db: &Instance,
+    broker: &mut ai_provider_gateway::credential_broker::host::Service<B>,
+    journal: &Journal,
+    store: &mut impl AnchorStore,
+    epoch: &ProviderAccountKey,
+    mut clock: impl FnMut() -> std::result::Result<u64, ai_provider_gateway::credential_broker::host::Error>,
+) -> Result<CodexAccountView> {
+    let uid = ai_ipc::linux::local_uid().map_err(|_| Error::Mismatch)?;
+    let owner = db.local_owner_id(uid).await?.ok_or(Error::Mismatch)?;
+    let saved = db.provider_account(uid, epoch).await?.ok_or(Error::Mismatch)?;
+    if epoch.epoch != 1 || saved.provider != ProviderKind::Codex
+        || saved.billing != ai_persistence::BillingKind::Subscription
+        || !db.is_latest_provider_epoch(uid, epoch).await? {
+        return Err(Error::Mismatch);
+    }
+    let key = AccountKey {
+        owner,
+        provider: ai_provider_gateway::ProviderId::parse("codex").map_err(|_| Error::Mismatch)?,
+        account: ai_provider_gateway::AccountId::parse(&epoch.id).map_err(|_| Error::Mismatch)?,
+    };
+    let before = clock().map_err(Error::Broker)?;
+    journal.require_published(store)?;
+    let profile = journal.view(&key)?;
+    let mut proof_matches = false;
+    if let Some(p) = &profile {
+        // Original enrollment proof is generation one; tombstones retain
+        // the original identity. Do not invent later enrollment epochs.
+        match match_codex(db, uid, &key, epoch, p, 1).await {
+            Ok(row) => { proof_matches = row == saved; }
+            Err(Error::Mismatch) => {}
+            Err(error) => return Err(error),
+        }
+        if saved.revoked_ms.is_none() && proof_matches {
+            let receipt = journal.published_registration_receipt(store, &key)?;
+            let registry = crate::native_registration::Registry::open(db).await;
+            proof_matches = p.generation == 1
+                && receipt.as_ref().zip(registry.as_ref().ok())
+                    .is_some_and(|(receipt, registry)| registry.verify_catalog_view(&key, receipt, p).is_ok());
+        }
+    }
+    let observed = clock().map_err(Error::Broker)?;
+    if observed < before { return Err(Error::Mismatch); }
+    let inventory = broker.account_inventory(observed, &key, 0).await.map_err(Error::Broker)?;
+    if inventory.account != key
+        || db.provider_account(uid, epoch).await?.as_ref() != Some(&saved)
+        || !db.is_latest_provider_epoch(uid, epoch).await? {
+        return Err(Error::Mismatch);
+    }
+    journal.require_published(store)?;
+    if journal.view(&key)? != profile { return Err(Error::Mismatch); }
+    let now = clock().map_err(Error::Broker)?;
+    if now < observed || saved.bound_ms > now || saved.revoked_ms.is_some_and(|at| at > now) {
+        return Err(Error::Mismatch);
+    }
+    Ok(CodexAccountView {
+        account: epoch.id.clone(), epoch: epoch.epoch,
+        generation: profile.as_ref().map(|p| p.generation),
+        state: catalog_state(saved.revoked_ms.is_some(), inventory.revoked,
+            inventory.available && !broker.dispatch_held(), profile.as_ref(), proof_matches),
+        observed_ms: observed,
+    })
+}
+
 /// Verify the exact selected native generation against the latest live F01
 /// epoch. Historical, replaced or non-subscription records cannot be used.
 pub async fn review_codex_epoch(
@@ -625,14 +721,16 @@ pub async fn logout_codex_with_broker<B: ai_provider_gateway::credential_vault::
     mut clock: impl FnMut() -> u64,
 ) -> Result<EvidenceId> {
     let now = clock();
-    let inventory = broker
-        .account_inventory(now, &prepared.review().account, 0)
-        .await
-        .map_err(Error::Broker)?;
-    if !inventory.revoked || broker.dispatch_held() {
+    let key = prepared.review().account.clone();
+    let inventory = broker.account_inventory(now, &key, 0).await.map_err(Error::Broker)?;
+    if inventory.account != key || !inventory.revoked || broker.dispatch_held() {
         return Err(Error::Mismatch);
     }
-    logout_codex(
+    let checked = clock();
+    if checked < now || checked >= prepared.review().expires_ms {
+        return Err(Error::Mismatch);
+    }
+    let evidence = logout_codex(
         db,
         journal,
         store,
@@ -643,9 +741,21 @@ pub async fn logout_codex_with_broker<B: ai_provider_gateway::credential_vault::
         host,
         group,
         timeout_ms,
-        clock,
+        &mut clock,
     )
-    .await
+    .await?;
+    let after = clock();
+    if after < checked { return Err(Error::Mismatch); }
+    let inventory = broker.account_inventory(after, &key, 0).await.map_err(Error::Broker)?;
+    journal.require_published(store)?;
+    let view = journal.view(&key)?.ok_or(Error::Mismatch)?;
+    if inventory.account != key || !inventory.revoked || broker.dispatch_held()
+        || view.status != Status::LoggedOut || view.held
+        || original_generation.checked_add(2) != Some(view.generation)
+    {
+        return Err(Error::Mismatch);
+    }
+    Ok(evidence)
 }
 /// Claude login is human-driven in its isolated native profile. The existing
 /// Authority must independently verify official login and no extra charge.

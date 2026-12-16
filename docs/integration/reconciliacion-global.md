@@ -89,4 +89,13 @@ Actualizar este inventario al terminar cada bloque y enlazar los detalles existe
 - Regresión escrita del límite temporal; no ejecutada. La incertidumbre de cancelación física, suspensiones que fallen, autoridad de despliegue y recuperación de extremo a extremo siguen pendientes. No se afirma que la publicación esté atómica entre F01 y F18.
 - Pendiente R1.4: reconciliar catálogo y selección de cuentas; comparar revocación/logout con #32/#11, evitando duplicar canonical_auth y el supervisor. Revisar también consumidores de Windows y bloqueo de admisión tras publicación incierta.
 
-Siguiente incremento: R1.4. R1 sigue abierto; ninguna PR original cerrada ni rama fusionada.
+## R1.4 / R1.5 — inventario de cuenta, selección y logout
+
+- Comparado codex_selection.rs #30/#32: blob idéntico 47660167cd309d048faa9fc54772c06c9cda4ab4. El núcleo ya contiene selección inicial y cambio explícito anclados (product_credentials/codex_runtime.rs); no se importa otra implementación.
+- Recuperada la proyección de estado de codex_accounts de #32 en canonical_auth, vinculada a inspect_codex_account_anchored del producto: F01 epoch vigente, prueba nativa de identidad, journal publicado, recibo y F18 exacto. ReadyProfile es metadato local, nunca login/entitlement ni autorización; los desacuerdos se distinguen de Unavailable y de los tombstones. El inventario IPC existente sigue siendo metadata, no se etiqueta como login; queda pendiente conectar vista enriquecida a consumidor de producto y UI.
+- Selección y cambio de cuenta revalidan el proof F01 nativo y el broker antes de modificar Book/journal, además de los controles existentes de sesión, revisión y worker. No cambia la selección automática ni se transfiere contexto.
+- Revocación: se conserva canonical_auth::revoke_codex_with_broker, que intenta ambas fences tras F01 y entrega stops registrados incluso ante errores. No se importa revoke_idle de #32 como flujo paralelo. Logout reutiliza el executor físico existente, con correlación de cuenta F18, plazo antes de efecto y readback posterior de tombstone, generación y broker. Suspensión/retirada física todavía depende del supervisor y host independiente; no se afirma logout comprobado en un proveedor real.
+- SHA256SUMS: regenerar entradas tocadas, incluida la anteriormente ausente de codex_selection.rs; no certificar el resto.
+- Pendiente: contrastar remanentes #11/#18, consumidor de catálogo y login sin workspace, compilar y validar contratos; no se han ejecutado validadores.
+
+Siguiente incremento: R1.6, reconciliar remanentes exclusivos de #11/#32/#18 y conectar el catálogo de producto sin introducir otro IPC o autoridad. R1 sigue abierto; ninguna PR original cerrada ni rama fusionada.

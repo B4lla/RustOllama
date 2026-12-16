@@ -308,6 +308,19 @@ impl<'a> Registry<'a> {
         }
         Ok(())
     }
+    /// Read-only metadata correlation; never authorizes a native launch.
+    pub(crate) fn verify_catalog_view(
+        &self, key: &AccountKey, staged: &EvidenceId, view: &View,
+    ) -> Result<()> {
+        let saved = self.read(key)?;
+        if saved.evidence()? != *staged
+            || view.profile != saved.profile || view.release != saved.release
+            || view.schema != saved.schema || view.policy != saved.policy
+            || view.identity != Some(saved.identity) {
+            return Err(process::Error::Review);
+        }
+        Ok(())
+    }
     /// Verify the activated journal view against the same durable receipt,
     /// including the schema not carried by SelectionReview.
     pub(crate) fn verify_activated_selection(
@@ -317,15 +330,9 @@ impl<'a> Registry<'a> {
         view: &View,
     ) -> Result<()> {
         self.validate_selection(r, staged)?;
-        let saved = self.read(&r.snapshot.key)?;
+        self.verify_catalog_view(&r.snapshot.key, staged, view)?;
         if view.status != ai_provider_gateway::codex::profile_journal::Status::Ready
-            || view.held
-            || view.generation != r.generation
-            || view.profile != saved.profile
-            || view.release != saved.release
-            || view.schema != saved.schema
-            || view.policy != saved.policy
-            || view.identity != Some(saved.identity)
+            || view.held || view.generation != r.generation
         {
             return Err(process::Error::Review);
         }

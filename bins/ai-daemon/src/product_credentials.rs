@@ -488,6 +488,29 @@ impl ProductCredentials {
         }
     }
 
+    /// Read one current F01 account with the retained product journal
+    /// and broker. Do not conflate this with metadata-only IPC inventory.
+    pub async fn inspect_codex_account_anchored(
+        &mut self,
+        journal: &mut ProductCodexJournal,
+        epoch: &ProviderAccountKey,
+    ) -> Result<crate::canonical_auth::CodexAccountView, crate::canonical_auth::Error> {
+        use crate::canonical_auth::{self, Error as AuthError};
+        self.check_codex_anchored(journal).await?;
+        let (instance, broker) = self.management_parts().map_err(|_| AuthError::Mismatch)?;
+        broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker)?;
+        let result = canonical_auth::inspect_codex_account(
+            instance.as_ref(), broker, &journal.journal, &mut journal.anchor,
+            epoch, || SystemClock.now_ms(),
+        ).await;
+        let maintained = broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker);
+        let checked = self.check_codex_anchored(journal).await;
+        match (result, maintained, checked) {
+            (Ok(view), Ok(()), Ok(())) => Ok(view),
+            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error),
+        }
+    }
+
     pub async fn review_codex_selection_anchored<V: crate::native_registration::SelectionSource>(
         &mut self,
         journal: &mut ProductCodexJournal,
