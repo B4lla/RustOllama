@@ -78,3 +78,11 @@ pub fn verify_product_store(principal: &principal::Principal, root: &std::path::
     acl::check_store(principal, &checked)?;
     principal.recheck()
 }
+
+/// Read-only canonical product store check; no foreground launcher feature.
+#[cfg(feature="claude-windows-acl-lab")]
+pub fn canonical_product_store(principal:&principal::Principal,root:&std::path::Path)->Result<std::path::PathBuf,Error>{
+    let root=canonical(root,false)?;
+    verify_product_store(principal,&root)?;
+    Ok(root)
+}

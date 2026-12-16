@@ -203,7 +203,7 @@ fn manager()->Result<ConnectorManager,Failure>{
     ConnectorManager::new(scope,epoch).map_err(|_|Failure::Invalid)
 }
 enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview),Browser(crate::browser_review::Snapshot),
-    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]
     Database(ai_persistence::OfflineSnapshot),
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     Auth(ai_ipc::provider_auth::Reply),
@@ -220,7 +220,7 @@ pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
 pub(crate) struct View{
     config:Option<Config>,planning:Option<PlanningConfig>,browser:Option<crate::browser_review::Config>,
-    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]
     db:Option<crate::db_review::Config>,
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     auth:Option<PathBuf>,
@@ -236,7 +236,7 @@ impl View{
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
     pub(crate) fn configure_planning(&mut self,c:PlanningConfig){self.planning=Some(c);}
     pub(crate) fn configure_browser(&mut self,c:crate::browser_review::Config){self.browser=Some(c);}
-    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]
     pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub(crate) fn configure_auth(&mut self,dir:PathBuf){self.auth=Some(dir);}
@@ -281,9 +281,9 @@ impl View{
     }
     fn database_panel(&self,p:Panel)->bool{
         if self.auth_panel(p)||self.credentials_panel(p){return false;}
-        #[cfg(all(target_os="linux",feature="offline-db"))]
+        #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]
         { self.db.is_some() && crate::db_review::supports(p) }
-        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        #[cfg(not(all(any(target_os="linux",windows),feature="offline-db")))]
         { let _=p;false }
     }
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
@@ -293,7 +293,7 @@ impl View{
         Panel::Providers if self.auth.is_some()=>self.auth.as_ref(),
         #[cfg(all(target_os="linux",feature="offline-db"))]
         Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),
-        #[cfg(all(target_os="linux",feature="offline-db"))]
+        #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]
         Panel::Providers if self.db.is_some()=>Some(self.db.as_ref()?.path()),
         Panel::Browser=>Some(self.browser.as_ref()?.path()),
         Panel::Context=>self.planning.as_ref()?.context.as_ref(),Panel::Agents=>self.planning.as_ref()?.agents.as_ref(),
@@ -310,9 +310,9 @@ impl View{
     fn provider_count(&self)->usize{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result{return page.accounts.len();}
-        #[cfg(all(target_os="linux",feature="offline-db"))]
-        if let Some((Panel::Providers,Ok(Review::Database(ai_persistence::OfflineSnapshot::Providers{accounts,..}))))=&self.result{
-            return accounts.records.len();
+        #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]
+        if let Some((Panel::Providers,Ok(Review::Database(snapshot))))=&self.result{
+            return crate::db_review::provider_count(snapshot);
         }
         0
     }
@@ -382,14 +382,14 @@ impl View{
         if self.auth_panel(p){return self.auth_send(crate::provider_auth_view::status());}
         let path=self.path(p)?.clone();self.result=None;self.provider_selected=None;
         let browser_review=if p==Panel::Browser{self.browser.clone()}else{None};
-        #[cfg(all(target_os="linux",feature="offline-db"))]
+        #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]
         let db_request=self.db.as_ref().and_then(|c|c.request(p));
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
             let result=(||{
                 if let Some(config)=browser_review{return config.run(&flag).map(Review::Browser);}
-                #[cfg(all(target_os="linux",feature="offline-db"))]
+                #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]
                 if let Some(request)=db_request{return crate::db_review::run(&path,request,&flag).map(Review::Database);}
                 let limit=match p{Panel::Studio=>MAX_MANIFEST,Panel::Providers=>MAX_PROVIDER,
                     Panel::Context|Panel::Agents=>crate::planning_review::MAX_BYTES,_=>return Err(Failure::Invalid)};
@@ -555,7 +555,7 @@ impl View{
                 rows.push(tr(l,"Confirm registers only this exact metadata snapshot. A newer version discards prior connection metadata.",
                     "Confirmar registra solo esta captura exacta de metadatos. Una versión nueva descarta metadatos de conexión previos.").into());
             }
-            #[cfg(all(target_os="linux",feature="offline-db"))]
+            #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]
             Ok(Review::Database(r))=>{
                 rows.extend(crate::db_review::lines(r,l));
                 if p==Panel::Providers{rows.extend(crate::db_review::selected_provider_lines(r,self.provider_selected,l));}

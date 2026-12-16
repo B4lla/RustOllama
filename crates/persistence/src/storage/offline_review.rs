@@ -130,12 +130,11 @@ pub async fn review_existing(dir: &Path, request: OfflineRequest) -> Result<Offl
 /// Read-only Windows metadata path; exclusive existing product lease.
 #[cfg(all(windows,feature="credential-windows"))]
 pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSnapshot>{
-    use ai_provider_gateway::claude::manual::native::catalog::windows::{foreground,principal::Principal,verify_product_store};
+    use ai_provider_gateway::claude::manual::native::catalog::windows::{principal::Principal,verify_product_store};
     if !matches!(request,OfflineRequest::Providers)||!dir.is_absolute(){return Err(StoreError::UnsafePath);}
-    foreground::check_product_store(dir).map_err(|_|StoreError::UnsafePath)?;
-    let dir=std::fs::canonicalize(dir)?;
     let principal=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
-    verify_product_store(&principal,&dir).map_err(|_|StoreError::UnsafePath)?;
+    // The ACL gate checks path shape and ancestors before canonicalization.
+    let dir=ai_provider_gateway::claude::manual::native::catalog::windows::canonical_product_store(&principal,dir).map_err(|_|StoreError::UnsafePath)?;
     let lease=lease_with_create(&dir,false)?;
     if !validate_db_files(&dir)?{return Err(StoreError::MissingDatabase);}
     verify_product_store(&principal,&dir).map_err(|_|StoreError::UnsafePath)?;

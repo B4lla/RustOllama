@@ -36,6 +36,10 @@ ai-ipc = { path = "../../../crates/ipc", optional = true }
 ai-persistence = { path = "../../../crates/persistence", optional = true }
 tokio = { version = "=1.44.2", features = ["rt", "net", "time"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+ai-persistence = { path = "../../../crates/persistence", optional = true, features = ["credential-windows"] }
+tokio = { version = "=1.44.2", features = ["rt", "net", "time"], optional = true }
+
 [dev-dependencies]
 tempfile = "=3.19.1"
 

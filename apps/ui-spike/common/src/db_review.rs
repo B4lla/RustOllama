@@ -1,4 +1,4 @@
-//! Explicit Linux offline database observation. No writes or IPC.
+//! Explicit offline database observation. No logical writes or IPC.
 use crate::{Locale,Panel,catalog_capture::{self,Failure}};
 use ai_domain::{ConversationId,WorkspaceId};
 use ai_persistence::{OfflineRequest,OfflineSnapshot,PreferenceScope,ResolvedPreference,Setting,Theme,Language,StoreError};
@@ -8,14 +8,22 @@ pub(crate) struct Config{directory:PathBuf,workspace:WorkspaceId,chat:Conversati
 impl Config{
     pub(crate) fn path(&self)->&PathBuf{&self.directory}
     pub(crate) fn request(&self,p:Panel)->Option<OfflineRequest>{match p{
+        #[cfg(target_os="linux")]
         Panel::Chat=>Some(OfflineRequest::Chat{chat:self.chat.clone(),after:self.after}),
+        #[cfg(target_os="linux")]
         Panel::Library=>Some(OfflineRequest::Library{workspace:self.workspace.clone()}),
         Panel::Providers=>Some(OfflineRequest::Providers),
+        #[cfg(target_os="linux")]
         Panel::Settings=>Some(OfflineRequest::Preferences{scope:PreferenceScope::Workspace(self.workspace.clone())}),
         _=>None
     }}
 }
-pub(crate) fn supports(p:Panel)->bool{matches!(p,Panel::Chat|Panel::Library|Panel::Settings|Panel::Providers)}
+pub(crate) fn supports(p:Panel)->bool{
+    #[cfg(target_os="linux")]
+    {matches!(p,Panel::Chat|Panel::Library|Panel::Settings|Panel::Providers)}
+    #[cfg(windows)]
+    {p==Panel::Providers}
+}
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--offline-db").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
@@ -144,6 +152,20 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
             rows.push(tr(l,"First page only; no credential reads, live login, usage refresh, reconnect or provider turn.",
                 "Solo primera página; sin lectura de credenciales, inicio de sesión, actualización de uso, reconexión ni turnos de proveedor.").into());
         }
+        #[cfg(windows)]
+        OfflineSnapshot::WindowsProviders{accounts,selections,observed_ms}=>{
+            rows.push(tr(l,"Windows · saved Claude accounts (not authenticated)","Windows · cuentas Claude guardadas (sin autenticar)").into());
+            for a in &accounts.records{
+                let state=if a.revoked_ms.is_some(){tr(l,"Revoked","Revocada")}else{tr(l,"Registered","Registrada")};
+                rows.push(format!("{} · {} · epoch {} · {state}",a.key.id,a.provider.as_str(),a.key.epoch));
+            }
+            if accounts.next.is_some(){rows.push(tr(l,"More account records exist","Existen más registros de cuentas").into());}
+            rows.push(format!("{}: {}",tr(l,"Saved account selections by session","Selecciones de cuenta guardadas por sesión"),selections.records.len()));
+            for s in &selections.records{rows.push(selection_line(s,l));}
+            if selections.next.is_some(){rows.push(tr(l,"More selections exist","Existen más selecciones").into());}
+            rows.push(format!("{}: {observed_ms} ms",tr(l,"Local observation time","Hora local de observación")));
+            rows.push(tr(l,"Selection is metadata. Broker state, native login, usage and runtime are not verified.","La selección es un metadato. Estado del broker, login nativo, consumo y ejecución sin verificar.").into());
+        }
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));
             rows.push(format!("{}: {}",tr(l,"Theme","Tema"),preference(theme,l)));
@@ -156,7 +178,7 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
         "Daemon detenido. SQL de solo lectura; SQLite puede gestionar auxiliares. Sin IPC de producto.").into());
     rows
 }
-#[cfg(test)]
+#[cfg(all(test,target_os="linux"))]
 mod tests{
     use super::*;
     #[test]fn explicit_passive_config_and_cursor()->io::Result<()>{
@@ -210,6 +232,19 @@ mod tests{
 /// Inspect only the exact epoch in the currently loaded snapshot. Selecting a
 /// row does not grant login, reconnect, removal, or a provider turn.
 pub(crate) fn selected_provider_lines(snapshot:&OfflineSnapshot,selected:Option<usize>,l:Locale)->Vec<String>{
+    #[cfg(windows)]
+    if let OfflineSnapshot::WindowsProviders{accounts,selections,..}=snapshot{
+        let Some(a)=selected.and_then(|i|accounts.records.get(i))else{
+            return if accounts.records.is_empty(){vec![]}else{vec![tr(l,"Use Next to inspect an account; no account selected.","Usa Siguiente para consultar una cuenta; ninguna seleccionada.").into()]};
+        };
+        let mut rows=vec![format!("{}: {} / {}",tr(l,"Inspected account (read only)","Cuenta consultada (solo lectura)"),a.key.id,a.key.epoch)];
+        let matching:Vec<_>=selections.records.iter().filter(|s|s.account.as_ref()==Some(&a.key)).collect();
+        rows.push(format!("{}: {}",tr(l,"Matching saved selections on this page","Selecciones guardadas coincidentes en esta página"),matching.len()));
+        rows.extend(matching.into_iter().map(|s|selection_line(s,l)));
+        if selections.next.is_some(){rows.push(tr(l,"Additional selections may exist.","Puede haber más selecciones.").into());}
+        rows.push(tr(l,"Inspection does not select or activate an account.","La consulta no selecciona ni activa una cuenta.").into());
+        return rows;
+    }
     let OfflineSnapshot::Providers{accounts,sessions,more_sessions,..}=snapshot else{return Vec::new();};
     let Some(i)=selected else{
         return if accounts.records.is_empty(){vec![]}else{vec![tr(l,"Use Next to inspect an account; no account selected.","Usa Siguiente para consultar una cuenta; ninguna seleccionada.").into()]};
@@ -224,4 +259,27 @@ pub(crate) fn selected_provider_lines(snapshot:&OfflineSnapshot,selected:Option<
     for s in matching{rows.push(format!("{} · r{} · {:?}",s.session.as_str(),s.capability_revision,s.state));}
     if *more_sessions{rows.push(tr(l,"Additional sessions may exist on other pages.","Puede haber más sesiones en otras páginas.").into());}
     rows.push(tr(l,"Inspection only; no native action dispatched.","Solo consulta; no se ha enviado ninguna acción nativa.").into());rows
+}
+
+pub(crate) fn provider_count(snapshot:&OfflineSnapshot)->usize{
+    match snapshot{
+        OfflineSnapshot::Providers{accounts,..}=>accounts.records.len(),
+        #[cfg(windows)]
+        OfflineSnapshot::WindowsProviders{accounts,..}=>accounts.records.len(),
+        _=>0,
+    }
+}
+#[cfg(windows)]
+fn selection_line(s:&ai_persistence::ProviderSelection,l:Locale)->String{
+    use ai_persistence::SelectionState::*;
+    let status=match s.state{
+        Cleared=>tr(l,"Cleared","Deseleccionada"),
+        Selected=>tr(l,"Saved selection","Selección guardada"),
+        AccountRevoked=>tr(l,"Account revoked","Cuenta revocada"),
+        SessionUnavailable=>tr(l,"Session unavailable","Sesión no disponible"),
+        ProviderBound=>tr(l,"Provider session bound","Sesión del proveedor vinculada"),
+        NotYetObserved=>tr(l,"Not yet observed","Aún sin observar"),
+    };
+    let account=s.account.as_ref().map_or_else(||"—".into(),|a|format!("{} / {}",a.id,a.epoch));
+    format!("{} · {} · r{} · {status}",s.session.as_str(),account,s.revision)
 }
