@@ -308,6 +308,29 @@ impl<'a> Registry<'a> {
         }
         Ok(())
     }
+    /// Verify the activated journal view against the same durable receipt,
+    /// including the schema not carried by SelectionReview.
+    pub(crate) fn verify_activated_selection(
+        &self,
+        r: &SelectionReview,
+        staged: &EvidenceId,
+        view: &View,
+    ) -> Result<()> {
+        self.validate_selection(r, staged)?;
+        let saved = self.read(&r.snapshot.key)?;
+        if view.status != ai_provider_gateway::codex::profile_journal::Status::Ready
+            || view.held
+            || view.generation != r.generation
+            || view.profile != saved.profile
+            || view.release != saved.release
+            || view.schema != saved.schema
+            || view.policy != saved.policy
+            || view.identity != Some(saved.identity)
+        {
+            return Err(process::Error::Review);
+        }
+        Ok(())
+    }
     /// Verify current selection against the durable native registration,
     /// its published journal anchor and the exact latest F01 account epoch.
     /// No grant, launch, account change or implicit renewal is produced.

@@ -72,4 +72,13 @@ Actualizar este inventario al terminar cada bloque y enlazar los detalles existe
 |---|---|---|
 | R0/R1.1 | Inventario completo de #30/#31/#32 y recuperación del contrato de onboarding | Preparado para integración en el núcleo; sin merge de ramas completas ni ejecución de validadores |
 
-Siguiente incremento: comparar registro F01/F18 de #32 con #30, recuperar las piezas que faltan conservando la autoridad y el launcher ya presentes; luego conectar llamadas al finish_async. No marcar R1 completo hasta tener consumidor y contrato reconciliados.
+## R1.2 — conexión del registro asíncrono al producto
+
+- Fuente #32: canonical_onboarding, provider_auth_intents, codex_accounts (stage) y native_registration. #30 contiene una evolución diferente de Registry/RegistryHost, revisión de cuentas, recuperación, lanzamiento y StopRegistry; se conservan esas autoridades.
+- Login y Endpoint comparten finish_native_async/execute_async; entradas síncronas anteriores son adaptadores. El launcher productivo usa el callback asíncrono: verifica propietario/scope F01, ausencia de epoch 1, broker F18 exacto, estado físico y plazo antes y después de registrar. Conserva doble readback del recibo durable y revisión independiente, sin importar otro módulo de cuentas que replique estas responsabilidades.
+- El endpoint consume la intención una sola vez y acota el timeout restante. La publicación productiva verifica vista Ready, identidad, generación, perfil, release, política y schema del recibo persistido antes de escribir en F01. Un fallo/cancelación de la escritura mantiene Reconcile y no expone un epoch como publicado.
+- No se cambia el journal ni el esquema; no se habilita login automático ni se afirma autenticación física. Las operaciones de FS síncronas conservan los límites originales; timeout cooperativo no equivale a cancelación física.
+- Detectado hash previo desactualizado en provider_auth_launcher.rs; contenido confirmado con lectura directa del blob. Recalcular exclusivamente entradas de archivos modificados; no certificar el manifiesto completo.
+- Pendiente R1.3: revisar gates F18/identidad alrededor de publicación F01 (post-write y recuperación), contrastar catálogo/revocación/logout de codex_accounts con canonical_auth y conectar consumidores exclusivos sin duplicar; reconciliar restantes divergencias #11/#32. Build, pruebas y aceptación no ejecutados.
+
+Siguiente incremento: R1.3, publicación y reconciliación de cuentas, inventario/selección y recuperación. R1 sigue abierto.

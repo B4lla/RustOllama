@@ -287,15 +287,37 @@ impl<'a, H: Host, S: AnchorStore> Endpoint<'a, H, S> {
         intent: &Intent,
         authority: &mut impl Confirmation,
         timeout: u64,
-        mut clock: impl FnMut() -> u64,
+        clock: impl FnMut() -> u64,
         register: impl FnOnce(&Registration, u64) -> ResultEvidence,
         review: Option<&SelectionReview>,
+    ) -> Result<(), Error> {
+        self.execute_async(
+            intent, authority, timeout, clock,
+            async move |registration, now| { register(registration, now) },
+            review, false,
+        ).await
+    }
+    /// Same single-use intent and controller for the asynchronous product
+    /// registration callback. The trusted launcher selects registry publication.
+    pub(crate) async fn execute_async(
+        &mut self,
+        intent: &Intent,
+        authority: &mut impl Confirmation,
+        timeout: u64,
+        mut clock: impl FnMut() -> u64,
+        register: impl std::ops::AsyncFnOnce(&Registration, u64) -> ResultEvidence,
+        review: Option<&SelectionReview>,
+        require_registry: bool,
     ) -> Result<(), Error> {
         let allowed = self.allowed();
         let now = clock();
         self.queue.consume(intent, now, &allowed, authority)?;
         let after = clock();
         if after < now || after >= intent.expires_ms {
+            return Err(Error::Rejected);
+        }
+        let timeout = timeout.min(intent.expires_ms - after);
+        if timeout == 0 {
             return Err(Error::Rejected);
         }
         let result = match intent.step {
@@ -307,14 +329,17 @@ impl<'a, H: Host, S: AnchorStore> Endpoint<'a, H, S> {
             wire::Step::Cancel => self.login.cancel(timeout, &mut clock).await,
             wire::Step::FinishNative => {
                 self.login
-                    .finish_native(timeout, &mut clock, register)
+                    .finish_native_async(timeout, &mut clock, register)
                     .await
             }
-            wire::Step::PublishAccount => self
-                .login
-                .publish(review.ok_or(Error::Rejected)?, clock())
-                .await
-                .map(|_| ()),
+            wire::Step::PublishAccount => {
+                let review = review.ok_or(Error::Rejected)?;
+                if require_registry {
+                    self.login.publish_reviewed(review, &mut clock).await.map(|_| ())
+                } else {
+                    self.login.publish(review, clock()).await.map(|_| ())
+                }
+            }
             wire::Step::Abort => self.login.abort(timeout).await.map(|_| ()),
             wire::Step::Unknown => return Err(Error::Rejected),
         };

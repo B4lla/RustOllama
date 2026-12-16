@@ -551,20 +551,77 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
         let physical_ok = cleanup || check_local();
         approved &= physical_ok;
         let mut confirmation = Approved(approved.then_some(intent.clone()));
+        // One clock, sequential samples; no RefCell borrow across await.
+        let clock = std::cell::RefCell::new(clock);
+        let shared = &clock;
+        let db = self.db;
+        let account = self.endpoint.account_key().clone();
+        let scope = self.endpoint.scope().clone();
+        let deadline = intent.expires_ms();
+        let stage_broker = &mut *broker;
+        let local = &check_local;
         let result = self
             .endpoint
-            .execute(
+            .execute_async(
                 &intent,
                 &mut confirmation,
                 IO_MS,
-                &mut clock,
-                |r, now| {
-                    let actual = durable.as_ref().ok_or(process::Error::Review)?.stage(r, now)?;
-                    let reported = registry.stage(r, now)?;
-                    if reported != actual { return Err(process::Error::Review); }
+                || (shared.borrow_mut())(),
+                async move |r, now| {
+                    if r.receipt.account() != &account || now >= deadline || !local() {
+                        return Err(process::Error::Review);
+                    }
+                    let uid = crate::canonical_auth::scope(db, &account, &scope)
+                        .await.map_err(|_| process::Error::Review)?;
+                    let checked = (shared.borrow_mut())();
+                    if checked < now || checked >= deadline {
+                        return Err(process::Error::Review);
+                    }
+                    crate::canonical_auth::check_native_broker(stage_broker, &account, checked)
+                        .await.map_err(|_| process::Error::Review)?;
+                    let epoch = ProviderAccountKey { id: account.account.as_str().into(), epoch: 1 };
+                    if db.provider_account(uid, &epoch).await
+                        .map_err(|_| process::Error::Review)?.is_some()
+                    {
+                        return Err(process::Error::Review);
+                    }
+                    let at = (shared.borrow_mut())();
+                    if at < checked || at >= deadline || !local() {
+                        return Err(process::Error::Review);
+                    }
+                    let durable = durable.as_ref().ok_or(process::Error::Review)?;
+                    let actual = durable.stage(r, at)?;
+                    let reported = registry.stage(r, at)?;
+                    if reported != actual {
+                        return Err(process::Error::Review);
+                    }
+                    // Receipt staging is not activation: re-read F01/F18
+                    // before returning evidence to the native claim owner.
+                    let after = (shared.borrow_mut())();
+                    if after < at || after >= deadline || !local() {
+                        return Err(process::Error::Review);
+                    }
+                    if crate::canonical_auth::scope(db, &account, &scope)
+                        .await.map_err(|_| process::Error::Review)? != uid
+                        || db.provider_account(uid, &epoch).await
+                            .map_err(|_| process::Error::Review)?.is_some()
+                    {
+                        return Err(process::Error::Review);
+                    }
+                    let live = (shared.borrow_mut())();
+                    if live < after || live >= deadline {
+                        return Err(process::Error::Review);
+                    }
+                    crate::canonical_auth::check_native_broker(stage_broker, &account, live)
+                        .await.map_err(|_| process::Error::Review)?;
+                    let final_now = (shared.borrow_mut())();
+                    if final_now < live || final_now >= deadline || !local() {
+                        return Err(process::Error::Review);
+                    }
                     Ok(actual)
                 },
                 selection.as_ref(),
+                true,
             )
             .await;
         if !physical_ok {

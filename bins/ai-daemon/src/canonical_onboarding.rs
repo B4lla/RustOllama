@@ -150,7 +150,11 @@ impl<'a, H: Host, S: AnchorStore> Login<'a, H, S> {
         &self.scope
     }
     pub fn epoch(&self) -> Option<&ProviderAccountKey> {
-        self.epoch.as_ref()
+        if self.state == State::Published {
+            self.epoch.as_ref()
+        } else {
+            None
+        }
     }
     pub fn activated_receipt(&mut self, now: u64) -> Result<EvidenceId> {
         self.require(Step::PublishAccount)?;
@@ -240,14 +244,28 @@ impl<'a, H: Host, S: AnchorStore> Login<'a, H, S> {
         clock: impl FnMut() -> u64,
         register: impl FnOnce(&Registration, u64) -> std::result::Result<EvidenceId, process::Error>,
     ) -> Result<()> {
+        self.finish_native_async(timeout, clock, async move |registration, now| {
+            register(registration, now)
+        })
+        .await
+    }
+    /// Retain the native claim across asynchronous F01/F18 review.
+    pub(crate) async fn finish_native_async(
+        &mut self,
+        timeout: u64,
+        clock: impl FnMut() -> u64,
+        register: impl std::ops::AsyncFnOnce(&Registration, u64)
+            -> std::result::Result<EvidenceId, process::Error>,
+    ) -> Result<()> {
         self.require(Step::FinishNative)?;
         self.state = State::Reconcile;
-        self.native.finish(timeout, clock, register).await?;
+        self.native.finish_async(timeout, clock, register).await?;
         self.state = State::Activated;
         Ok(())
     }
     /// Explicit second publication with fresh independent subscription review.
-    /// On DB failure remain Activated; retry the same exact epoch only.
+    /// A failed or cancelled SQL publication is uncertain; recover explicitly,
+    /// never replay an account publication just because the reply was lost.
     pub async fn publish(
         &mut self,
         review: &SelectionReview,
@@ -258,10 +276,40 @@ impl<'a, H: Host, S: AnchorStore> Login<'a, H, S> {
             return Err(Error::State);
         }
         let view = self.native.activated_view(now)?;
+        self.state = State::Reconcile;
         let key = canonical_auth::register_codex_view(self.db, &view, review, 0, now).await?;
         self.epoch = Some(key.clone());
         self.state = State::Published;
         Ok(key)
+    }
+    /// Product publication independently matches the anchored registry
+    /// receipt and activated profile, including schema. The lab API remains.
+    pub(crate) async fn publish_reviewed(
+        &mut self,
+        review: &SelectionReview,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<ProviderAccountKey> {
+        self.require(Step::PublishAccount)?;
+        if review.snapshot.key != self.account || review.scope != self.scope {
+            return Err(Error::State);
+        }
+        let before = clock();
+        let registry = crate::native_registration::Registry::open(self.db).await?;
+        let now = clock();
+        if now < before || now >= review.expires_ms {
+            return Err(Error::State);
+        }
+        let receipt = self.native.activated_receipt(now)?;
+        let view = self.native.activated_view(now)?;
+        registry.verify_activated_selection(review, &receipt, &view)?;
+        drop(registry);
+        let at = clock();
+        if at < now || at >= review.expires_ms
+            || self.native.activated_receipt(at)? != receipt
+        {
+            return Err(Error::State);
+        }
+        self.publish(review, at).await
     }
     /// Abort is not logout or proof that the reservation was released.
     pub async fn abort(&mut self, timeout: u64) -> Result<onboarding::Exit> {
