@@ -291,6 +291,19 @@ fn authorize(
     }
     Ok(())
 }
+/// Metadata from the actual checked response peer and bounded body.
+/// Not a remote effects/cost receipt or an OS-level egress guarantee.
+struct CheckedResponse{raw:Vec<u8>,observation:Option<(Hash,u64)>}
+fn checked_response(post:&Post<'_>,peer:std::net::SocketAddr,id:Option<u64>,received:usize,raw:Vec<u8>)->CheckedResponse{
+    let observation=id.map(|id|{
+        let mut h=Sha256::new();h.update(b"rustollama.mcp.https.response.v1");
+        h.update(post.request.fingerprint);h.update(id.to_be_bytes());
+        field(&mut h,peer.to_string().as_bytes());
+        h.update((received as u64).to_be_bytes());h.update(digest(&raw));
+        (h.finalize().into(),received as u64)
+    });
+    CheckedResponse{raw,observation}
+}
 async fn send<C: Future<Output = ()>>(
     remote: &RemotePolicy,
     post: &Post<'_>,
@@ -299,7 +312,7 @@ async fn send<C: Future<Output = ()>>(
     expected_id: Option<u64>,
     call_profile:Option<(&str,Option<&str>)>,
     cancel: C,
-) -> Result<Vec<u8>, Error> {
+) -> Result<CheckedResponse, Error> {
     if digest(body) != post.body_hash
         || (post.kind != Kind::Token) != token.is_some()
         || (post.kind != Kind::Token) != expected_id.is_some()
@@ -416,7 +429,7 @@ async fn send<C: Future<Output = ()>>(
             }
             if let Some(decoder) = sse.as_mut() {
                 match decoder.feed(&chunk) {
-                    Ok(Some(response)) => return Ok(response),
+                    Ok(Some(response)) => return Ok(checked_response(post,peer,expected_id,received,response)),
                     Ok(None) => {}
                     Err(crate::mcp_sse::Error::Capacity) => return Err(Error::Capacity),
                     Err(crate::mcp_sse::Error::Unsupported) => return Err(Error::Unsupported),
@@ -429,7 +442,7 @@ async fn send<C: Future<Output = ()>>(
         if sse.is_some() {
             return Err(Error::Transport);
         }
-        Ok(bytes)
+        Ok(checked_response(post,peer,expected_id,received,bytes))
     };
     tokio::select! {biased; _=cancel=>Err(Error::Cancelled),r=exchange=>r}
 }
@@ -453,7 +466,7 @@ pub async fn exchange<C: Future<Output = ()>>(
     let raw = send(remote, &p, token.body().as_bytes(), None, None, None, cancel).await?;
     drop(p);
     let now = current().ok_or(Error::Denied)?;
-    token.accept(&raw, live, now, true).map_err(Error::OAuth)
+    token.accept(&raw.raw, live, now, true).map_err(Error::OAuth)
 }
 /// A successful network response is handed directly to the live discovery
 /// session. No caller-supplied "verified transport" bit on this path.
@@ -506,7 +519,8 @@ pub async fn fetch_tools<C: Future<Output = ()>>(
         session.abort_transport();
         return Err(e);
     }
-    match session.accept(page, &raw, live, now, true) {
+    let (observed,received)=raw.observation.ok_or(Error::Transport)?;
+    match session.accept_http(page, &raw.raw, live, now, observed,received) {
         Ok(done) => Ok(done),
         Err(e) => {
             session.abort_transport();
@@ -953,7 +967,7 @@ pub(crate) mod calls {
         let after=current().filter(|n|*n>=now).ok_or(E::Unknown)?;
         plan.check(manager,live,after).map_err(|_|E::Unknown)?;
         access(&plan,live,token,after).map_err(|_|E::Unknown)?;
-        match mcp_call::decode(&raw,plan.id(),plan.version()==mcp::VERSION){
+        match mcp_call::decode(&raw.raw,plan.id(),plan.version()==mcp::VERSION){
             Ok(output)=>Ok(output),
             Err(E::Remote)=>Err(E::Remote),
             Err(_)=>Err(E::Unknown),

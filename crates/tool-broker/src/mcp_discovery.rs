@@ -157,6 +157,7 @@ pub struct Session {
     seen: BTreeSet<String>,
     pages: usize,
     bytes: usize,
+    transport: Option<TransportObservation>,
     tools: BTreeMap<String, Tool>,
     finished: bool,
     failed: bool,
@@ -202,6 +203,7 @@ impl Session {
             seen: BTreeSet::new(),
             pages: 0,
             bytes: 0,
+            transport:None,
             tools: BTreeMap::new(),
             finished: false,
             failed: false,
@@ -286,6 +288,25 @@ impl Session {
             self.failed = true;
         }
         result
+    }
+    /// Only the checked HTTPS transport can attach this observation.
+    /// Mixing a declared/test page with actual HTTPS cannot mint a
+    /// complete transport chain.
+    #[cfg(feature="mcp-http-lab")]
+    pub(crate) fn accept_http(&mut self,page:Page,raw:&[u8],live:&Target,now:u64,
+        observed:Hash,received:u64)->Result<bool,Error>{
+        let prior=self.transport;
+        if observed==[0;32]||received==0||received>256*1024
+            ||prior.map_or(0,|p|p.pages)!=self.pages{
+            self.failed=true;return Err(Error::Transport);
+        }
+        let done=self.accept(page,raw,live,now,true)?;
+        let mut h=Sha256::new();h.update(b"rustollama.mcp.https.pages.v1");
+        h.update(prior.map_or([0;32],|p|p.digest));h.update(observed);
+        h.update((self.pages as u64).to_be_bytes());
+        let total=prior.map_or(0,|p|p.received_bytes).checked_add(received).ok_or(Error::Capacity)?;
+        self.transport=Some(TransportObservation{digest:h.finalize().into(),pages:self.pages,received_bytes:total});
+        Ok(done)
     }
     fn ingest(&mut self, id: u64, raw: &[u8], now: u64) -> Result<bool, Error> {
         let total = self.bytes.checked_add(raw.len()).ok_or(Error::Capacity)?;
@@ -413,8 +434,18 @@ impl Session {
             tools: self.tools,
             digest: h.finalize().into(),
             stateless:true,
+            transport:self.transport.filter(|p|p.pages==self.pages&&p.pages>0),
         })
     }
+}
+/// Opaque metadata for the complete actual HTTPS page sequence. This
+/// records checked transport, not independent proof of remote effects.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct TransportObservation{digest:Hash,pages:usize,received_bytes:u64}
+impl TransportObservation{
+    pub fn digest(&self)->Hash{self.digest}
+    pub fn pages(&self)->usize{self.pages}
+    pub fn received_bytes(&self)->u64{self.received_bytes}
 }
 pub struct Snapshot {
     target: Target,
@@ -423,6 +454,7 @@ pub struct Snapshot {
     tools: BTreeMap<String, Tool>,
     digest: Hash,
     stateless:bool,
+    transport:Option<TransportObservation>,
 }
 /// Explicit host-reviewed action, not server annotation. Only intersected
 /// upper grants are allowed. No automatic exposure, modes start Off.
@@ -441,9 +473,10 @@ impl Snapshot {
         self.check(live,now)?;
         if !self.stateless{return Err(Error::Unsupported);}
         Ok(Self{target:self.target.clone(),expires:self.expires,observed:self.observed,
-            tools:self.tools.clone(),digest:self.digest,stateless:true})
+            tools:self.tools.clone(),digest:self.digest,stateless:true,transport:self.transport})
     }
     pub fn is_stateless(&self)->bool{self.stateless}
+    pub fn transport_observation(&self)->Option<TransportObservation>{self.transport}
     pub fn digest(&self) -> Hash {
         self.digest
     }
@@ -631,5 +664,6 @@ pub(super) fn legacy_snapshot(
         tools,
         digest: h.finalize().into(),
         stateless:false,
+        transport:None,
     }
 }

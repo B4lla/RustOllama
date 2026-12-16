@@ -3,7 +3,7 @@
 //! original durable credential-use intent and stop registration.
 use super::{Host,Result,Error,clock,discover,matches_target};
 use crate::{Action,Policy,Request,connector_oauth::broker_record::{Record,Stage},
-    connectors::ConnectorManager,mcp_discovery::{Target,Snapshot},web_policy::RemotePolicy};
+    connectors::ConnectorManager,mcp_discovery::{Target,Snapshot,TransportObservation},web_policy::RemotePolicy};
 use sha2::{Digest,Sha256};
 use std::future::Future;
 type Hash=[u8;32];
@@ -73,7 +73,8 @@ impl DiscoveryStage{
         let now=clock(&mut fenced,deadline)?;
         if !snapshot.is_stateless()||snapshot.expires_ms()>deadline{return Err(Error::Stale);}
         let count=snapshot.candidates(&self.plan.target,now).map_err(Error::Mcp)?.len();
-        let receipt=Receipt{plan:self.plan.digest,snapshot:snapshot.digest(),count,expires:snapshot.expires_ms()};
+        let transport=snapshot.transport_observation().ok_or(Error::Denied)?;
+        let receipt=Receipt{plan:self.plan.digest,snapshot:snapshot.digest(),count,expires:snapshot.expires_ms(),transport};
         Ok(Discovered{snapshot,receipt})
     }
 }
@@ -98,11 +99,22 @@ impl<H:Host,S:FnMut()->bool> Host for Fence<'_,H,S>{
 /// Opaque evidence of the actual parsed discovery. Does not attest cost
 /// or remote side effects. F18 and F01 must independently settle.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Receipt{plan:Hash,snapshot:Hash,count:usize,expires:u64}
+pub struct Receipt{plan:Hash,snapshot:Hash,count:usize,expires:u64,transport:TransportObservation}
 impl Receipt{
     pub fn plan(&self)->Hash{self.plan}
     pub fn snapshot(&self)->Hash{self.snapshot}
     pub fn count(&self)->usize{self.count}
+    pub fn transport(&self)->TransportObservation{self.transport}
+    /// Bind F18's durable result to both the parsed catalog and the
+    /// checked physical HTTPS page sequence, with no raw response bytes.
+    pub fn audit_digest(&self)->Hash{
+        let mut h=Sha256::new();h.update(b"rustollama.mcp.discovery.audit.v1");
+        h.update(self.plan);h.update(self.snapshot);h.update(self.transport.digest());
+        h.update((self.transport.pages() as u64).to_be_bytes());
+        h.update(self.transport.received_bytes().to_be_bytes());
+        h.update((self.count as u64).to_be_bytes());h.update(self.expires.to_be_bytes());
+        h.finalize().into()
+    }
     pub fn expires_ms(&self)->u64{self.expires}
 }
 pub struct Discovered{snapshot:Snapshot,receipt:Receipt}

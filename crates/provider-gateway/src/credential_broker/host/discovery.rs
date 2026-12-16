@@ -124,13 +124,16 @@ impl<B:OsStore> Service<B>{
             ||!self.vault.current_for_completion(&d.access().credential,&grant,now)
             ||terminal.grant!=grant||terminal.operation!=op.digest()||&terminal.receipt!=receipt
             ||receipt.plan()!=op.plan().digest()||receipt.snapshot()==[0;32]||now>=receipt.expires_ms()
+            ||receipt.transport().digest()==[0;32]||receipt.transport().pages()==0
+            ||receipt.transport().received_bytes()==0
+            ||discovered.snapshot().transport_observation()!=Some(receipt.transport())
             ||!terminal.effects_resolved||!terminal.zero_additional_cost||!terminal.redaction_verified{
             let _=self.broker.interrupt(now,&grant);return Err(Error::Recovery);
         }
-        // Audit records the bounded 32-byte snapshot digest, never the
-        // raw network bytes or schema content. No token usage asserted.
+        // Audit binds the exact parsed snapshot and checked HTTPS page
+        // chain, never raw network bytes or schema content. No token usage asserted.
         let metadata=ResultMetadata{grant,outcome:Outcome::Completed,evidence:terminal.evidence,
-            result_sha256:receipt.snapshot(),result_bytes:32,tokens:None,
+            result_sha256:receipt.audit_digest(),result_bytes:32,tokens:None,
             zero_additional_cost:true,redaction_verified:true,effects_resolved:true};
         let Operation::Connector(c)=op.operation() else{return Err(Error::Recovery);};
         let McpArm{stop,ticket,control,..}=arm;
