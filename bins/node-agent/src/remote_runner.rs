@@ -11,6 +11,7 @@ use ai_agent_core::{
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};
 use ai_workspace::sync;
+pub use ai_workspace::sync::{Mirror, Release};
 use std::{collections::BTreeSet, fs, io, path::{Path, PathBuf}};
 
 pub type Hash = [u8; 32];
@@ -678,6 +679,19 @@ impl Runner {
         a.live = live.clone();
         Ok(())
     }
+    /// Retain the exact independently observed physical handle even when
+    /// readiness, lease checks or effective-model checks subsequently fail.
+    /// This is trusted host input, not a launch or a readiness transition.
+    pub fn observe_process(&mut self, start: &Start, process: Hash) -> Result<(), Error> {
+        let a = self.active.as_mut().ok_or(Error::State)?;
+        if a.start != *start || a.process.is_some_and(|known| known != process) {
+            return Err(Error::Stale);
+        }
+        if !valid(process) { return Err(Error::Evidence); }
+        a.process = Some(process);
+        Ok(())
+    }
+
     pub fn ready(
         &mut self,
         now: u64,
@@ -697,6 +711,7 @@ impl Runner {
         if !r.process_and_isolation_verified
             || !valid(r.process)
             || !valid(r.evidence)
+            || a.process.is_some_and(|known| known != r.process)
             || !a.evidence.insert(r.evidence)
         {
             self.stop_active(true)?;

@@ -26,6 +26,7 @@ claude-windows-atomic-lab = ["claude-windows-observation", "dep:windows-spawn"]
 connector-mcp = []
 connector-mcp-oauth = ["connector-mcp", "ai-tool-broker/mcp-broker-custody"]
 connector-https = ["dep:reqwest"]
+windows-process-tree = []
 windows-credential-store = ["dep:keyring-core", "dep:windows-native-keyring-store"]
 linux-credential-store = ["dep:dbus-secret-service"]
 

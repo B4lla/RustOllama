@@ -3,13 +3,27 @@
 //! A logical admission precedes physical effects; uncertainty retains holds.
 use ai_agent_core::tools::ToolKind;
 use ai_domain::{RunId, RunState, SessionId};
-use ai_node_agent::remote_runner::{Backend, Job, Phase, ResultRecord, Runner, Start};
+use ai_node_agent::{control::Coordinator, remote_runner::{Backend, Cleanup, Job, Live, Mirror, Phase,
+    Ready, Release, ResultRecord, Runner, Start}};
 use ai_persistence::{AgentStop, CasPhysicalLimits, DelegatedResultDraft, DelegationAttemptKey, DelegationFence, Instance, RemoteAgentBinding,
     SnapshotDraft, StoreError, TransferDraft};
 use sha2::{Digest, Sha256};
 
 mod custody;
+mod physical;
 pub use custody::{CustodySlot, RecoveryObservation};
+pub use physical::{CleanupReview, DispatchRef, DispatchReview, LocalTreeCustody, ProcessObservation};
+
+/// Only produced by the bound host's finish path, after the original
+/// runner has consumed its custody and independently reviewed cleanup.
+#[must_use]
+pub struct Finished {
+    report: ResultRecord,
+    checkpoint: [u8; 32],
+}
+impl Finished {
+    pub fn report(&self) -> &ResultRecord { &self.report }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -142,7 +156,7 @@ impl BoundAttempt {
             // Create the recoverable path reference before the F01 intent.
             // If either write is uncertain, keep both holds and the marker.
             let checkpoint = custody.prepare(db, uid, session, parent, key, &snapshot,
-                review.authenticated_spki, protocol_binding(start, &review)?, path)?;
+                review.authenticated_spki, protocol_binding(start, &review)?, j.reservation, path)?;
             let locator = checkpoint.locator()?;
             let binding = RemoteAgentBinding {
                 snapshot, transfer, authenticated_spki: review.authenticated_spki,
@@ -170,6 +184,16 @@ impl BoundAttempt {
     pub async fn check_before_effect(
         &self, db: &Instance, runner: &mut Runner, f01_clock: impl FnOnce() -> u64,
     ) -> Result<(u64, u64), Error> {
+        if self.checkpoint.check_running().is_err()
+            || runner.status().is_none_or(|status| status.start != self.start || status.phase != Phase::Running) {
+            return Err(Error::Binding);
+        }
+        self.check_lease(db, runner, f01_clock).await
+    }
+
+    async fn check_lease(
+        &self, db: &Instance, runner: &mut Runner, f01_clock: impl FnOnce() -> u64,
+    ) -> Result<(u64, u64), Error> {
         let status = runner.status().ok_or(Error::Binding)?;
         if status.start != self.start || !matches!(status.phase, Phase::Starting | Phase::Running) {
             return Err(Error::Binding);
@@ -186,6 +210,89 @@ impl BoundAttempt {
         Ok(result?)
     }
 
+    /// Record a one-shot launch intent before the driver can dispatch.
+    /// The caller must fence the physical supervisor and reservation first;
+    /// no repeat launch is authorized after this durable write, even on error.
+    pub async fn begin_dispatch(
+        &mut self, db: &Instance, runner: &mut Runner, review: DispatchReview,
+        f01_clock: impl Fn() -> u64,
+    ) -> Result<DispatchRef, Error> {
+        let result = async {
+            if runner.status().is_none_or(|s| s.start != self.start || s.phase != Phase::Starting) {
+                return Err(Error::Binding);
+            }
+            self.check_lease(db, runner, &f01_clock).await?;
+            let dispatch = review.bind(self.binding.protocol_binding, self.start.job.reservation)?;
+            self.checkpoint = self.custody.record_dispatch(db, self.uid, &self.checkpoint, dispatch)?;
+            // Revalidate after the durable write; an expired/revoked lease
+            // leaves the marker for reconciliation but returns no permit.
+            self.check_lease(db, runner, &f01_clock).await?;
+            Ok(dispatch)
+        }.await;
+        if result.is_err() && runner.status().is_some_and(|s| s.start == self.start) {
+            runner.lost(&self.start).map_err(|_| Error::Uncertain)?;
+        }
+        result
+    }
+
+    /// Persist the concrete process identity before readiness or any model
+    /// effects. A bad effective backend or stale lease cannot erase it.
+    pub async fn record_ready(
+        &mut self, db: &Instance, runner: &mut Runner, coordinator: &mut Coordinator,
+        mirror: &mut Mirror, dispatch: DispatchRef, ready: Ready, live: &Live,
+        runner_now: u64, f01_clock: impl FnOnce() -> u64,
+    ) -> Result<(), Error> {
+        let result = async {
+            if ready.start != self.start || !ready.process_and_isolation_verified
+                || ready.evidence == [0; 32] || ready.process == [0; 32] {
+                return Err(Error::Binding);
+            }
+            self.checkpoint = self.custody.record_process(db, self.uid, &self.checkpoint,
+                dispatch, ProcessObservation::Observed(ready.process), true)?;
+            runner.observe_process(&self.start, ready.process)?;
+            self.check_lease(db, runner, f01_clock).await?;
+            runner.ready(runner_now, coordinator, mirror, ready, live)?;
+            Ok(())
+        }.await;
+        if result.is_err() && runner.status().is_some_and(|s| s.start == self.start) {
+            runner.lost(&self.start).map_err(|_| Error::Uncertain)?;
+        }
+        result
+    }
+
+    /// Join the physical review and the original runner finish. The mirror
+    /// release must still be verified by the runner. The review is trusted
+    /// host input; independent OS/authenticated verification is external.
+    pub fn finish(
+        &mut self, db: &Instance, runner: &mut Runner, coordinator: &mut Coordinator,
+        mirror: &mut Mirror, review: CleanupReview, pin_release: Release, runner_now: u64,
+    ) -> Result<Finished, Error> {
+        let result = (|| {
+            if runner.status().is_none_or(|s| s.start != self.start) {
+                return Err(Error::Binding);
+            }
+            let evidence = self.checkpoint.review_cleanup(&review)?;
+            self.checkpoint = self.custody.record_process(db, self.uid, &self.checkpoint,
+                review.dispatch, review.process, false)?;
+            let process = match review.process {
+                ProcessObservation::Observed(id) => {
+                    runner.observe_process(&self.start, id)?;
+                    Some(id)
+                }
+                ProcessObservation::NeverLaunched => None,
+            };
+            let report = runner.finish(runner_now, coordinator, mirror, Cleanup {
+                start: self.start.clone(), process, evidence, pin_release,
+                tree_absent: true, reservation_released: true, effects_resolved: true,
+            })?;
+            Ok(Finished { report, checkpoint: self.binding.protocol_binding })
+        })();
+        if result.is_err() && runner.status().is_some_and(|s| s.start == self.start) {
+            runner.lost(&self.start).map_err(|_| Error::Uncertain)?;
+        }
+        result
+    }
+
     /// Persist the cancellation intent before asking the physical runner
     /// to stop. A failed write is not a reason to keep a worker running.
     pub async fn request_cancel(&self, db: &mut Instance, now: u64) -> Result<(), Error> {
@@ -197,10 +304,11 @@ impl BoundAttempt {
     /// and physical reservation, not the F01 logical holds. An uncertain
     /// SQL commit is reconciled, never automatically retried as a new job.
     pub async fn persist_finished(
-        &self, db: &mut Instance, runner: &Runner, report: &ResultRecord,
+        &self, db: &mut Instance, runner: &Runner, finished: &Finished,
         artifact_id: &str, now: u64, limits: CasPhysicalLimits,
     ) -> Result<Option<[u8; 32]>, Error> {
-        if report.start != self.start || runner.status().is_some()
+        let report = finished.report();
+        if finished.checkpoint != self.binding.protocol_binding || report.start != self.start || runner.status().is_some()
             || report.cleanup_evidence == [0; 32] {
             return Err(Error::Binding);
         }

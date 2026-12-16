@@ -1,7 +1,8 @@
-//! Private, create-only recovery metadata for one prepared runner slot.
+//! Private recovery metadata for one prepared runner slot.
+//! Create-only admission, then monotonic updates of physical identities.
 //! F01 is the only lifecycle ledger. This file is never a launch token,
 //! a process receipt, nor permission to delete a directory.
-use super::Error;
+use super::{Error, physical::{CleanupReview, DispatchRef, ProcessObservation}};
 use crate::agent_catalog::{publish, read_private, verify_handle};
 use ai_domain::{RunId, SessionId};
 use ai_persistence::{AgentStop, DelegationAttemptKey, Instance, RemoteAgentRecoveryRef,
@@ -46,10 +47,18 @@ pub(super) struct Record {
     root_identity: Identity,
     leaf_name: String,
     leaf_identity: Identity,
+    // v1 is historical: no launch boundary available. Never infer no
+    // process from missing fields. v2 records intent before dispatch.
+    #[serde(default)]
+    reservation_binding: Option<[u8; 32]>,
+    #[serde(default)]
+    dispatch: Option<DispatchRef>,
+    #[serde(default)]
+    process: Option<ProcessObservation>,
 }
 impl Record {
     pub(super) fn locator(&self) -> Result<RemoteAgentRecoveryRef, Error> {
-        if self.version != 1 || self.spki == [0; 32] || self.start_digest == [0; 32]
+        if !matches!(self.version, 1 | 2) || self.spki == [0; 32] || self.start_digest == [0; 32]
             || !self.leaf_name.starts_with("revision-") || self.leaf_name.len() > 255
             || !self.leaf_name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             || !matches!(Path::new(&self.leaf_name).components().next(), Some(Component::Normal(_)))
@@ -73,10 +82,53 @@ impl Record {
         for id in [self.database, self.root_identity, self.leaf_identity] {
             h.update(id.device.to_be_bytes()); h.update(id.inode.to_be_bytes());
         }
+        // Keep the historical v1 binding byte-for-byte; v2 additionally
+        // anchors the immutable reservation mapping, not mutable observations.
+        match (self.version, self.reservation_binding) {
+            (1, None) if self.dispatch.is_none() && self.process.is_none() => {}
+            (2, Some(reservation)) if reservation != [0; 32] => {
+                h.update(b"rustollama/f19b/custody-reservation/v2\0");
+                h.update(reservation);
+            }
+            _ => return Err(Error::Binding),
+        }
+        let protocol_binding: [u8; 32] = h.finalize().into();
+        if let Some(dispatch) = self.dispatch {
+            if !dispatch.valid() || dispatch.checkpoint != protocol_binding
+                || Some(dispatch.reservation_binding) != self.reservation_binding {
+                return Err(Error::Binding);
+            }
+        } else if self.process.is_some() {
+            return Err(Error::Binding);
+        }
+        if self.process.is_some_and(|p| !p.valid()) { return Err(Error::Binding); }
         Ok(RemoteAgentRecoveryRef {
             task: self.task.clone(), attempt: self.attempt.clone(), lease_id: self.lease.clone(),
-            snapshot_id: self.snapshot.clone(), authenticated_spki: self.spki, protocol_binding: h.finalize().into(),
+            snapshot_id: self.snapshot.clone(), authenticated_spki: self.spki, protocol_binding,
         })
+    }
+    fn check_dispatch(&self, dispatch: DispatchRef) -> Result<(), Error> {
+        if self.version != 2 || !dispatch.valid()
+            || dispatch.checkpoint != self.locator()?.protocol_binding
+            || Some(dispatch.reservation_binding) != self.reservation_binding
+            || self.dispatch.is_some_and(|known| known != dispatch) {
+            return Err(Error::Binding);
+        }
+        Ok(())
+    }
+    pub(super) fn check_running(&self) -> Result<(), Error> {
+        if self.dispatch.is_none() || !matches!(self.process, Some(ProcessObservation::Observed(_))) {
+            return Err(Error::Binding);
+        }
+        Ok(())
+    }
+    pub(super) fn review_cleanup(&self, review: &CleanupReview) -> Result<[u8; 32], Error> {
+        self.check_dispatch(review.dispatch)?;
+        if self.process.is_some_and(|known| known != review.process)
+            || (self.dispatch.is_none() && review.process != ProcessObservation::NeverLaunched) {
+            return Err(Error::Binding);
+        }
+        review.digest()
     }
     fn session(&self) -> Result<SessionId, Error> {
         SessionId::parse(&self.session).map_err(|_| Error::Binding)
@@ -104,6 +156,12 @@ pub struct RecoveryObservation {
     /// Absent is filesystem absence only, never process-tree cessation.
     pub path_absent: bool,
     pub status: RemoteAgentRecoveryStatus,
+    /// Legacy v1 cannot establish a dispatch boundary, even if the path
+    /// is absent. Only historical DB settlement can be acknowledged.
+    pub legacy_unknown: bool,
+    pub reservation_binding: Option<[u8; 32]>,
+    pub dispatch: Option<DispatchRef>,
+    pub process: Option<ProcessObservation>,
 }
 impl CustodySlot {
     pub fn open(directory: &Path, scratch: &Path) -> Result<Self, Error> {
@@ -163,18 +221,19 @@ impl CustodySlot {
     pub(super) fn prepare(
         &self, db: &Instance, uid: u32, session: &SessionId, parent: &RunId,
         key: &DelegationAttemptKey, snapshot: &SnapshotDraft, spki: [u8; 32],
-        start_digest: [u8; 32], path: &Path,
+        start_digest: [u8; 32], reservation_binding: [u8; 32], path: &Path,
     ) -> Result<Record, Error> {
         if self.read()?.is_some() || path.parent() != Some(self.scratch.as_path()) {
             return Err(Error::Binding);
         }
         let row = Record {
-            version: 1, uid, session: session.as_str().into(), parent: parent.as_str().into(),
+            version: 2, uid, session: session.as_str().into(), parent: parent.as_str().into(),
             task: key.task.clone(), attempt: key.attempt.clone(), lease: key.lease.id.clone(),
             snapshot: snapshot.id.clone(), spki, start_digest,
             database: identity(db.instance_directory())?, scratch: self.scratch.clone(),
             root_identity: self.scratch_identity, leaf_name: path.file_name().and_then(|s| s.to_str())
                 .ok_or(Error::Binding)?.into(), leaf_identity: identity(path)?,
+            reservation_binding: Some(reservation_binding), dispatch: None, process: None,
         };
         let _ = row.locator()?;
         let bytes = serde_json::to_vec(&row).map_err(|_| Error::Binding)?;
@@ -186,6 +245,45 @@ impl CustodySlot {
             return Err(Error::Uncertain);
         }
         Ok(row)
+    }
+    /// Replace only our locked private metadata; immutable locator remains
+    /// identical. Never derive permission to launch from a recovered row.
+    fn replace(&self, db: &Instance, uid: u32, previous: &Record, next: &Record) -> Result<(), Error> {
+        if self.read()?.as_ref() != Some(previous) || next.locator()? != previous.locator()? {
+            return Err(Error::Binding);
+        }
+        self.checked_path(db, uid, previous)?;
+        let bytes = serde_json::to_vec(next).map_err(|_| Error::Binding)?;
+        if bytes.len() > MAX_BYTES { return Err(Error::Binding); }
+        publish(&self.directory, &self.directory.join(FILE), self.uid, &bytes, false)?;
+        if self.read()?.as_ref() != Some(next) { return Err(Error::Uncertain); }
+        Ok(())
+    }
+    pub(super) fn record_dispatch(&self, db: &Instance, uid: u32, row: &Record,
+        dispatch: DispatchRef) -> Result<Record, Error> {
+        self.require_present(db, uid, row)?;
+        row.check_dispatch(dispatch)?;
+        if row.dispatch.is_some() || row.process.is_some() { return Err(Error::Binding); }
+        let mut next = row.clone();
+        next.dispatch = Some(dispatch);
+        self.replace(db, uid, row, &next)?;
+        Ok(next)
+    }
+    pub(super) fn record_process(&self, db: &Instance, uid: u32, row: &Record,
+        dispatch: DispatchRef, process: ProcessObservation, require_present: bool) -> Result<Record, Error> {
+        if require_present { self.require_present(db, uid, row)?; }
+        else if self.read()?.as_ref() != Some(row) { return Err(Error::Binding); }
+        row.check_dispatch(dispatch)?;
+        if !process.valid() || row.process.is_some_and(|known| known != process)
+            || (row.dispatch.is_none() && (require_present || process != ProcessObservation::NeverLaunched)) {
+            return Err(Error::Binding);
+        }
+        let mut next = row.clone();
+        next.dispatch = Some(dispatch);
+        next.process = Some(process);
+        if &next != row { self.replace(db, uid, row, &next)?; }
+        else { self.checked_path(db, uid, row)?; }
+        Ok(next)
     }
     pub(super) fn require_present(&self, db: &Instance, uid: u32, expected: &Record) -> Result<(), Error> {
         if self.read()?.as_ref() != Some(expected) || self.checked_path(db, uid, expected)?.1 {
@@ -227,16 +325,20 @@ impl CustodySlot {
         let status = db.inspect_remote_agent_recovery(uid, &row.session()?, &row.parent()?,
             &row.locator()?, now).await?;
         Ok(Some(RecoveryObservation { session: row.session()?, parent: row.parent()?,
-            locator: row.locator()?, snapshot_path, path_absent, status }))
+            locator: row.locator()?, snapshot_path, path_absent, status,
+            legacy_unknown: row.version == 1, reservation_binding: row.reservation_binding,
+            dispatch: row.dispatch, process: row.process }))
     }
     /// Operator/physical supervisor must independently prove process-tree
     /// absence and physical release for exactly this checkpoint. This method
     /// never removes a tree or guesses that a missing directory means stopped.
     pub async fn reconcile_stopped(
-        &self, db: &mut Instance, uid: u32, stop: AgentStop, physical: [u8; 32], now: u64,
+        &self, db: &mut Instance, uid: u32, stop: AgentStop, review: CleanupReview, now: u64,
     ) -> Result<RemoteAgentRecoveryStatus, Error> {
         let row = self.read()?.ok_or(Error::Binding)?;
         self.require_absent(db, uid, &row)?;
+        let physical = row.review_cleanup(&review)?;
+        let row = self.record_process(db, uid, &row, review.dispatch, review.process, false)?;
         let outcome = db.reconcile_remote_agent_recovery_stop(uid, &row.session()?, &row.parent()?,
             &row.locator()?, stop, physical, now).await?;
         // DB operation is idempotent only for exact settlement evidence.
@@ -295,13 +397,38 @@ mod tests {
             bytes: 10, acquired_ms: 10, expires_ms: 20 };
         let session = SessionId::parse("session").map_err(|_| Error::Binding)?;
         let parent = RunId::parse("parent").map_err(|_| Error::Binding)?;
-        let record = slot.prepare(&db, 42, &session, &parent, &key, &snapshot, [5;32], [6;32], &leaf)?;
+        let record = slot.prepare(&db, 42, &session, &parent, &key, &snapshot, [5;32], [6;32], [7;32], &leaf)?;
         assert!(slot.prepare(&db, 42, &session, &parent, &key, &snapshot, [5;32], [6;32], &leaf).is_err());
         slot.require_present(&db, 42, &record)?;
+        let dispatch = super::super::DispatchReview { supervisor: [8;32], reservation: [9;32],
+            reservation_binding: [7;32], admission_evidence: [10;32] }
+            .bind(record.locator()?.protocol_binding, [7;32])?;
+        let never = CleanupReview { dispatch, process: ProcessObservation::NeverLaunched,
+            tree_evidence: [11;32], reservation_evidence: [12;32], effects_evidence: [13;32] };
+        let observed = CleanupReview { process: ProcessObservation::Observed([14;32]), ..never };
+        assert!(record.review_cleanup(&observed).is_err());
+        assert!(record.review_cleanup(&never).is_ok());
+        let mut legacy = record.clone();
+        legacy.version = 1;
+        legacy.reservation_binding = None;
+        assert!(legacy.locator().is_ok());
+        assert!(legacy.review_cleanup(&never).is_err());
+        let record = slot.record_dispatch(&db, 42, &record, dispatch)?;
+        assert!(slot.record_dispatch(&db, 42, &record, dispatch).is_err());
+        let locator = record.locator()?;
+        let record = slot.record_process(&db, 42, &record, dispatch, observed.process, true)?;
+        assert_eq!(record.locator()?, locator);
+        assert!(record.review_cleanup(&never).is_err());
+        assert!(record.review_cleanup(&CleanupReview { reservation_evidence: observed.tree_evidence, ..observed }).is_err());
+        assert!(record.review_cleanup(&CleanupReview { dispatch: DispatchRef { reservation: [15;32], ..dispatch }, ..observed }).is_err());
+        let evidence = record.review_cleanup(&observed)?;
+        assert_ne!(evidence, record.review_cleanup(&CleanupReview { effects_evidence: [16;32], ..observed })?);
+        assert!(slot.record_process(&db, 42, &record, dispatch, ProcessObservation::Observed([17;32]), true).is_err());
         assert!(slot.require_absent(&db, 42, &record).is_err());
         drop(slot);
         let reopened = CustodySlot::open(&slot_dir, &root)?;
         assert_eq!(reopened.read()?.as_ref(), Some(&record));
+        assert_eq!(reopened.read()?.ok_or(Error::Binding)?.review_cleanup(&observed)?, evidence);
         let renamed = root.join("revision-moved");
         fs::rename(&leaf, &renamed)?;
         fs::create_dir(&leaf)?;
