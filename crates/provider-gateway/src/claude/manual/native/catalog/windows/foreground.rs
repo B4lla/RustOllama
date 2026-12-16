@@ -474,6 +474,7 @@ pub struct NativeAccountReview<A: crate::claude::manual::authorization::Authorit
     idle_stamp: [u8;32],
 }
 impl<A: crate::claude::manual::authorization::Authority> NativeAccountReview<A> {
+    pub fn workspace(&self)->&Path{self.selection.pin.verified().target.workspace()}
     /// This is identity evidence for a future canonical write, not a grant.
     /// No diagnostic/CLI report is sufficient to construct the review.
     pub fn revalidate(&mut self, clock: impl FnMut() -> Result<u64, Error>) -> Result<[u8;32], Error> {
@@ -517,4 +518,49 @@ pub fn review_native_account<A: crate::claude::manual::authorization::Authority>
     let mut result=NativeAccountReview{selection,principal,root,installation,idle_stamp};
     result.revalidate(&mut clock)?;
     Ok(result)
+}
+
+/// Fixed product-owned registry. Explicit creation only; never adopt an
+/// existing directory by rewriting its ACL.
+pub fn initialize_workspace_registry(root:&Path)->Result<PathBuf,Error>{
+    let principal=Principal::current()?;
+    let root=canonical(root,false)?;
+    super::verify_product_store(&principal,&root)?;
+    let dir=acl::create_private_directory(&principal,&root,"workspace-bindings")?;
+    acl::check_workspace_registry(&principal,&root)?;
+    Ok(dir)
+}
+pub fn workspace_registry(root:&Path)->Result<PathBuf,Error>{
+    let principal=Principal::current()?;
+    let root=canonical(root,false)?;
+    acl::check_workspace_registry(&principal,&root)?;
+    Ok(root.join("workspace-bindings"))
+}
+/// Strict same-principal local directories, with case-insensitive overlap
+/// checks shared with the native catalogue. Metadata only, no file access grant.
+pub fn verify_workspace_directories(root:&Path,workspace:&Path,control:&Path,admin:Option<&Path>)->Result<(),Error>{
+    let principal=Principal::current()?;
+    let root=canonical(root,false)?;
+    super::verify_product_store(&principal,&root)?;
+    let mut paths=vec![workspace,control];
+    if let Some(admin)=admin{paths.push(admin);}
+    for (i,path) in paths.iter().enumerate(){
+        if canonical(path,false)?.as_path()!=*path||overlap(path,&root)||
+            paths[..i].iter().any(|other|overlap(path,other)){return Err(Error::Path);}
+        volume_identity(path)?;
+        acl::check_private_directory(principal.owner(),path)?;
+    }
+    principal.recheck()
+}
+pub fn verify_workspace_native_overlap(root:&Path,workspace:&Path,control:&Path,admin:Option<&Path>)->Result<(),Error>{
+    verify_workspace_directories(root,workspace,control,admin)?;
+    let (root,principal,journal)=journal(root)?;
+    let c=Catalog::open(journal,principal.owner().clone())?;
+    if !fixed_fence::provisioned_idle(&root)?{return Err(Error::Missing);}
+    for path in [Some(workspace),Some(control),admin].into_iter().flatten(){
+        if c.profiles.values.iter().any(|p|overlap(path,&p.home))||
+            c.retired_homes.iter().any(|p|overlap(path,p)){return Err(Error::Path);}
+    }
+    c.ready()?;
+    principal.recheck()
 }

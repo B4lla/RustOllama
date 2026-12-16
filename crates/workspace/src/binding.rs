@@ -441,14 +441,23 @@ impl FolderBindings {
     /// Registry directory is private and separate from every bound root/control.
     /// The caller must enforce F01 owner/catalog authority; IDs are not credentials.
     pub fn open(directory: &Path) -> Result<Self> {
+        Self::open_inner(directory,true)
+    }
+
+    /// Existing registry lease only. Never creates a missing lock file.
+    pub fn open_existing(directory:&Path)->Result<Self>{
+        Self::open_inner(directory,false)
+    }
+
+    fn open_inner(directory:&Path,create:bool)->Result<Self>{
         let directory = private_dir(directory)?;
         let lock_path = directory.join("folder-bindings.lock");
-        let lock = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
+        let lock = match if create {
+            OpenOptions::new().read(true).write(true).create_new(true).open(&lock_path)
+        }else{
+            // Use the existing-file branch below, including path checks.
+            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        } {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let meta = fs::symlink_metadata(&lock_path)?;
@@ -1096,6 +1105,36 @@ impl FolderBindings {
         })
     }
 
+    /// Strict read-side check for product admission. Do not open an editor,
+    /// create a workspace lock or recover outstanding operations here.
+    pub fn revalidate_registered(&self,workspace:&str,project:&str)->Result<FolderBinding>{
+        self.require_quiescent()?;
+        self.validate_registry()?;
+        let bytes=read_bounded(&self.directory.join("folder-bindings.json"),MAX_REGISTRY)?;
+        let disk:Registry=serde_json::from_slice(&bytes)?;
+        if serde_json::to_vec(&disk)?!=serde_json::to_vec(&self.registry)?{return Err(Error::Conflict);}
+        let b=self.get(project)?;
+        if b.workspace_id!=workspace||private_dir(&b.root)?!=b.root||private_dir(&b.control)?!=b.control{
+            return Err(Error::UnsafePath);
+        }
+        match b.origin{
+            FolderOrigin::Folder=>{},
+            FolderOrigin::ExistingGit=>{inspect_git_root(&b.root)?;},
+            FolderOrigin::ExistingGitWorktree=>{
+                let admin=b.worktree_admin.as_deref().ok_or(Error::InvalidCheckpoint)?;
+                if private_dir(admin)?!=admin{return Err(Error::UnsafePath);}
+                inspect_git_worktree(&b.root,admin)?;
+            }
+        }
+        Ok(b.clone())
+    }
+    /// Block all product attachment while a workspace mutation is unresolved.
+    pub fn require_quiescent(&self)->Result<()>{
+        for name in [INTENT_FILE,remote::CLONE_INTENT,restore::RESTORE_INTENT]{
+            absent(&self.directory.join(name))?;
+        }
+        Ok(())
+    }
     pub fn revision(&self) -> Result<String> {
         self.registry_sha256()
     }

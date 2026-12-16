@@ -20,7 +20,7 @@ linux-mcp-oauth = ["linux-mcp-supervisor", "ai-provider-gateway/connector-mcp-oa
 linux-product-credentials = ["credential-marketplace", "codex-attachment-service", "claude-native-linux-lab", "ai-persistence/credential-linux", "ai-provider-gateway/linux-credential-store"]
 claude-profile-lab = ["dep:ai-provider-gateway"]
 claude-windows-profile-lab = ["dep:ai-provider-gateway", "ai-provider-gateway/claude-windows-tracked-external-lab"]
-windows-product-credentials = ["claude-windows-profile-lab", "ai-persistence/credential-windows", "ai-provider-gateway/windows-credential-store"]
+windows-product-credentials = ["claude-windows-profile-lab", "ai-persistence/credential-windows", "ai-provider-gateway/windows-credential-store", "dep:ai-workspace"]
 claude-session-lab = ["claude-profile-lab", "ai-provider-gateway/claude-linux-ipc-lab"]
 claude-native-linux-lab = ["claude-session-lab", "ai-provider-gateway/claude-linux-platform-lab"]
 linux-scheduler-project-view = ["scheduler-local-service-lab", "ai-persistence/tool-scope"]
@@ -61,6 +61,7 @@ ai-tool-broker = { path = "../../crates/tool-broker" }
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+ai-workspace = { path = "../../crates/workspace", optional = true }
 ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }
 ai-model-store = { path = "../../crates/model-store", optional = true }
 keyring = { workspace = true, optional = true, features = ["windows-native"] }

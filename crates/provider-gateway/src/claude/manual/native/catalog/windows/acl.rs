@@ -278,6 +278,16 @@ pub(super) fn check_store(principal:&Principal,root:&Path)->Result<(),Error>{
     check_native_store(principal,root)?;
     check_files(principal,root,PRODUCT_FILES)
 }
+/// Check the one product-owned workspace registry and its known control
+/// files; no project content or credentials are opened.
+pub(super) fn check_workspace_registry(principal:&Principal,root:&Path)->Result<(),Error>{
+    check_store(principal,root)?;
+    check_files(principal,&root.join("workspace-bindings"),&[
+        "folder-bindings.lock","folder-bindings.json","worktree-create-intent.json",
+        "remote-clone-intent.json","checkpoint-restore-intent.json",
+    ])?;
+    principal.recheck()
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests{

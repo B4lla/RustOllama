@@ -107,6 +107,14 @@ impl Instance{
         local.check()?;
         Ok(scope)
     }
+    /// Exact live project parent; never infer a workspace from a folder.
+    pub async fn windows_live_project(&self,id:&ProjectId)->Result<Option<WorkspaceId>>{
+        let local=Local::open(self).await?;
+        let row:Option<String>=sqlx::query_scalar("SELECT p.workspace_id FROM owner_project p JOIN local_windows_owner l USING(owner_id) JOIN owner_workspace w USING(owner_id,workspace_id) WHERE l.singleton=1 AND l.owner_id=?1 AND p.project_id=?2 AND p.retired=0 AND w.retired=0")
+            .bind(local.id()).bind(id.as_str()).fetch_optional(&self.pool).await?;
+        local.check()?;
+        row.map(|id|WorkspaceId::parse(&id).map_err(|_|StoreError::Integrity)).transpose()
+    }
     pub async fn windows_list_workspaces(&self,after:Option<&WorkspaceId>,limit:u32)->Result<Vec<WorkspaceRecord>>{
         let local=Local::open(self).await?;
         let rows:Vec<(String,bool)>=sqlx::query_as("SELECT w.workspace_id,w.retired FROM owner_workspace w JOIN local_windows_owner l USING(owner_id) WHERE l.singleton=1 AND l.owner_id=?1 AND w.workspace_id>?2 ORDER BY w.workspace_id LIMIT ?3")

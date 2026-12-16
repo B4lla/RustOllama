@@ -76,3 +76,6 @@ pub mod claude_windows_desktop;
 
 #[cfg(all(windows, feature = "windows-product-credentials"))]
 pub mod windows_product_credentials;
+
+#[cfg(all(windows, feature = "windows-product-credentials"))]
+mod windows_workspace;

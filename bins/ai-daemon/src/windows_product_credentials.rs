@@ -14,7 +14,7 @@ use ai_provider_gateway::{
 use std::{path::Path,sync::Arc};
 
 #[derive(Debug)]
-pub enum Error { Store(StoreError),Startup(startup::Error),Recovery(recovery::Error),Host(host::Error),Catalog(catalog::Error),Denied,ReconciliationRequired }
+pub enum Error { Store(StoreError),Startup(startup::Error),Recovery(recovery::Error),Host(host::Error),Catalog(catalog::Error),Workspace(ai_workspace::Error),Denied,ReconciliationRequired }
 impl From<catalog::Error> for Error{fn from(e:catalog::Error)->Self{Self::Catalog(e)}}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ProfileView{
@@ -188,6 +188,41 @@ impl WindowsProductCredentials{
         if &row.owner!=self.principal.owner(){return Err(Error::Denied);}
         Ok(Scope{owner:row.owner,workspace:row.workspace,project:Some(row.project),conversation:row.conversation})
     }
+    /// Initialize only the existing ai-workspace registry, under the
+    /// retained product owner. An existing registry is never overwritten.
+    pub async fn initialize_workspace_registry(&mut self,confirmed:bool)->Result<(),Error>{
+        if !confirmed{return Err(Error::Denied);}
+        self.mutation_ready().await?;
+        crate::windows_workspace::Registry::initialize(self.instance.instance_directory())
+    }
+    pub async fn preview_project_folder(&self,project:&ProjectId,folder:&Path,control:&Path,origin:ai_workspace::FolderOrigin,admin:Option<&Path>)->Result<ai_workspace::BindingReview,Error>{
+        self.metadata_ready().await?;
+        if self.recovery_required(){return Err(Error::Denied);}
+        let workspace=self.instance.windows_live_project(project).await.map_err(Error::Store)?.ok_or(Error::Denied)?;
+        let registry=crate::windows_workspace::Registry::open(self.instance.instance_directory())?;
+        let review=registry.review(&workspace,project,folder,control,origin,admin)?;
+        if self.instance.windows_live_project(project).await.map_err(Error::Store)?.as_ref()!=Some(&workspace){return Err(Error::Denied);}
+        Ok(review)
+    }
+    pub async fn bind_project_folder(&mut self,project:&ProjectId,review:&ai_workspace::BindingReview,confirmed:bool)->Result<ai_workspace::FolderBinding,Error>{
+        if !confirmed{return Err(Error::Denied);}
+        self.mutation_ready().await?;
+        let workspace=self.instance.windows_live_project(project).await.map_err(Error::Store)?.ok_or(Error::Denied)?;
+        let mut registry=crate::windows_workspace::Registry::open(self.instance.instance_directory())?;
+        let binding=registry.register(&workspace,project,review)?;
+        if self.instance.windows_live_project(project).await.map_err(|_|Error::ReconciliationRequired)?.as_ref()!=Some(&workspace){return Err(Error::ReconciliationRequired);}
+        self.check().map_err(|_|Error::ReconciliationRequired)?;
+        Ok(binding)
+    }
+    pub async fn session_folder(&self,session:&SessionId)->Result<ai_workspace::FolderBinding,Error>{
+        let scope=self.session_scope(session).await?;
+        let project=scope.project.as_ref().ok_or(Error::Denied)?;
+        let registry=crate::windows_workspace::Registry::open(self.instance.instance_directory())?;
+        let binding=registry.resolve(&scope.workspace,project)?;
+        if self.session_scope(session).await?!=scope{return Err(Error::Denied);}
+        registry.recheck(&scope.workspace,project,&binding)?;
+        Ok(binding)
+    }
     /// Merge exact native profiles and anchored F18 deny-list. During
     /// recovery expose unknown broker state, never infer an active account.
     pub async fn inventory(&mut self)->Result<Inventory,Error>{
@@ -295,6 +330,14 @@ impl WindowsProductCredentials{
         }
         let session=match &operation{NativeOperation::Review=>None,NativeOperation::Register{session,..}|NativeOperation::Match{session,..}=>Some(*session)};
         if let Some(session)=session{if self.session_scope(session).await?!=*scope{return Err(Error::Denied);}}
+        // The physical project directory is resolved from the shared registry,
+        // never accepted from an independently supplied provider observation.
+        let physical=if session.is_some(){
+            let project=scope.project.as_ref().ok_or(Error::Denied)?;
+            let registry=crate::windows_workspace::Registry::open(self.instance.instance_directory())?;
+            let binding=registry.resolve(&scope.workspace,project)?;
+            Some((registry,binding))
+        }else{None};
         if &key.owner!=self.principal.owner()||scope.owner!=key.owner||key.provider.as_str()!="claude"{return Err(Error::Denied);}
         let Started::Suspended(broker)=&mut self.state else{return Err(Error::Denied);};
         if broker.available()||broker.dispatch_held(){return Err(Error::Denied);}
@@ -303,6 +346,10 @@ impl WindowsProductCredentials{
         let view=broker.account_inventory(before,key,0).await.map_err(Error::Host)?;
         if &view.account!=key||view.revoked||view.available{return Err(Error::Denied);}
         let mut reviewed=foreground::review_native_account(self.instance.instance_directory(),key,scope,authority,&mut native_clock)?;
+        if let Some((registry,binding))=&physical{
+            if reviewed.workspace()!=binding.root.as_path(){return Err(Error::Denied);}
+            registry.recheck(&scope.workspace,scope.project.as_ref().ok_or(Error::Denied)?,binding)?;
+        }
         let now=SystemClock.now_ms().map_err(Error::Host)?;
         if now<before||now.saturating_sub(before)>=30_000{return Err(Error::Denied);}
         let view=broker.account_inventory(now,key,0).await.map_err(Error::Host)?;
@@ -340,6 +387,10 @@ impl WindowsProductCredentials{
             let view=broker.account_inventory(final_now,key,0).await.map_err(Error::Host)?;
             if &view.account!=key||view.revoked||view.available||broker.dispatch_held()||broker.revisions()!=revisions{return Err(Error::Denied);}
             if reviewed.revalidate(&mut native_clock)?!=proof{return Err(Error::Denied);}
+            if let Some((registry,binding))=&physical{
+                if reviewed.workspace()!=binding.root.as_path(){return Err(Error::Denied);}
+                registry.recheck(&scope.workspace,scope.project.as_ref().ok_or(Error::Denied)?,binding)?;
+            }
             Ok::<(),Error>(())
         }.await;
         if let Err(e)=recheck{return Err(if persisted{Error::ReconciliationRequired}else{e});}
