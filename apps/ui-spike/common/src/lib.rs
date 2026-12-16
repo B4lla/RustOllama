@@ -16,6 +16,8 @@ mod preferences_capture;
 mod operations_capture;
 mod model_inventory;
 mod service_review;
+#[cfg(all(windows,feature="windows-product-ipc"))]
+pub mod windows_provider_catalogue;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 mod provider_auth_view;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]

@@ -506,3 +506,24 @@ impl WindowsProductCredentials{
         self.instance.windows_provider_selections(after,limit,now).await.map_err(Error::Store)
     }
 }
+
+#[cfg(feature="windows-product-ipc")]
+impl WindowsProductCredentials{
+    /// Trusted desktop launcher only. No listener discovery, arbitrary
+    /// endpoint, recovery/selection mutation or provider dispatch.
+    pub fn arm_credential_catalogue(&self,ui:&ai_provider_gateway::claude::manual::ProcessRef,executable:&Path)
+        ->Result<ai_provider_gateway::claude::manual::native::catalog::windows::product_pipe::CatalogueListener,ai_ipc::control::ControlError>{
+        use ai_ipc::control::ControlError;
+        self.check().map_err(|_|ControlError::Unavailable)?;
+        let listener=ai_provider_gateway::claude::manual::native::catalog::windows::product_pipe::CatalogueListener::bind(ui,executable)?;
+        if listener.owner()!=self.owner(){return Err(ControlError::Identity);}
+        Ok(listener)
+    }
+    pub async fn serve_credential_catalogue(&mut self,listener:ai_provider_gateway::claude::manual::native::catalog::windows::product_pipe::CatalogueListener)
+        ->Result<(),ai_ipc::control::ControlError>{
+        use ai_ipc::control::ControlError;
+        self.check().map_err(|_|ControlError::Unavailable)?;
+        if listener.owner()!=self.owner(){return Err(ControlError::Identity);}
+        listener.serve(|request|self.credential_catalogue(request)).await
+    }
+}

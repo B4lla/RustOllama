@@ -11,6 +11,7 @@ license = "Apache-2.0"
 [features]
 default = []
 diagnostic-ipc = ["dep:ai-ipc", "dep:tokio"]
+windows-product-ipc = ["dep:ai-ipc", "dep:tokio", "ai-provider-gateway/windows-product-ipc"]
 manual-pty = ["dep:ai-terminal", "ai-terminal/pty-lab"]
 offline-db = ["dep:ai-persistence", "dep:tokio"]
 
@@ -37,6 +38,7 @@ ai-persistence = { path = "../../../crates/persistence", optional = true }
 tokio = { version = "=1.44.2", features = ["rt", "net", "time"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
+ai-ipc = { path = "../../../crates/ipc", optional = true }
 ai-persistence = { path = "../../../crates/persistence", optional = true, features = ["credential-windows"] }
 tokio = { version = "=1.44.2", features = ["rt", "net", "time"], optional = true }
 

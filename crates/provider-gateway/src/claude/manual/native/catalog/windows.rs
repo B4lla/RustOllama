@@ -86,3 +86,10 @@ pub fn canonical_product_store(principal:&principal::Principal,root:&std::path::
     verify_product_store(principal,&root)?;
     Ok(root)
 }
+
+#[cfg(feature="claude-windows-ipc-lab")]
+mod secure_pipe;
+#[cfg(feature="claude-windows-ipc-lab")]
+mod pipe_peer;
+#[cfg(feature="windows-product-ipc")]
+pub mod product_pipe;
