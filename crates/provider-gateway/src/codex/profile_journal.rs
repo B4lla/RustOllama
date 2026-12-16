@@ -1278,6 +1278,33 @@ impl Journal {
             })
             .collect()
     }
+    /// Reconcile the independent account-registry uniqueness rule with the
+    /// existing journal. A live or unresolved slot reserves its native
+    /// identity; only a fully Removed tombstone releases it. Scope the
+    /// comparison to the exact owner and provider, never the display name.
+    /// This is a prospective admission check, not a replay/schema change.
+    pub(crate) fn review_registration_identity(
+        &self,
+        account: &AccountKey,
+        identity: Digest,
+    ) -> Result<(), Error> {
+        self.healthy()?;
+        if !nonzero(identity) {
+            return Err(Error::Review);
+        }
+        let key = Key::from(account);
+        if self.state.profiles.iter().any(|(other, profile)| {
+            other != &key
+                && other.owner == key.owner
+                && other.provider == key.provider
+                && profile.status != Status::Removed
+                && profile.identity == Some(identity)
+        }) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
     /// Called by the onboarding host BEFORE spawning the child. Profile
     /// identity/path ownership must already have been independently reviewed.
     pub fn reserve_onboarding(
@@ -1297,6 +1324,9 @@ impl Journal {
             || claim == &r.evidence
         {
             return Err(Error::Review);
+        }
+        if let Some(identity) = r.expected_identity {
+            self.review_registration_identity(&r.account, identity)?;
         }
         self.append(
             now,
@@ -1381,6 +1411,7 @@ impl Journal {
         registry_commit: &EvidenceId,
         now: u64,
     ) -> Result<(), Error> {
+        self.review_registration_identity(r.receipt.account(), r.receipt.identity())?;
         let key = Key::from(r.receipt.account());
         let p = self.state.profiles.get(&key).ok_or(Error::State)?;
         if r.receipt.profile_root() != p.profile
@@ -1418,6 +1449,7 @@ impl Journal {
         now: u64,
     ) -> Result<Anchor, Error> {
         let previous = self.require_published(store)?;
+        self.review_registration_identity(r.receipt.account(), r.receipt.identity())?;
         let key = Key::from(r.receipt.account());
         let p = self.state.profiles.get(&key).ok_or(Error::State)?;
         if r.receipt.profile_root() != p.profile
@@ -1461,6 +1493,11 @@ impl Journal {
         {
             return Err(Error::Review);
         }
+        let identity = self.state.profiles
+            .get(&Key::from(&review.account))
+            .and_then(|profile| profile.identity)
+            .ok_or(Error::Review)?;
+        self.review_registration_identity(&review.account, identity)?;
         self.append(
             now,
             &review.evidence,
@@ -3274,6 +3311,31 @@ mod tests {
             },
         )
         .unwrap();
+    }
+    #[test]
+    fn registration_identity_is_reserved_until_removal_and_scoped_to_owner() {
+        let d = tempfile::tempdir().unwrap();
+        let mut j = Journal::create(&d.path().join("profiles.log"), [9; 32]).unwrap();
+        let a = key("a");
+        let b = key("b");
+        registered(&mut j, &a);
+        assert!(j.review_registration_identity(&a, [6; 32]).is_ok());
+        assert_eq!(j.review_registration_identity(&b, [6; 32]), Err(Error::Busy));
+        assert!(j.review_registration_identity(&b, [7; 32]).is_ok());
+        assert_eq!(j.review_registration_identity(&b, [0; 32]), Err(Error::Review));
+        let other_owner = AccountKey {
+            owner: OwnerId::parse("other").unwrap(),
+            ..b.clone()
+        };
+        assert!(j.review_registration_identity(&other_owner, [6; 32]).is_ok());
+
+        // Test the policy for unresolved and retired metadata without
+        // manufacturing a physical logout or removal receipt.
+        let slot = j.state.profiles.get_mut(&Key::from(&a)).unwrap();
+        slot.status = Status::Uncertain;
+        assert_eq!(j.review_registration_identity(&b, [6; 32]), Err(Error::Busy));
+        j.state.profiles.get_mut(&Key::from(&a)).unwrap().status = Status::Removed;
+        assert!(j.review_registration_identity(&b, [6; 32]).is_ok());
     }
     struct RecoveryStore {
         head: Anchor,

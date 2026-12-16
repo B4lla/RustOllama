@@ -1123,6 +1123,11 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
                 return Err(Error::Review);
             }
             self.process.tree.verify_cleanup_barrier()?;
+            // Apply the shared journal's identity reservation before any
+            // external registry write, not only after the callback returns.
+            self.journal
+                .review_registration_identity(registration.receipt.account(), registration.receipt.identity())
+                .map_err(|_| Error::Review)?;
             let duration = budget(self.process.prepared.review.expires_ms, now, timeout_ms)?;
             let evidence = tokio::time::timeout(duration, register(&registration, now))
                 .await
