@@ -36,6 +36,12 @@ impl DiscoveryFlight{
     pub fn snapshot(&self)->&Snapshot{self.discovered.snapshot()}
     pub fn grant(&self)->Grant{self.dispatch.grant()}
     pub fn request_stop(&self){self.arm.stop.request();}
+    pub fn deadline_ms(&self)->u64{self.arm.deadline_ms()}
+    pub fn current(&self,now:u64)->bool{
+        self.arm.started&&self.arm.staged&&self.arm.operation==self.op.digest()
+            &&self.op.matches_dispatch(&self.dispatch,now)
+            &&now<self.deadline_ms()&&!self.arm.control.stop_requested()
+    }
 }
 /// Independent physical observation by the trusted local supervisor. The
 /// receipt is compared with the actual retained result, not a wire payload.

@@ -228,7 +228,9 @@ impl<H:RediscoverySource> ConsentedRediscovery<'_,H>{
 }
 impl<H:RediscoverySource> Clock for ConsentedRediscovery<'_,H>{
     fn now_ms(&self)->std::result::Result<u64,HostError>{
-        if self.closed||tokio::time::Instant::now()>=self.until{return Err(HostError::Recovery);}
+        if self.closed||!self.consent.available()||tokio::time::Instant::now()>=self.until{
+            return Err(HostError::Recovery);
+        }
         let observed=self.source.now_ms()?;
         let at=ai_provider_gateway::credential_broker::host::SystemClock.now_ms()?;
         if at<observed||at-observed>1000||at<self.floor||at>=self.deadline{

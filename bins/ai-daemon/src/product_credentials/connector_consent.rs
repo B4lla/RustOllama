@@ -131,6 +131,7 @@ pub struct ScopedConsent{
 }
 impl ScopedConsent{
     pub fn channel(&mut self)->&mut ConsentChannel{&mut self.channel}
+    pub(crate) fn available(&self)->bool{self.channel.available()}
     pub(crate) fn belongs_to(&self,instance:&Arc<ai_persistence::Instance>,scope:&Scope)->bool{
         Arc::ptr_eq(&self.instance,instance)&&&self.channel.scope==scope&&self.channel.available()
     }
