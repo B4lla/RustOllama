@@ -134,6 +134,7 @@ struct WireTool {
     description: Option<String>,
     input_schema: Value,
 }
+#[derive(Clone)]
 struct Tool {
     name: String,
     description: Option<String>,
@@ -432,6 +433,16 @@ pub struct ReviewedTool {
     pub action: Action,
 }
 impl Snapshot {
+    /// Non-secret copy for reviewing a stateless discovery while F18
+    /// retains the original result until durable settlement. Never copy
+    /// a legacy transport session or change its identity/expiration.
+    #[cfg(feature="mcp-broker-custody")]
+    pub fn copy_stateless(&self,live:&Target,now:u64)->Result<Self,Error>{
+        self.check(live,now)?;
+        if !self.stateless{return Err(Error::Unsupported);}
+        Ok(Self{target:self.target.clone(),expires:self.expires,observed:self.observed,
+            tools:self.tools.clone(),digest:self.digest,stateless:true})
+    }
     pub fn is_stateless(&self)->bool{self.stateless}
     pub fn digest(&self) -> Hash {
         self.digest

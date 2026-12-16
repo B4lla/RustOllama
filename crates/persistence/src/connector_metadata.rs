@@ -845,3 +845,85 @@ impl Instance {
         tx.commit().await?;Ok(())
     }
 }
+
+#[cfg(feature="credential-mcp-oauth")]
+impl Instance{
+    /// Physical readback for the exact newly sealed discovery. Must run
+    /// before F18 releases the original credential-use hold. The raw
+    /// response is not persisted; each reviewed schema is checked against
+    /// its own scoped pinned CAS bytes, and all exposures remain Off.
+    pub async fn verify_brokered_mcp_publication(&self,uid:u32,scope:&PreferenceScope,
+        session:&SessionId,key:&CatalogKey,record:&ai_tool_broker::connector_oauth::broker_record::Record,
+        environment:ConnectorEnvironment,target:&ai_tool_broker::mcp_discovery::Target,
+        discovery:&ai_tool_broker::connectors::invocation::dispatcher::mcp::discovery::Discovery,
+        catalog:&ai_tool_broker::connectors::invocation::dispatcher::mcp::ReviewedCatalog,now:u64)->Result<()>{
+        use sha2::{Digest,Sha256};
+        let b=record.binding();let reference=broker_locator(record.locator());
+        let expiry=record.expires_ms().min(discovery.snapshot().expires_ms());
+        let digest=discovery.reviewed_digest(catalog);
+        if key.revision==0||now>=expiry||target.scope!=b.scope
+            ||target.binding!=catalog.session().binding||target.account_epoch!=b.account_epoch
+            ||target.authorization!=record.authorization()||target.endpoint!=record.resource()
+            ||catalog.descriptors().is_empty(){return Err(StoreError::AuthorityTransition);}
+        self.verify_brokered_connector_record(uid,scope,session,&key.account,record,environment,&reference,now).await?;
+        let saved=self.read_connector_catalog(uid,scope,&key.account,now).await?.ok_or(StoreError::AuthorityTransition)?;
+        if saved.key!=*key||saved.hash!=digest||saved.expires_ms!=expiry||saved.tools.len()!=catalog.descriptors().len(){
+            return Err(StoreError::AuthorityTransition);
+        }
+        let (kind,id)=scope.parts();let at=int(now)?;let mut tx=self.pool.begin().await?;
+        let principal=broker_context_on(&mut tx,uid,scope,session,&b.scope,&key.account.installation,
+            &key.account.account,key.account.epoch,b.manifest,now).await?;
+        let sealed:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM connector_catalog_revision c
+            JOIN connector_catalog_seal z USING(owner_id,installation_id,account_id,epoch,catalog_no)
+            JOIN extension_current_revision x USING(owner_id,installation_id)
+            WHERE c.owner_id=?1 AND c.installation_id=?2 AND c.account_id=?3 AND c.epoch=?4 AND c.catalog_no=?5
+            AND c.catalog_hash=?6 AND c.expires_ms=?7 AND c.observed_ms<=?8 AND z.sealed_ms<=?8
+            AND c.installation_revision=x.revision_no AND c.catalog_no=(SELECT max(p.catalog_no)
+            FROM connector_catalog_revision p WHERE p.owner_id=c.owner_id AND p.installation_id=c.installation_id
+            AND p.account_id=c.account_id AND p.epoch=c.epoch))")
+            .bind(&principal).bind(&key.account.installation).bind(&key.account.account).bind(int(key.account.epoch)?)
+            .bind(int(key.revision)?).bind(digest.as_slice()).bind(int(expiry)?).bind(at).fetch_one(&mut *tx).await?;
+        if sealed!=1{return Err(StoreError::AuthorityTransition);}
+        for descriptor in catalog.descriptors(){
+            let name=&descriptor.key.name;
+            if descriptor.action!=ai_tool_broker::Action::Read||!saved.tools.iter().any(|t|
+                t.id==*name&&t.schema_hash==descriptor.schema_sha256&&t.action==ToolAction::Read){
+                return Err(StoreError::AuthorityTransition);
+            }
+            let raw=catalog.input_schema(&descriptor.key).ok_or(StoreError::AuthorityTransition)?;
+            if raw.is_empty()||raw.len()>65536
+                ||discovery.snapshot().schema(target,name,descriptor.schema_sha256,now,true)
+                    .map_err(|_|StoreError::AuthorityTransition)?!=raw.as_bytes()
+                ||<[u8;32]>::from(Sha256::digest(raw.as_bytes()))!=descriptor.schema_sha256{
+                return Err(StoreError::AuthorityTransition);
+            }
+            let row:Option<i64>=sqlx::query_scalar("SELECT p.bytes FROM connector_schema_binding p
+                JOIN connector_tool t USING(owner_id,installation_id,account_id,epoch,catalog_no,tool_id)
+                JOIN cas_ref r ON r.owner_id=p.owner_id AND r.scope_kind=p.scope_kind AND r.scope_id=p.scope_id
+                  AND r.namespace=p.namespace AND r.object_id=p.object_ref AND r.blob_hash=p.schema_hash
+                JOIN cas_blob cb ON cb.hash=r.blob_hash AND cb.bytes=p.bytes
+                JOIN tool_exposure_revision e USING(owner_id,installation_id,account_id,epoch,catalog_no,tool_id)
+                WHERE p.owner_id=?1 AND p.installation_id=?2 AND p.account_id=?3 AND p.epoch=?4 AND p.catalog_no=?5
+                AND p.tool_id=?6 AND p.scope_kind=?7 AND p.scope_id=?8 AND p.namespace='artifact'
+                AND p.schema_hash=?9 AND t.schema_hash=p.schema_hash AND t.action='read'
+                AND r.deleted_ms IS NULL AND r.pinned=1 AND p.created_ms<=?10
+                AND e.scope_kind=3 AND e.scope_id=?11 AND e.version_no=1 AND e.mode='off' AND e.recorded_ms<=?10
+                AND NOT EXISTS(SELECT 1 FROM tool_exposure_revision q WHERE q.owner_id=e.owner_id
+                  AND q.scope_kind=e.scope_kind AND q.scope_id=e.scope_id AND q.installation_id=e.installation_id
+                  AND q.account_id=e.account_id AND q.epoch=e.epoch AND q.catalog_no=e.catalog_no
+                  AND q.tool_id=e.tool_id AND q.version_no>1)")
+                .bind(&principal).bind(&key.account.installation).bind(&key.account.account)
+                .bind(int(key.account.epoch)?).bind(int(key.revision)?).bind(name).bind(kind).bind(id)
+                .bind(descriptor.schema_sha256.as_slice()).bind(at).bind(session.as_str())
+                .fetch_optional(&mut *tx).await?;
+            let bytes=uint(row.ok_or(StoreError::AuthorityTransition)?)?;
+            if bytes!=raw.len() as u64{return Err(StoreError::AuthorityTransition);}
+            let physical=crate::physical_cas::read_verified_blob(&self.directory,
+                crate::VerifiedBlob{hash:descriptor.schema_sha256,bytes},65536)?;
+            if physical.as_slice()!=raw.as_bytes(){return Err(StoreError::AuthorityTransition);}
+        }
+        tx.commit().await?;
+        self.verify_brokered_connector_record(uid,scope,session,&key.account,record,environment,&reference,now).await?;
+        Ok(())
+    }
+}

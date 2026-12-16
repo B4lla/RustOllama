@@ -504,3 +504,6 @@ impl ProductCredentials{
         Ok(restored)
     }
 }
+
+mod rediscovery;
+pub use rediscovery::RediscoverySource;
