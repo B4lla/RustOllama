@@ -335,6 +335,96 @@ impl Instance {
             .await
     }
 
+    /// Admit the first canonical Codex model run in one transaction on the
+    /// existing instance lease. This records local preparation, not a
+    /// native call or proof of a provider response. A competing run, old
+    /// account epoch, expired capability or stale scope refuses the entire
+    /// write; there is no replay of a committed run.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_first_codex_model_run(
+        &self,uid:u32,scope:&crate::BrowserSessionScope,run:&RunId,correlation:&CorrelationId,
+        account:&crate::ProviderAccountKey,revision:u64,capability_hash:[u8;32],expires_ms:u64,
+        clock:impl FnMut()->Result<u64>,
+    )->Result<()>{
+        self.create_codex_model_run(uid,scope,run,correlation,account,revision,capability_hash,expires_ms,None,clock).await
+    }
+    /// A successor must use the exact immutable native session binding
+    /// and the latest completed model run. No parallel live run, migration,
+    /// automatic retry or reuse of a previous run identifier.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_successor_codex_model_run(
+        &self,uid:u32,scope:&crate::BrowserSessionScope,previous:&RunId,native:&str,
+        run:&RunId,correlation:&CorrelationId,account:&crate::ProviderAccountKey,
+        revision:u64,capability_hash:[u8;32],expires_ms:u64,clock:impl FnMut()->Result<u64>,
+    )->Result<()>{
+        if previous==run||native.is_empty(){return Err(StoreError::ProviderTransition);}
+        self.create_codex_model_run(uid,scope,run,correlation,account,revision,capability_hash,
+            expires_ms,Some((previous,native,None)),clock).await
+    }
+    /// Reuse the normal transactional successor admission after an exact
+    /// completed maintenance receipt. A caller must independently verify
+    /// the retained or restored physical checkpoint and segment generation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_post_compaction_codex_model_run(
+        &self,uid:u32,scope:&crate::BrowserSessionScope,previous:&RunId,native:&str,
+        checkpoint:[u8;32],generation:u64,run:&RunId,correlation:&CorrelationId,
+        account:&crate::ProviderAccountKey,revision:u64,capability_hash:[u8;32],
+        expires_ms:u64,clock:impl FnMut()->Result<u64>,
+    )->Result<()>{
+        if previous==run||native.is_empty()||checkpoint==[0;32]||generation==0{
+            return Err(StoreError::ProviderTransition);
+        }
+        self.create_codex_model_run(uid,scope,run,correlation,account,revision,capability_hash,
+            expires_ms,Some((previous,native,Some((checkpoint,generation)))),clock).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn create_codex_model_run(
+        &self,uid:u32,scope:&crate::BrowserSessionScope,run:&RunId,correlation:&CorrelationId,
+        account:&crate::ProviderAccountKey,revision:u64,capability_hash:[u8;32],expires_ms:u64,
+        successor:Option<(&RunId,&str,Option<([u8;32],u64)>)>,mut clock:impl FnMut()->Result<u64>,
+    )->Result<()>{
+        if account.epoch!=1||revision==0||capability_hash==[0;32]{return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let row:Option<(String,String,String,String)>=sqlx::query_as(include_str!("../queries/browser_session_scope.sql"))
+            .bind(i64::from(uid)).bind(scope.session.as_str()).fetch_optional(&mut *tx).await?;
+        let Some((owner,chat,workspace,project))=row else{return Err(StoreError::InvalidScope);};
+        if owner!=scope.owner.as_str()||chat!=scope.conversation.as_str()||workspace!=scope.workspace.as_str()||project!=scope.project.as_str(){
+            return Err(StoreError::InvalidScope);
+        }
+        let now=guarded_clock_in_tx(&mut tx,&mut clock).await?;
+        if now>=expires_ms{return Err(StoreError::ProviderTransition);}
+        let slot:i64=if let Some((previous,native,compaction))=successor{
+            let checkpoint=compaction.as_ref().map(|(hash,_)|hash.as_slice());
+            let generation=compaction.map(|(_,g)|integer(g)).transpose()?;
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_session_binding p JOIN run_session b USING(owner_id,session_id) JOIN run r ON r.owner_id=b.owner_id AND r.run_id=b.run_id WHERE p.owner_id=?1 AND p.session_id=?2 AND p.account_id=?3 AND p.epoch=?4 AND p.capability_revision=?5 AND p.thread_ref=?6 AND b.run_id=?7 AND r.state='completed' AND r.created_ms<?8 AND r.last_ms<=?8 AND ((?9 IS NULL AND ?10 IS NULL AND EXISTS(SELECT 1 FROM provider_turn_binding t WHERE t.owner_id=b.owner_id AND t.session_id=b.session_id AND t.run_id=b.run_id)) OR (?9 IS NOT NULL AND ?10 IS NOT NULL AND EXISTS(SELECT 1 FROM provider_compaction_receipt c WHERE c.owner_id=b.owner_id AND c.session_id=b.session_id AND c.run_id=b.run_id AND c.terminal_seq=r.last_seq AND c.checkpoint_after=?9 AND c.runtime_generation=?10 AND c.observed_ms<=?8) AND NOT EXISTS(SELECT 1 FROM provider_turn_binding t WHERE t.owner_id=b.owner_id AND t.run_id=b.run_id))) AND NOT EXISTS(SELECT 1 FROM run_session x JOIN run y USING(owner_id,run_id) WHERE x.owner_id=b.owner_id AND x.session_id=b.session_id AND x.run_id<>b.run_id AND (y.state NOT IN ('completed','failed','cancelled','interrupted') OR y.created_ms>=r.created_ms)))")
+                .bind(&owner).bind(scope.session.as_str()).bind(&account.id).bind(integer(account.epoch)?)
+                .bind(integer(revision)?).bind(native).bind(previous.as_str()).bind(integer(now)?)
+                .bind(checkpoint).bind(generation).fetch_one(&mut *tx).await?
+        }else{
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation_session s WHERE s.owner_id=?1 AND s.session_id=?2 AND NOT EXISTS(SELECT 1 FROM provider_session_binding p WHERE p.owner_id=s.owner_id AND p.session_id=s.session_id) AND NOT EXISTS(SELECT 1 FROM run_session b WHERE b.owner_id=s.owner_id AND b.session_id=s.session_id))")
+                .bind(&owner).bind(scope.session.as_str()).fetch_one(&mut *tx).await?
+        };
+        if slot!=1{return Err(StoreError::ProviderTransition);}
+        let current:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_account_epoch a JOIN provider_capability_revision c USING(owner_id,account_id,epoch) WHERE a.owner_id=?1 AND a.account_id=?2 AND a.epoch=?3 AND a.provider='codex' AND a.billing_kind='subscription' AND a.credential_ref LIKE 'native-%' AND a.revoked_ms IS NULL AND a.bound_ms<=?4 AND a.epoch=(SELECT max(x.epoch) FROM provider_account_epoch x WHERE x.owner_id=a.owner_id AND x.account_id=a.account_id) AND c.revision_no=?5 AND c.capability_hash=?6 AND c.observed_ms<=?4 AND c.expires_ms>?4 AND c.revision_no=(SELECT max(y.revision_no) FROM provider_capability_revision y WHERE y.owner_id=c.owner_id AND y.account_id=c.account_id AND y.epoch=c.epoch))")
+            .bind(&owner).bind(&account.id).bind(integer(account.epoch)?).bind(integer(now)?)
+            .bind(integer(revision)?).bind(capability_hash.as_slice()).fetch_one(&mut *tx).await?;
+        if current!=1{return Err(StoreError::ProviderTransition);}
+        for (sequence,state,previous) in [
+            (1,RunState::Queued,None),
+            (2,RunState::Preparing,Some((1,RunState::Queued))),
+            (3,RunState::Model,Some((2,RunState::Preparing))),
+        ]{
+            let event=RunEvent::new(RunEventInput{owner:scope.owner.clone(),run:run.clone(),
+                correlation:correlation.clone(),version:Version::V1,sequence,created_ms:now,timestamp_ms:now,
+                origin:Origin::Local,state}).map_err(|_|StoreError::InvalidEvent)?;
+            Self::append_event_in_transaction(&mut tx,&event,
+                if sequence==1{Some((uid,&scope.session))}else{None},previous).await?;
+        }
+        let after=guarded_clock_in_tx(&mut tx,&mut clock).await?;
+        if after<now||after>=expires_ms{return Err(StoreError::ProviderTransition);}
+        tx.commit().await?;
+        Ok(())
+    }
     /// Offline trusted caller: atomically create the first queued event and bind its session.
     /// UID must be obtained by the caller, never accepted as an IPC claim.
     pub async fn append_session_start(
@@ -368,7 +458,7 @@ impl Instance {
         Ok(())
     }
 
-    async fn append_event_in_transaction(
+    pub(crate) async fn append_event_in_transaction(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         event: &RunEvent,
         binding: Option<(u32, &SessionId)>,

@@ -68,7 +68,26 @@ pub struct Control {
     deadline: std::time::Instant,
     receiver: watch::Receiver<bool>,
 }
+#[cfg(feature = "connector-mcp")]
+#[derive(Clone)]
+pub struct StopObservation {
+    deadline_ms: u64,
+    deadline: std::time::Instant,
+    receiver: watch::Receiver<bool>,
+}
+#[cfg(feature = "connector-mcp")]
+impl StopObservation {
+    pub fn deadline_ms(&self)->u64 { self.deadline_ms }
+    pub fn stopped(&self)->bool {
+        *self.receiver.borrow() || self.receiver.has_changed().is_err()
+            || std::time::Instant::now() >= self.deadline
+    }
+}
 impl Control {
+    #[cfg(feature = "connector-mcp")]
+    pub fn stop_observation(&self)->StopObservation {
+        StopObservation{deadline_ms:self.deadline_ms,deadline:self.deadline,receiver:self.receiver.clone()}
+    }
     pub fn deadline_ms(&self) -> u64 {
         self.deadline_ms
     }
@@ -130,6 +149,7 @@ impl Control {
 pub(super) struct StopSource {
     sender: watch::Sender<bool>,
     deadline: std::time::Instant,
+    armed: bool,
 }
 impl StopSource {
     pub(super) fn pair(now_ms: u64, deadline_ms: u64) -> (Self, Control) {
@@ -141,7 +161,7 @@ impl StopSource {
             .unwrap_or(now);
         let (sender, receiver) = watch::channel(false);
         (
-            Self { sender, deadline },
+            Self { sender, deadline, armed:true },
             Control {
                 deadline_ms,
                 deadline,
@@ -149,6 +169,13 @@ impl StopSource {
             },
         )
     }
+    #[cfg(feature="connector-mcp")]
+    pub(super) fn registration(&self,grant:Grant,handle:Hash)->Result<super::host::StopSignal,super::host::Error>{
+        super::host::StopSignal::new(grant,handle,self.sender.clone())
+    }
+    pub(super) fn requested(&self)->bool{*self.sender.borrow()}
+    #[cfg(feature="connector-mcp")]
+    pub(super) fn disarm(&mut self){self.armed=false;}
     pub(super) fn request(&self) {
         self.sender.send_replace(true);
     }
@@ -158,7 +185,7 @@ impl StopSource {
 }
 impl Drop for StopSource {
     fn drop(&mut self) {
-        self.request();
+        if self.armed{self.request();}
     }
 }
 
@@ -223,6 +250,8 @@ pub(super) enum Expected {
     Git,
     Push(Box<git_adapter::PreparedPush>),
     Connector,
+    #[cfg(feature="connector-mcp")]
+    Mcp(Hash),
     Native(Box<native_adapter::Prepared>),
 }
 impl Expected {
@@ -230,6 +259,8 @@ impl Expected {
         match self {
             Self::Git | Self::Push(_) => Kind::Git,
             Self::Connector => Kind::Connector,
+            #[cfg(feature="connector-mcp")]
+            Self::Mcp(_) => Kind::Connector,
             Self::Native(_) => Kind::Native,
         }
     }
@@ -319,5 +350,25 @@ mod tests {
         assert!(!control.stop_requested());
         drop(StopOnFailure(Some(&source)));
         assert_eq!(control.stop_reason(), Some(StopReason::Requested));
+    }
+}
+
+#[cfg(all(test,feature="connector-mcp"))]
+mod mcp_stop_observation_tests{
+    use super::*;
+    #[test]
+    fn original_stop_signal_is_sticky_across_observers(){
+        let (source,control)=StopSource::pair(10,60_010);
+        let first=control.stop_observation();let second=first.clone();
+        assert_eq!(first.deadline_ms(),60_010);
+        assert!(!first.stopped());
+        source.request();
+        assert!(first.stopped()&&second.stopped());
+    }
+    #[test]
+    fn abandoned_mcp_source_stops_observer(){
+        let (source,control)=StopSource::pair(10,60_010);
+        let observation=control.stop_observation();drop(source);
+        assert!(observation.stopped());
     }
 }

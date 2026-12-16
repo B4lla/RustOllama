@@ -1,0 +1,9 @@
+# F01/F18 Windows credential composition and canonical review
+
+Base #30 `2672beed88be9762c67f19928f9c0f7db58010e0`. F01 #1 and F18 #18 have existing canonical/credential contracts, not parallel Windows implementations.
+
+- Connect the existing Windows Credential Manager vault and independent F18 application-backup anchor to F01's retained Instance. Authenticate actual SID-derived owner and ACLs before/after attachment, and require explicit independent backup boundary and installation identity. No synthetic UID, secrets export, automatic provisioning/recovery or second database open.
+- Reject UID-bound databases and foreign F18 owners in Windows startup. Refuse later initial Linux UID binding into already initialized unbound F18 storage. This is deliberately a compatibility fence pending a platform-neutral owner migration; no UID alias or migration-number collision with #1's 0046.
+- Expose trusted Windows host with suspended startup, exact existing F18 recovery plan/reconciliation and bounded profile inventory. Join native availability with anchored F18 revocation, never infer provider login, expose slot/secret or enable dispatch.
+- Reuse F14 Catalog::select and F01 native_account_proof with actual SID, private paths, signed executable, exact fixed record and existing journal; F18 account deny-list and revision checks bracket independent Authority observation. Preflight only, never persisted registration, epoch, session or grant. Windows owner/scope migration, independent official identity/no-extra-charge source and managed provider bridge remain required.
+- Opt-in only. No CLI/IPC/UI endpoint for broker setup or review yet. External installation/backup boundary must be provided by trusted host. No Windows execution, build, validation, tests or manual CI. Lockfiles/checksums remain pending.

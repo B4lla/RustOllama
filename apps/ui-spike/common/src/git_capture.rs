@@ -1,0 +1,534 @@
+//! Native read-only review of an explicitly supplied offline Git status capture.
+//! Raw bytes are data, never filesystem targets or executable commands.
+use crate::{Action, ControlSpec, Display, Locale, Panel, Row, Text};
+use ai_git_inspect::{Branch, Entry, EntryKind, Head, Snapshot, MAX_BYTES, parse_status};
+use std::{
+    ffi::OsString,
+    fs::{self, File, Metadata},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+};
+
+const PAGE: usize = 50;
+const PREVIEW_BYTES: usize = 120;
+const DETAIL_BYTES: usize = 512;
+
+pub(crate) fn split_startup_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsString>, Option<PathBuf>)> {
+    let positions: Vec<_> = args.iter().enumerate()
+        .filter_map(|(i, a)| (a == "--git-status-capture").then_some(i)).collect();
+    if positions.is_empty() { return Ok((args, None)); }
+    if positions.len() != 1 || positions[0] == 0 || positions[0].checked_add(2) != Some(args.len()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "--git-status-capture must follow fixture/session arguments and precede optional --diagnostic-dir"));
+    }
+    let mut tail = args.split_off(positions[0]);
+    let path = tail.pop().filter(|v| !v.is_empty() && v != "--session-dir" && v != "--session-slot")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing capture file"))?;
+    Ok((args, Some(PathBuf::from(path))))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GitCaptureFilter { #[default] All, Staged, Unstaged, Conflict, Untracked, Ignored }
+impl GitCaptureFilter {
+    const ALL: [Self; 6] = [Self::All, Self::Staged, Self::Unstaged, Self::Conflict, Self::Untracked, Self::Ignored];
+    fn index(self) -> usize {
+        match self { Self::All=>0, Self::Staged=>1, Self::Unstaged=>2, Self::Conflict=>3, Self::Untracked=>4, Self::Ignored=>5 }
+    }
+    fn matches(self, entry: &Entry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Staged => entry.staged(),
+            Self::Unstaged => entry.unstaged(),
+            Self::Conflict => entry.kind == EntryKind::Unmerged,
+            Self::Untracked => entry.kind == EntryKind::Untracked,
+            Self::Ignored => entry.kind == EntryKind::Ignored,
+        }
+    }
+    fn label(self) -> Text {
+        match self {
+            Self::All=>Text::GitCaptureAll, Self::Staged=>Text::GitCaptureStaged, Self::Unstaged=>Text::GitCaptureUnstaged,
+            Self::Conflict=>Text::GitCaptureConflict, Self::Untracked=>Text::GitCaptureUntracked, Self::Ignored=>Text::GitCaptureIgnored,
+        }
+    }
+    fn id(self) -> &'static str {
+        match self {
+            Self::All=>"git-capture-all", Self::Staged=>"git-capture-staged", Self::Unstaged=>"git-capture-unstaged",
+            Self::Conflict=>"git-capture-conflict", Self::Untracked=>"git-capture-untracked", Self::Ignored=>"git-capture-ignored",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GitCaptureCommand { Open, Close, Load, Cancel, Filter(GitCaptureFilter), Previous, Next, Select(usize) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure { Io, UnsafeFile, Changed, Limit, Invalid, Worker, Cancelled }
+
+fn tr(locale: Locale, en: &'static str, es: &'static str) -> &'static str {
+    match locale { Locale::En => en, Locale::Es => es }
+}
+fn failure_text(locale: Locale, failure: Failure) -> &'static str {
+    match failure {
+        Failure::Io=>tr(locale,"Capture I/O failed","Fallo de E/S de la captura"),
+        Failure::UnsafeFile=>tr(locale,"Expected a regular capture file","Se requiere un archivo de captura regular"),
+        Failure::Changed=>tr(locale,"Capture changed during read","La captura cambió durante la lectura"),
+        Failure::Limit=>tr(locale,"Capture exceeds parser limits","La captura excede los límites del parser"),
+        Failure::Invalid=>tr(locale,"Invalid or incomplete porcelain v2 capture","Captura porcelain v2 inválida o incompleta"),
+        Failure::Worker=>tr(locale,"Worker unavailable","Worker no disponible"),
+        Failure::Cancelled=>tr(locale,"Read cancelled; no snapshot retained","Lectura cancelada; no se conserva ninguna captura"),
+    }
+}
+
+// Reversible ASCII byte escape, with an explicit bounded-preview suffix.
+// Controls, invalid UTF-8 and Unicode bidi controls cannot reach text rendering.
+pub(crate) fn escaped(raw: &[u8], cap: usize) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::from("\"");
+    for &b in raw.iter().take(cap) {
+        match b {
+            b'\\' => text.push_str("\\\\"),
+            b'"' => text.push_str("\\\""),
+            0x20..=0x7e => text.push(char::from(b)),
+            _ => { let _ = write!(text, "\\x{b:02x}"); }
+        }
+    }
+    text.push('"');
+    if raw.len() > cap { let _ = write!(text, " … [{} bytes]", raw.len()); }
+    text
+}
+fn code(entry: &Entry) -> String {
+    match entry.kind {
+        EntryKind::Untracked => "??".into(),
+        EntryKind::Ignored => "!!".into(),
+        _ => entry.xy.map_or_else(|| "??".into(), |xy| escaped(&xy, 2).trim_matches('"').to_owned()),
+    }
+}
+fn kind(locale: Locale, entry: &Entry) -> &'static str {
+    match entry.kind {
+        EntryKind::Ordinary=>tr(locale,"Tracked","Con seguimiento"),
+        EntryKind::Rename=>tr(locale,"Rename","Renombrado"),
+        EntryKind::Copy=>tr(locale,"Copy","Copia"),
+        EntryKind::Unmerged=>tr(locale,"Conflict","Conflicto"),
+        EntryKind::Untracked=>tr(locale,"Untracked","Sin seguimiento"),
+        EntryKind::Ignored=>tr(locale,"Ignored","Ignorado"),
+    }
+}
+fn regular(meta: &Metadata) -> bool {
+    if !meta.file_type().is_file() { return false; }
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return false; }
+    }
+    true
+}
+fn same_observation(a: &Metadata, b: &Metadata) -> bool {
+    if !regular(a) || !regular(b) || a.len() != b.len() { return false; }
+    match (a.modified(), b.modified()) {
+        (Ok(a), Ok(b)) if a == b => {}
+        _ => return false,
+    }
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        if (a.dev(), a.ino(), a.ctime(), a.ctime_nsec()) != (b.dev(), b.ino(), b.ctime(), b.ctime_nsec()) { return false; }
+    }
+    true
+}
+fn check_cancel(flag: &AtomicBool) -> Result<(), Failure> {
+    if flag.load(Ordering::Acquire) { Err(Failure::Cancelled) } else { Ok(()) }
+}
+fn parse(raw: &[u8]) -> Result<Snapshot, Failure> {
+    parse_status(raw).map_err(|error| {
+        if error == ai_git_inspect::ParseError::Limit { Failure::Limit } else { Failure::Invalid }
+    })
+}
+fn read_capture(path: &Path, flag: &AtomicBool) -> Result<Snapshot, Failure> {
+    check_cancel(flag)?;
+    let before = fs::symlink_metadata(path).map_err(|_| Failure::Io)?;
+    if !regular(&before) { return Err(Failure::UnsafeFile); }
+    if before.len() > MAX_BYTES as u64 { return Err(Failure::Limit); }
+    let mut file = File::open(path).map_err(|_| Failure::Io)?;
+    if !same_observation(&before, &file.metadata().map_err(|_| Failure::Io)?) { return Err(Failure::Changed); }
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        check_cancel(flag)?;
+        let n = file.read(&mut chunk).map_err(|_| Failure::Io)?;
+        if n == 0 { break; }
+        if n > MAX_BYTES.saturating_sub(bytes.len()) { return Err(Failure::Limit); }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    if bytes.len() as u64 != before.len()
+        || !same_observation(&before, &file.metadata().map_err(|_| Failure::Io)?)
+        || !same_observation(&before, &fs::symlink_metadata(path).map_err(|_| Failure::Io)?) {
+        return Err(Failure::Changed);
+    }
+    check_cancel(flag)?;
+    let snapshot = parse(&bytes)?;
+    check_cancel(flag)?;
+    Ok(snapshot)
+}
+
+pub struct GitCaptureRequest { revision: u64, path: PathBuf, cancel: Arc<AtomicBool> }
+pub struct GitCaptureCompletion { revision: u64, result: Result<Snapshot, Failure> }
+impl GitCaptureRequest {
+    pub fn revision(&self) -> u64 { self.revision }
+    pub fn run(self) -> GitCaptureCompletion {
+        GitCaptureCompletion { revision: self.revision, result: read_capture(&self.path, &self.cancel) }
+    }
+}
+
+pub(crate) struct GitCapture {
+    path: Option<PathBuf>,
+    active: bool,
+    revision: u64,
+    pending: Option<GitCaptureRequest>,
+    running: Option<(u64, Arc<AtomicBool>)>,
+    failure: Option<Failure>,
+    snapshot: Option<Snapshot>,
+    counts: [usize; 6],
+    indices: Vec<usize>,
+    filter: GitCaptureFilter,
+    start: usize,
+    selected: Option<usize>,
+    view: Display,
+}
+impl Default for GitCapture {
+    fn default() -> Self {
+        Self { path:None, active:false, revision:0, pending:None, running:None, failure:None,
+            snapshot:None, counts:[0;6], indices:Vec::new(), filter:GitCaptureFilter::All, start:0,
+            selected:None, view:Display::empty(Panel::Changes,0) }
+    }
+}
+impl Drop for GitCapture {
+    fn drop(&mut self) {
+        if let Some((_, flag)) = &self.running { flag.store(true, Ordering::Release); }
+    }
+}
+impl GitCapture {
+    pub(crate) fn configure(&mut self, path: PathBuf) { self.path = Some(path); }
+    pub(crate) fn active(&self) -> bool { self.active }
+    pub(crate) fn display(&self) -> &Display { &self.view }
+    fn advance(&mut self) -> bool {
+        let Some(next) = self.revision.checked_add(1) else { return false; };
+        self.revision = next; true
+    }
+    fn busy(&self) -> bool { self.pending.is_some() || self.running.is_some() }
+    fn cancelling(&self) -> bool {
+        self.running.as_ref().is_some_and(|(_, flag)| flag.load(Ordering::Acquire))
+    }
+    fn can(&self, command: GitCaptureCommand) -> bool {
+        use GitCaptureCommand::*;
+        if self.path.is_none() || self.revision == u64::MAX { return false; }
+        match command {
+            Open => !self.active,
+            Close => self.active,
+            Load => self.active && !self.busy(),
+            Cancel => self.active && self.busy() && !self.cancelling(),
+            Filter(filter) => self.active && self.snapshot.is_some() && self.filter != filter,
+            Previous => self.active && self.start > 0,
+            Next => self.active && self.start.saturating_add(PAGE) < self.indices.len(),
+            Select(index) => self.active && self.snapshot.is_some() && self.selected != Some(index)
+                && self.indices.get(self.start..self.start.saturating_add(PAGE).min(self.indices.len()))
+                    .is_some_and(|page| page.contains(&index)),
+        }
+    }
+    fn action(&self, command: GitCaptureCommand) -> Option<Action> {
+        self.can(command).then_some(Action::GitCapture { revision:self.revision, command })
+    }
+    pub(crate) fn controls(&self) -> Vec<ControlSpec> {
+        use GitCaptureCommand::*;
+        if self.path.is_none() { return Vec::new(); }
+        let spec = |id, label, command, selected| ControlSpec { id, label, action:self.action(command), selected };
+        if !self.active {
+            return vec![spec("git-capture-open", Text::GitCaptureOpen, Open, false)];
+        }
+        let mut controls = vec![
+            spec("git-capture-close", Text::GitCaptureClose, Close, false),
+            spec("git-capture-load", Text::GitCaptureLoad, Load, false),
+            spec("git-capture-cancel", Text::GitCaptureCancel, Cancel, false),
+        ];
+        if self.snapshot.is_some() {
+            controls.extend(GitCaptureFilter::ALL.into_iter().map(|filter|
+                spec(filter.id(), filter.label(), Filter(filter), self.filter == filter)));
+            controls.push(spec("git-capture-prev", Text::Previous, Previous, false));
+            controls.push(spec("git-capture-next", Text::Next, Next, false));
+        }
+        controls
+    }
+    fn clear_snapshot(&mut self) {
+        self.snapshot = None; self.indices.clear(); self.counts = [0;6]; self.start = 0;
+        self.filter = GitCaptureFilter::All; self.selected = None;
+    }
+    fn cancel(&mut self) {
+        self.pending = None;
+        if let Some((_, flag)) = &self.running { flag.store(true, Ordering::Release); }
+        self.clear_snapshot();
+        self.failure = Some(Failure::Cancelled);
+    }
+    pub(crate) fn leave(&mut self) {
+        if !self.active { let _ = self.advance(); return; }
+        self.cancel();
+        self.active = false;
+        self.failure = None;
+        self.view = Display::empty(Panel::Changes,0);
+        let _ = self.advance();
+    }
+    fn reindex(&mut self) {
+        self.indices = self.snapshot.as_ref().map_or_else(Vec::new, |snapshot|
+            snapshot.entries.iter().enumerate().filter_map(|(i,e)| self.filter.matches(e).then_some(i)).collect());
+        self.start = 0;
+        self.selected = None;
+    }
+    pub(crate) fn apply(&mut self, revision: u64, command: GitCaptureCommand, locale: Locale) -> bool {
+        use GitCaptureCommand::*;
+        if revision != self.revision || !self.can(command) || !self.advance() { return false; }
+        match command {
+            Open => { self.active = true; self.failure = None; }
+            Close => { self.cancel(); self.active = false; self.failure = None; }
+            Load => {
+                let Some(path) = self.path.clone() else { return false; };
+                self.clear_snapshot(); self.failure = None;
+                self.pending = Some(GitCaptureRequest { revision:self.revision, path, cancel:Arc::new(AtomicBool::new(false)) });
+            }
+            Cancel => self.cancel(),
+            Filter(filter) => { self.filter = filter; self.reindex(); }
+            Previous => { self.start = self.start.saturating_sub(PAGE); self.selected = None; }
+            Next => { self.start += PAGE; self.selected = None; }
+            Select(index) => self.selected = Some(index),
+        }
+        self.rebuild(locale);
+        true
+    }
+    pub(crate) fn ready(&self) -> bool { self.pending.is_some() && self.running.is_none() }
+    pub(crate) fn take(&mut self) -> Option<GitCaptureRequest> {
+        if !self.ready() { return None; }
+        let request = self.pending.take()?;
+        self.running = Some((request.revision, Arc::clone(&request.cancel)));
+        Some(request)
+    }
+    pub(crate) fn complete(&mut self, completion: GitCaptureCompletion, locale: Locale) -> bool {
+        let Some((running, flag)) = &self.running else { return false; };
+        if *running != completion.revision { return false; }
+        let cancelled = flag.load(Ordering::Acquire) || !self.active;
+        self.running = None;
+        self.clear_snapshot();
+        self.failure = None;
+        if cancelled {
+            if self.active { self.failure = Some(Failure::Cancelled); }
+        } else {
+            match completion.result {
+                Ok(snapshot) => {
+                    for entry in &snapshot.entries {
+                        for filter in GitCaptureFilter::ALL {
+                            if filter.matches(entry) { self.counts[filter.index()] += 1; }
+                        }
+                    }
+                    self.snapshot = Some(snapshot);
+                    self.reindex();
+                }
+                Err(failure) => self.failure = Some(failure),
+            }
+        }
+        let _ = self.advance();
+        self.rebuild(locale);
+        true
+    }
+    pub(crate) fn failed(&self)->bool{self.active&&self.failure.is_some_and(|f|f!=Failure::Cancelled)}
+    pub(crate) fn start_failed(&mut self, revision: u64, locale: Locale) -> bool {
+        self.complete(GitCaptureCompletion { revision, result:Err(Failure::Worker) }, locale)
+    }
+    pub(crate) fn rebuild(&mut self, locale: Locale) {
+        let mut view = Display::empty(Panel::Changes,self.start);
+        if self.active {
+            view.loading = self.busy();
+            if !view.loading {
+                view.error = self.failure.map(|e| failure_text(locale,e).into());
+            }
+            if let Some(snapshot) = &self.snapshot {
+                let end = self.start.saturating_add(PAGE).min(self.indices.len());
+                let rows = self.indices.get(self.start..end).unwrap_or_default().iter().filter_map(|&index| {
+                    let entry = snapshot.entries.get(index)?;
+                    let mark = if self.selected == Some(index) { "▶ " } else { "  " };
+                    let original = entry.original_path.as_ref().map_or_else(String::new, |old|
+                        format!(" ← {}",escaped(old,PREVIEW_BYTES)));
+                    Some(Row { index, text:format!("{mark}{} · {} · {}{original}",code(entry),kind(locale,entry),escaped(&entry.path,PREVIEW_BYTES)),
+                        action:self.action(GitCaptureCommand::Select(index)), diff:None, diff_pair:None, terminal:None,
+                        chat:None, code:None, fold_action:None })
+                }).collect();
+                view.rows = Arc::new(rows);
+                view.has_more = end < self.indices.len();
+            }
+        }
+        self.view = view;
+    }
+    pub(crate) fn summary(&self, locale: Locale) -> Vec<String> {
+        if !self.active { return Vec::new(); }
+        let mut lines = vec![tr(locale,"Offline Git status capture · not a live repository",
+            "Captura Git offline · no es un repositorio en vivo").into()];
+        if self.busy() {
+            lines.push(if self.cancelling() { tr(locale,"Cancelling; waiting for current I/O","Cancelando; esperando a la E/S actual") }
+                else { tr(locale,"Reading capture…","Leyendo captura…") }.into());
+            return lines;
+        }
+        if let Some(failure) = self.failure {
+            lines.push(failure_text(locale,failure).into());
+            return lines;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            lines.push(tr(locale,"Read the configured file explicitly. No Git command will run.",
+                "Lee explícitamente el archivo configurado. No se ejecutará ningún comando Git.").into());
+            return lines;
+        };
+        let branch = match &snapshot.branch {
+            Branch::Named(name) => escaped(name,PREVIEW_BYTES),
+            Branch::Detached => tr(locale,"Detached HEAD","HEAD separado").into(),
+        };
+        let head = match &snapshot.head {
+            Head::Unborn => tr(locale,"No commit yet","Sin commit todavía").into(),
+            Head::Commit(id) => escaped(id.as_bytes(),64),
+        };
+        lines.push(format!("{}: {branch} · HEAD: {head}",tr(locale,"Branch","Rama")));
+        if let Some(tracking) = &snapshot.tracking {
+            let count = |n: Option<u64>| n.map_or_else(|| tr(locale,"unknown","desconocido").into(), |v| v.to_string());
+            lines.push(format!("{}: {} · +{} / -{}",tr(locale,"Upstream","Remota"),escaped(&tracking.upstream,PREVIEW_BYTES),
+                count(tracking.ahead),count(tracking.behind)));
+        } else {
+            lines.push(tr(locale,"No upstream reported","No se informa de rama remota").into());
+        }
+        lines.push(GitCaptureFilter::ALL.into_iter().map(|filter|
+            format!("{}: {}",locale.text(filter.label()),self.counts[filter.index()])).collect::<Vec<_>>().join(" · "));
+        lines.push(format!("{}: {} · {}–{} / {} · {}",tr(locale,"Filter","Filtro"),locale.text(self.filter.label()),
+            if self.indices.is_empty(){0}else{self.start+1}, self.start.saturating_add(PAGE).min(self.indices.len()),self.indices.len(),
+            tr(locale,"Staged and unstaged may overlap","Preparadas y sin preparar pueden solaparse")));
+        if let Some(entry) = self.selected.and_then(|index| snapshot.entries.get(index)) {
+            lines.push(format!("{}: {} · {}",tr(locale,"Selected","Seleccionada"),code(entry),escaped(&entry.path,DETAIL_BYTES)));
+            if let Some(old) = &entry.original_path { lines.push(format!("{}: {}",tr(locale,"Original path","Ruta original"),escaped(old,DETAIL_BYTES))); }
+            if let Some(score) = entry.similarity { lines.push(format!("{}: {score}%",tr(locale,"Similarity","Similitud"))); }
+            if !entry.modes.is_empty() {
+                lines.push(format!("{}: {}", tr(locale,"Modes in capture order","Modos en orden de captura"),entry.modes.join(" / ")));
+            }
+            if !entry.objects.is_empty() {
+                lines.push(format!("{}: {}", tr(locale,"Object IDs in capture order","IDs de objetos en orden de captura"),entry.objects.join(" / ")));
+            }
+            if let Some(sub) = entry.submodule {
+                lines.push(format!("{}: {}={} · {}={} · {}={}",tr(locale,"Submodule","Submódulo"),
+                    tr(locale,"commit changed","commit cambiado"),sub.commit_changed,
+                    tr(locale,"tracked dirty","cambios con seguimiento"),sub.tracked_dirty,
+                    tr(locale,"untracked dirty","cambios sin seguimiento"),sub.untracked_dirty));
+            }
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn raw(entries: &[u8]) -> Vec<u8> {
+        let mut v = b"# branch.oid (initial)\0# branch.head develop\0".to_vec();
+        v.extend_from_slice(entries); v
+    }
+    fn configured() -> GitCapture {
+        let mut c=GitCapture::default(); c.configure(PathBuf::from("capture")); c
+    }
+    fn apply(c: &mut GitCapture, command: GitCaptureCommand) -> bool { c.apply(c.revision,command,Locale::En) }
+    fn inject(c: &mut GitCapture, snapshot: Snapshot) {
+        assert!(apply(c,GitCaptureCommand::Open));
+        assert!(apply(c,GitCaptureCommand::Load));
+        let Some(request)=c.take() else { panic!("missing capture work"); };
+        assert!(c.complete(GitCaptureCompletion{revision:request.revision,result:Ok(snapshot)},Locale::En));
+    }
+    #[test]
+    fn escaped_bytes_never_render_controls_or_ambiguous_backslash() {
+        assert_eq!(escaped(b"a\\b\"\x1b\n\xff",20), "\"a\\\\b\\\"\\x1b\\x0a\\xff\"");
+        assert!(escaped("a\u{202e}".as_bytes(),20).is_ascii());
+        assert_eq!(escaped(b"abcdef",3),"\"abc\" … [6 bytes]");
+    }
+    #[test]
+    fn complete_porcelain_required_and_counts_overlap() -> Result<(), Failure> {
+        let oid="0".repeat(40);
+        let input=format!("1 MM N... 100644 100644 100644 {oid} {oid} both.rs\0? new\0! ignored\0");
+        let s=parse(&raw(input.as_bytes()))?;
+        let mut c=configured(); inject(&mut c,s);
+        assert_eq!(c.counts,[3,1,1,0,1,1]);
+        assert!(c.summary(Locale::En).join(" ").contains("may overlap"));
+        assert!(parse(&raw(b"? incomplete")).is_err());
+        Ok(())
+    }
+    #[test]
+    fn pages_filters_and_selection_use_exact_revision() -> Result<(), Failure> {
+        let entries=(0..103).map(|i|format!("? file-{i}\0")).collect::<String>();
+        let mut c=configured(); inject(&mut c,parse(&raw(entries.as_bytes()))?);
+        assert_eq!(c.display().rows.len(),50);
+        let rev=c.revision;
+        assert!(apply(&mut c,GitCaptureCommand::Next));
+        assert!(!c.apply(rev,GitCaptureCommand::Select(0),Locale::En));
+        assert!(!apply(&mut c,GitCaptureCommand::Select(0)));
+        assert!(apply(&mut c,GitCaptureCommand::Select(50)));
+        assert!(c.summary(Locale::Es).join(" ").contains("file-50"));
+        assert!(apply(&mut c,GitCaptureCommand::Next));
+        assert_eq!(c.display().rows.len(),3);
+        assert!(!apply(&mut c,GitCaptureCommand::Next));
+        assert!(apply(&mut c,GitCaptureCommand::Filter(GitCaptureFilter::Conflict)));
+        assert!(c.display().rows.is_empty());
+        assert!(c.summary(Locale::En).join(" ").contains("0–0 / 0"));
+        Ok(())
+    }
+    #[test]
+    fn cancelled_result_never_returns_after_reopen() -> Result<(), Failure> {
+        let mut c=configured(); assert!(apply(&mut c,GitCaptureCommand::Open));
+        assert!(apply(&mut c,GitCaptureCommand::Load));
+        let Some(request)=c.take() else { panic!("missing capture work"); };
+        c.leave(); assert!(request.cancel.load(Ordering::Acquire));
+        assert!(apply(&mut c,GitCaptureCommand::Open));
+        assert!(!apply(&mut c,GitCaptureCommand::Load));
+        assert!(c.complete(GitCaptureCompletion{revision:request.revision,result:Ok(parse(&raw(b"? late\0"))?)},Locale::En));
+        assert!(c.snapshot.is_none());
+        assert!(!c.complete(GitCaptureCompletion{revision:request.revision,result:Err(Failure::Worker)},Locale::En));
+        assert!(apply(&mut c,GitCaptureCommand::Load));
+        Ok(())
+    }
+    #[test]
+    fn failed_reload_clears_previous_snapshot_and_releases_worker() -> Result<(), Failure> {
+        let mut c=configured(); inject(&mut c,parse(&raw(b"? old\0"))?);
+        assert!(apply(&mut c,GitCaptureCommand::Load)); assert!(c.snapshot.is_none());
+        let Some(request)=c.take() else { panic!("missing capture work"); };
+        assert!(!c.start_failed(request.revision()+1,Locale::En));
+        assert!(c.start_failed(request.revision(),Locale::En));
+        assert!(c.display().error.is_some()); assert!(apply(&mut c,GitCaptureCommand::Load));
+        Ok(())
+    }
+    #[test]
+    fn startup_configuration_is_passive_and_requires_final_pair() -> io::Result<()> {
+        let args=|v:&[&str]| v.iter().map(|x|OsString::from(*x)).collect();
+        let (rest,path)=split_startup_args(args(&["fixture","--git-status-capture","status.z"]))?;
+        assert_eq!(rest,vec![OsString::from("fixture")]);
+        assert_eq!(path,Some(PathBuf::from("status.z")));
+        assert!(split_startup_args(args(&["fixture","--git-status-capture"])).is_err());
+        assert!(split_startup_args(args(&["fixture","--git-status-capture","x","--git-status-capture","y"])).is_err());
+        let c=configured(); assert!(!c.active()); assert!(!c.ready());
+        Ok(())
+    }
+    #[test]
+    fn reads_only_bounded_regular_capture_and_honors_cancel() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        let path=temp.path().join("capture");
+        fs::write(&path,raw(b"? test\0"))?;
+        let flag=AtomicBool::new(false);
+        assert!(read_capture(&path,&flag).is_ok_and(|s|s.entries.len()==1));
+        assert!(matches!(read_capture(temp.path(),&flag),Err(Failure::UnsafeFile)));
+        fs::write(&path,vec![0;MAX_BYTES+1])?;
+        assert!(matches!(read_capture(&path,&flag),Err(Failure::Limit)));
+        flag.store(true,Ordering::Release);
+        assert!(matches!(read_capture(&path,&flag),Err(Failure::Cancelled)));
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn final_symlink_is_rejected() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        let path=temp.path().join("capture"); fs::write(&path,raw(b"? test\0"))?;
+        let alias=temp.path().join("alias"); std::os::unix::fs::symlink(&path,&alias)?;
+        assert!(matches!(read_capture(&alias,&AtomicBool::new(false)),Err(Failure::UnsafeFile)));
+        Ok(())
+    }
+}

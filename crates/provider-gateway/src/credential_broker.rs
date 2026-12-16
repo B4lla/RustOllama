@@ -5,6 +5,8 @@
 //! and user, verify live receipts, persist intent and serialize effect/revoke.
 pub mod anchor;
 pub mod connector_adapter;
+#[cfg(feature = "connector-mcp")]
+pub mod mcp_adapter;
 #[cfg(feature = "connector-https")]
 pub mod connector_https;
 pub mod git_adapter;
@@ -217,7 +219,7 @@ fn check(access: &Access, live: &Live, now: u64) -> Result<(), Error> {
             }
         }
         (Operation::Connector(c), Service::Connector, None) => {
-            if !c.valid_for(&access.credential.account) {
+            if !c.valid_for(&access.credential.account) || !c.valid_access(access, now) {
                 return Err(Error::Scope);
             }
         }
@@ -494,11 +496,15 @@ impl Broker {
         if !(1..=MAX_TTL).contains(&ttl_ms) {
             return Err(Error::Limit);
         }
-        let expires_ms = now
+        let mut expires_ms = now
             .checked_add(ttl_ms)
             .ok_or(Error::Limit)?
             .min(live.valid_until_ms)
             .min(access.job.deadline_ms);
+        if let Operation::Connector(c)=&access.operation {
+            if let Some(deadline)=c.deadline_ms(){expires_ms=expires_ms.min(deadline);}
+        }
+        if expires_ms<=now{return Err(Error::Stale);}
         Ok(Review {
             access,
             broker_epoch: self.epoch,
@@ -654,6 +660,9 @@ impl Broker {
         if let Operation::Native(n) = &access.operation {
             deadline = deadline.min(n.thread.binding().valid_until_ms);
         }
+        if let Operation::Connector(c)=&access.operation {
+            if let Some(limit)=c.deadline_ms(){deadline=deadline.min(limit).min(g.expires_ms);}
+        }
         if deadline <= now {
             return Err(Error::Stale);
         }
@@ -723,6 +732,9 @@ impl Broker {
         r: ResultMetadata,
         live: &Live,
     ) -> Result<(), Error> {
+        self.finish_checked(now,d,r,live,false)
+    }
+    fn finish_checked(&mut self,now:u64,d:Dispatch,r:ResultMetadata,live:&Live,_mcp_verified:bool)->Result<(),Error>{
         self.revalidate(now, &d, live)?;
         let e = self
             .entries
@@ -731,6 +743,11 @@ impl Broker {
             .ok_or(Error::Stale)?;
         if e.phase != Phase::Dispatched || e.review.access != d.access {
             return Err(Error::State);
+        }
+        #[cfg(feature="connector-mcp")]
+        if matches!(&d.access.operation,Operation::Connector(c) if c.requires_typed_completion())!=_mcp_verified{
+            self.transition(d.grant.id,Phase::Unknown,None,None)?;
+            return Err(Error::Evidence);
         }
         if r.grant != d.grant {
             self.transition(d.grant.id, Phase::Unknown, None, None)?;
@@ -877,6 +894,22 @@ impl Broker {
         e.local_secret_claimed = true;
         Ok(true)
     }
+    /// Conservative completeness check includes historical locator bindings
+    /// and all in-memory grants. Revocation alone is not terminal evidence.
+    fn connector_account_indices(&self,provider:&str)->BTreeSet<AccountIndex>{
+        self.locator_accounts.values().map(|(a,_,_)|a.clone())
+            .chain(self.entries.values().map(|e|account_index(&e.review.access.credential.account)))
+            .filter(|a|a.1==provider).collect()
+    }
+    fn connector_accounts_retired(&self,provider:&str)->bool{
+        let retired=|a:&AccountIndex|a.1!=provider||self.revoked_accounts.contains(a);
+        self.locator_accounts.values().all(|(a,_,_)|retired(a))
+            &&self.entries.values().all(|e|{
+                let a=account_index(&e.review.access.credential.account);
+                retired(&a)&&(a.1!=provider||!matches!(e.phase,Phase::Issued|Phase::Dispatched|Phase::Unknown))
+            })
+    }
+
     pub fn has_unresolved_credential(&self, credential: Hash) -> bool {
         self.entries.values().any(|e| {
             e.review.access.credential.id == credential
@@ -923,5 +956,23 @@ impl Broker {
         }
         self.evidence.insert(evidence.as_str().to_owned());
         self.transition(g.id, Phase::Reconciled, Some(evidence), None)
+    }
+}
+
+#[cfg(test)]
+mod connector_retirement_tests {
+    use super::*;
+    #[test]
+    fn historical_locator_requires_exact_account_revocation() -> Result<(),Error> {
+        let mut broker=Broker::new([1;32],10)?;
+        let account=AccountKey{owner:ai_domain::OwnerId::parse("owner").map_err(|_|Error::Invalid)?,
+            provider:crate::ProviderId::parse("stripe").map_err(|_|Error::Invalid)?,
+            account:crate::AccountId::parse("account").map_err(|_|Error::Invalid)?};
+        broker.locator_accounts.insert([2;32],(account_index(&account),Service::Connector,1));
+        assert!(!broker.connector_accounts_retired("stripe"));
+        assert!(broker.connector_accounts_retired("neon"));
+        let _=broker.revoke_account(11,&account)?;
+        assert!(broker.connector_accounts_retired("stripe"));
+        Ok(())
     }
 }

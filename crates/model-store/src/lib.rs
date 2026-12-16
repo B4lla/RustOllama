@@ -1,6 +1,15 @@
 //! Standalone, offline CAS laboratory. Private trusted directory, one cooperating
 //! writer, no runtime consumers, no downloads or destructive garbage collection.
+pub mod acquisition;
+pub mod catalog;
 pub mod compatibility;
+pub mod inventory;
+pub mod marketplace;
+pub mod ollama;
+pub mod remote;
+#[cfg(feature = "shared-cas-lab")]
+pub mod shared;
+pub mod upstream;
 
 use ai_gguf_format::Metadata;
 use fs2::FileExt;
@@ -31,6 +40,13 @@ pub enum Error {
     Integrity,
     Exists,
     Schema,
+    Stale,
+    Missing,
+    State,
+    Unsupported,
+    Protocol,
+    Database,
+    Scope,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -275,6 +291,19 @@ impl Store {
                 private_dir(&root.join(name))?;
             }
         }
+        // Never create a catalogue during the existing-only runtime path.
+        // Old stores can still verify immutable manifests; catalogue lookup
+        // requires the references directory and fails if it is absent.
+        let references = root.join("references");
+        if initialize {
+            ensure_dir(&references)?;
+        } else {
+            match fs::symlink_metadata(&references) {
+                Ok(_) => private_dir(&references)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(Self { lock, root })
     }
     fn blob(&self, id: &str) -> Result<PathBuf> {
@@ -313,6 +342,18 @@ impl Store {
         limits: Limits,
         progress: impl FnMut(u64) -> bool,
     ) -> Result<Imported> {
+        self.import_checked(source_path, source, expected, None, limits, progress)
+    }
+
+    fn import_checked(
+        &self,
+        source_path: &Path,
+        source: Option<&str>,
+        expected: Option<&str>,
+        expected_size: Option<u64>,
+        limits: Limits,
+        progress: impl FnMut(u64) -> bool,
+    ) -> Result<Imported> {
         if limits.max_import_bytes == 0
             || limits.max_committed_blob_bytes == 0
             || limits.metadata_bytes < 25
@@ -326,6 +367,9 @@ impl Store {
             return Err(Error::Limit);
         }
         let source_size = existing(source_path)?.len();
+        if expected_size.is_some_and(|n| n != source_size) {
+            return Err(Error::Integrity);
+        }
         if source_size > limits.max_import_bytes {
             return Err(Error::Limit);
         }
@@ -435,8 +479,25 @@ impl Store {
     /// Create-only tag. Updating/deleting references waits for lease/GC design.
     pub fn tag(&self, tag: &str, id: &str) -> Result<()> {
         let path = self.tag_path(tag)?;
-        if regular(&path)?.is_some() {
+        if regular(&path)?.is_some() || self.catalog_tag(tag)?.is_some() {
             return Err(Error::Exists);
+        }
+        let summary = self.reference_summary()?;
+        // Freeze the legacy baseline after the first event. A later tag
+        // creation is a journal event, not an edit to the baseline.
+        if summary.head.generation != 0 {
+            self.change_reference(
+                &summary.head,
+                catalog::Change::SetTag {
+                    tag: tag.into(),
+                    expected: None,
+                    manifest: id.into(),
+                },
+            )?;
+            return Ok(());
+        }
+        if summary.tags >= catalog::MAX_INVENTORY {
+            return Err(Error::Limit);
         }
         self.verify(id)?;
         let mut temp = NamedTempFile::new_in(self.root.join("staging"))?;
@@ -444,10 +505,9 @@ impl Store {
         publish(temp, &path)
     }
     pub fn resolve_tag(&self, tag: &str) -> Result<String> {
-        let bytes = read_record(&self.tag_path(tag)?)?;
-        let id = String::from_utf8(bytes).map_err(|_| Error::InvalidId)?;
-        self.inspect(&id)?;
-        Ok(id)
+        self.catalog_tag(tag)?
+            .and_then(|v| v.current)
+            .ok_or(Error::Missing)
     }
     /// Enumerate at most `max` manifests, rejecting rather than returning an incomplete list.
     pub fn list(&self, max: usize) -> Result<Vec<String>> {

@@ -3,11 +3,34 @@
 #[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
 mod browser_serve;
 #[cfg(target_os = "linux")]
+mod canonical_metadata;
+#[cfg(target_os = "linux")]
+mod canonical_storage;
+#[cfg(target_os = "linux")]
 mod catalog;
+#[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
+mod claude_profiles;
+#[cfg(all(windows, feature = "claude-windows-profile-lab"))]
+mod claude_windows_profiles;
+#[cfg(all(windows, feature = "windows-product-ipc"))]
+mod windows_catalogue_child;
+#[cfg(all(windows,feature="windows-product-credentials"))]
+mod windows_product_setup;
+#[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+mod claude_read;
 #[cfg(target_os = "linux")]
 mod diagnostic;
+#[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+mod codex_runtime_cli;
 #[cfg(target_os = "linux")]
 use ai_daemon::agent_catalog;
+#[cfg(any(
+    all(windows, feature = "windows-cas-backup-lab"),
+    all(target_os = "linux", feature = "linux-cas-backup-lab")
+))]
+mod cas_backup;
+#[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+mod f24_startup;
 #[cfg(target_os = "linux")]
 mod history;
 #[cfg(target_os = "linux")]
@@ -25,6 +48,10 @@ mod remote_subagent;
 mod rpc_preview;
 #[cfg(target_os = "linux")]
 mod rpc_profiles;
+#[cfg(feature = "scheduler-local-service-lab")]
+mod scheduler_lab;
+#[cfg(all(target_os = "linux", feature = "linux-scheduler-project-view"))]
+mod scheduler_project_view;
 #[cfg(target_os = "linux")]
 mod sessions;
 mod stop_signals;
@@ -46,7 +73,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon lab-supervise-maintenance <private-data-directory> (explicit fixed-job batch)\n  ai-daemon lab-supervise-scheduled-maintenance <private-data-directory> (fixed batch, one bounded future-window wait)\n  ai-daemon status <private-data-directory>\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon lab-recover-ipc-socket <private-data-directory> --confirm (Linux offline)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon bind-local-owner <private-data-directory> <owner> (Linux offline, explicit)\n  ai-daemon ipc-owner-summary <private-data-directory> (Linux read-only)\n  ai-daemon grant-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon revoke-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon ack-local-replay <private-data-directory> <run> <client> <sequence> (Linux offline)\n  ai-daemon ipc-replay-next <private-data-directory> <run> <client> (Linux read-only)\n  ai-daemon lab-create-chat <dir> <chat> (Linux offline)\n  ai-daemon lab-append-message <dir> <chat> <message> <user|assistant> (Linux offline, UTF-8 stdin)\n  ai-daemon lab-list-chats <dir> [after-chat] (Linux offline)\n  ai-daemon lab-read-messages <dir> <chat> <after-seq> (Linux offline)\n  ai-daemon lab-delete-chat <dir> <chat> --confirm (Linux offline)\n  ai-daemon lab-create-session <dir> <session> <chat> (Linux offline)\n  ai-daemon lab-close-session <dir> <session> (Linux offline)\n  ai-daemon lab-list-sessions <dir> [after-session] (Linux offline)\n  ai-daemon lab-run-session <dir> <run> (Linux offline, read-only reference)\n  ai-daemon lab-create-workspace <dir> <workspace> (Linux offline)\n  ai-daemon lab-create-project <dir> <project> <workspace> (Linux offline)\n  ai-daemon lab-bind-project <dir> <chat> <project> (Linux offline)\n  ai-daemon lab-retire-workspace <dir> <workspace> --confirm (Linux offline)\n  ai-daemon lab-retire-project <dir> <project> --confirm (Linux offline)\n  ai-daemon lab-list-workspaces <dir> [after-workspace] (Linux offline)\n  ai-daemon lab-list-projects <dir> <workspace> [after-project] (Linux offline)\n  ai-daemon lab-chat-project <dir> <chat> (Linux offline)\n  ai-daemon lab-session-project <dir> <session> (Linux offline)\n  ai-daemon lab-set-preference <dir> <global|workspace|project|session> <id> <theme|language> <value> (Linux offline)\n  ai-daemon lab-set-rpc-profile <dir> <name> (Linux offline, bounded JSON stdin)\n  ai-daemon lab-get-rpc-profile <dir> <name> (Linux offline)\n  ai-daemon lab-preview-rpc-profile <dir> <name> (Linux offline, fixture JSON stdin)\n  ai-daemon lab-list-rpc-profiles <dir> (Linux offline)\n  ai-daemon lab-clear-rpc-profile <dir> <name> --confirm (Linux offline)\n  ai-daemon lab-rpc-status <dir> <incarnation> <job> (Linux offline, read-only)\n  ai-daemon lab-rpc-recovery-queue <dir> (Linux offline, read-only)\n  ai-daemon lab-rpc-schedule-history <dir> (Linux offline, read-only)\n  ai-daemon lab-rpc-quarantine <dir> <incarnation> <job> --confirm (Linux offline, no physical dispatch)\n  ai-daemon lab-rpc-reservation-intent <dir> <incarnation> <job> (Linux offline, read-only)\n  ai-daemon lab-clear-preference <dir> <scope-kind> <id> <key> (Linux offline)\n  ai-daemon lab-resolve-preference <dir> <scope-kind> <id> <key> (Linux offline)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon lab-storage-diagnose <private-data-directory> [private-backup-directory] (Linux, observation only)\n  ai-daemon queue-check-job <private-data-directory> <job>\n  ai-daemon lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>\n  ai-daemon lab-expire-check-windows <dir> (up to 128)\n  ai-daemon run-check-job <private-data-directory> <job>\n  ai-daemon check-job-status <private-data-directory> <job>\n  ai-daemon cancel-check-job <private-data-directory> <job>\n  ai-daemon recover-check-jobs <private-data-directory>\n  ai-daemon lab-check-job-history <private-data-directory> <job> (offline)\n  ai-daemon lab-check-job-summary <private-data-directory> (offline)\n  ai-daemon lab-list-check-jobs <private-data-directory> [after-job] (offline, 16 per page)\n  ai-daemon lab-backup-preflight <private-data-directory> (offline, SQLite counts only)\n  ai-daemon lab-backup-rotation-preview (bounded fixture JSON stdin; no deletion)\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n  ai-daemon lab-audit-restore <current-authority-dir> <isolated-candidate-dir> (Linux offline, metadata only)\n  ai-daemon lab-check-queue <dir> (read-only UTC snapshot)\n  ai-daemon lab-list-pending-check-jobs <dir> [after-job] (offline, 16 per page)\n  ai-daemon lab-list-check-windows <dir> [after-job]\n  ai-daemon lab-check-details <dir> <all|pending|scheduled> [after-job]\n  ai-daemon lab-queue-check-batch <dir> <job>... (1-16 IDs)\n  ai-daemon lab-schedule-check-batch <dir> <start-utc-ms> <end-utc-ms> <job>...\n  ai-daemon lab-cancel-check-batch <dir> --confirm <job>...\n  ai-daemon subagents --help (Linux offline; configure profiles for an existing chat)\n  ai-daemon f15-remote-serve | f15-remote-run (Linux; one-shot operator-pinned SSH)\n  ai-daemon lab-agent-catalog --help (Linux offline; profiles and delegation metadata)\n  ai-daemon lab-serve-browser <dir> <model-sha> <tokenizer-sha> <template-tools-sha> (Linux browser-session-lab)\n  ai-daemon lab-browser-request <dir> attach <session> (Linux browser-session-lab)\n  ai-daemon lab-browser-request <dir> <handle> <seq> <revision> <op> [args] (Linux browser-session-lab)\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
+const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon lab-supervise-maintenance <private-data-directory> (explicit fixed-job batch)\n  ai-daemon lab-supervise-scheduled-maintenance <private-data-directory> (fixed batch, one bounded future-window wait)\n  ai-daemon status <private-data-directory>\n  ai-daemon lab-cas-backup-help (opt-in CAS backup laboratory)\n  ai-daemon lab-scheduler --help (opt-in scheduler-local-service-lab; separate private roots)\n  ai-daemon lab-project-scheduler <data> <scheduler-root> <project> jobs|occurrences|history ... (Linux opt-in, metadata only)\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon lab-serve-browser <dir> <model-sha> <tokenizer-sha> <template-tools-sha> (Linux browser-session-lab)\n  ai-daemon lab-browser-request <dir> attach <session> (Linux browser-session-lab)\n  ai-daemon lab-browser-request <dir> <handle> <seq> <revision> <op> [args] (Linux browser-session-lab)\n  ai-daemon lab-recover-ipc-socket <private-data-directory> --confirm (Linux offline)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon bind-local-owner <private-data-directory> <owner> (Linux offline, explicit)\n  ai-daemon ipc-owner-summary <private-data-directory> (Linux read-only)\n  ai-daemon grant-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon revoke-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon ack-local-replay <private-data-directory> <run> <client> <sequence> (Linux offline)\n  ai-daemon ipc-replay-next <private-data-directory> <run> <client> (Linux read-only)\n  ai-daemon lab-create-chat <dir> <chat> (Linux offline)\n  ai-daemon lab-create-named-chat <dir> <chat> (Linux offline, UTF-8 title stdin, no newline)\n  ai-daemon lab-rename-chat <dir> <chat> (Linux offline, UTF-8 title stdin, no newline)\n  ai-daemon lab-list-named-chats <dir> [after-chat] (Linux offline, escaped titles)\n  ai-daemon lab-append-message <dir> <chat> <message> <user|assistant> (Linux offline, UTF-8 stdin)\n  ai-daemon lab-list-chats <dir> [after-chat] (Linux offline)\n  ai-daemon lab-read-messages <dir> <chat> <after-seq> (Linux offline)\n  ai-daemon lab-delete-chat <dir> <chat> --confirm (Linux offline)\n  ai-daemon lab-create-session <dir> <session> <chat> (Linux offline)\n  ai-daemon lab-close-session <dir> <session> (Linux offline)\n  ai-daemon lab-list-sessions <dir> [after-session] (Linux offline)\n  ai-daemon lab-run-session <dir> <run> (Linux offline, read-only reference)\n  ai-daemon lab-create-workspace <dir> <workspace> (Linux offline)\n  ai-daemon lab-create-project <dir> <project> <workspace> (Linux offline)\n  ai-daemon lab-rename-project <dir> <project> (Linux offline, UTF-8 name stdin, no newline)\n  ai-daemon lab-canonical-metadata --help (Linux offline, canonical metadata only)\n  ai-daemon lab-canonical-storage --help (Linux offline, explicit canonical CAS)\n  ai-daemon lab-list-named-projects <dir> <workspace> [after-project] (Linux offline, escaped names)\n  ai-daemon lab-bind-project <dir> <chat> <project> (Linux offline)\n  ai-daemon lab-retire-workspace <dir> <workspace> --confirm (Linux offline)\n  ai-daemon lab-retire-project <dir> <project> --confirm (Linux offline)\n  ai-daemon lab-list-workspaces <dir> [after-workspace] (Linux offline)\n  ai-daemon lab-list-projects <dir> <workspace> [after-project] (Linux offline)\n  ai-daemon lab-chat-project <dir> <chat> (Linux offline)\n  ai-daemon lab-session-project <dir> <session> (Linux offline)\n  ai-daemon lab-set-preference <dir> <global|workspace|project|session> <id> <theme|language> <value> (Linux offline)\n  ai-daemon lab-set-rpc-profile <dir> <name> (Linux offline, bounded JSON stdin)\n  ai-daemon lab-get-rpc-profile <dir> <name> (Linux offline)\n  ai-daemon lab-preview-rpc-profile <dir> <name> (Linux offline, fixture JSON stdin)\n  ai-daemon lab-list-rpc-profiles <dir> (Linux offline)\n  ai-daemon lab-clear-rpc-profile <dir> <name> --confirm (Linux offline)\n  ai-daemon lab-rpc-status <dir> <incarnation> <job> (Linux offline, read-only)\n  ai-daemon lab-rpc-recovery-queue <dir> (Linux offline, read-only)\n  ai-daemon lab-rpc-schedule-history <dir> (Linux offline, read-only)\n  ai-daemon lab-rpc-quarantine <dir> <incarnation> <job> --confirm (Linux offline, no physical dispatch)\n  ai-daemon lab-rpc-reservation-intent <dir> <incarnation> <job> (Linux offline, read-only)\n  ai-daemon lab-clear-preference <dir> <scope-kind> <id> <key> (Linux offline)\n  ai-daemon lab-resolve-preference <dir> <scope-kind> <id> <key> (Linux offline)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon lab-storage-diagnose <private-data-directory> [private-backup-directory] (Linux, observation only)\n  ai-daemon queue-check-job <private-data-directory> <job>\n  ai-daemon lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>\n  ai-daemon lab-expire-check-windows <dir> (up to 128)\n  ai-daemon run-check-job <private-data-directory> <job>\n  ai-daemon check-job-status <private-data-directory> <job>\n  ai-daemon cancel-check-job <private-data-directory> <job>\n  ai-daemon recover-check-jobs <private-data-directory>\n  ai-daemon lab-check-job-history <private-data-directory> <job> (offline)\n  ai-daemon lab-check-cancel-reason <private-data-directory> <job> (offline, read-only)\n  ai-daemon lab-check-job-summary <private-data-directory> (offline)\n  ai-daemon lab-list-check-jobs <private-data-directory> [after-job] (offline, 16 per page)\n  ai-daemon lab-backup-preflight <private-data-directory> (offline, SQLite counts only)\n  ai-daemon lab-backup-rotation-preview (bounded fixture JSON stdin; no deletion)\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n  ai-daemon lab-audit-restore <current-authority-dir> <isolated-candidate-dir> (Linux offline, metadata only)\n  ai-daemon lab-check-queue <dir> (read-only UTC snapshot)\n  ai-daemon lab-list-pending-check-jobs <dir> [after-job] (offline, 16 per page)\n  ai-daemon lab-list-check-windows <dir> [after-job]\n  ai-daemon lab-check-details <dir> <all|pending|scheduled> [after-job]\n  ai-daemon lab-queue-check-batch <dir> <job>... (1-16 IDs)\n  ai-daemon lab-schedule-check-batch <dir> <start-utc-ms> <end-utc-ms> <job>...\n  ai-daemon lab-cancel-check-batch <dir> --confirm <job>...\n  ai-daemon subagents --help (Linux offline; configure profiles for an existing chat)\n  ai-daemon f15-remote-serve | f15-remote-run (Linux; one-shot operator-pinned SSH)\n  ai-daemon lab-agent-catalog --help (Linux offline; profiles and delegation metadata)\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
 
 fn now_ms() -> Result<u64, StoreError> {
     let elapsed = SystemTime::now()
@@ -92,6 +119,14 @@ fn print_queue(queue: &CheckQueueSnapshot) {
     }
 }
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    #[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+    if codex_runtime_cli::run(args).await.map_err(|_| std::io::Error::other("Codex runtime request refused"))? {
+        return Ok(true);
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-product-credentials"))]
+    if ai_daemon::product_credentials::run_cli(args).await? {
+        return Ok(true);
+    }
     #[cfg(all(windows, feature = "browser-session-lab"))]
     if args.first().is_some_and(|cmd| cmd == "lab-browser-owned") {
         use std::io::IsTerminal;
@@ -114,6 +149,39 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     }
     #[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
     if browser_serve::run(args).await? {
+        return Ok(true);
+    }
+    #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
+    if claude_profiles::run(args).await? {
+        return Ok(true);
+    }
+    #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+    if claude_read::run(args).await? { return Ok(true); }
+    #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+    if let [cmd, dir, confirm] = args {
+        if cmd == "lab-claude-recover-socket" && confirm == "--confirm" {
+            let removed = ai_daemon::claude_service::remove_stale_socket(Path::new(dir))
+                .await
+                .map_err(|e| {
+                    std::io::Error::other(format!("Claude socket recovery refused: {e:?}"))
+                })?;
+            println!("claude_socket_removed={removed}");
+            return Ok(true);
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-scheduler-project-view"))]
+    if scheduler_project_view::run(args).await? {
+        return Ok(true);
+    }
+    #[cfg(any(
+        all(windows, feature = "windows-cas-backup-lab"),
+        all(target_os = "linux", feature = "linux-cas-backup-lab")
+    ))]
+    if cas_backup::run(args).await? {
+        return Ok(true);
+    }
+    #[cfg(feature = "scheduler-local-service-lab")]
+    if scheduler_lab::run(args).await? {
         return Ok(true);
     }
     #[cfg(target_os = "linux")]
@@ -147,6 +215,14 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         return Ok(true);
     }
     #[cfg(target_os = "linux")]
+    if canonical_metadata::run(args).await? {
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
+    if canonical_storage::run(args).await? {
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
     if preferences::run(args).await? {
         return Ok(true);
     }
@@ -156,7 +232,23 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     }
     match args {
         [] => print!("{HELP}"),
-        [cmd] if cmd == "--help" => print!("{HELP}"),
+        [cmd] if cmd == "--help" => {
+            print!("{HELP}");
+            #[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+            print!("{}", codex_runtime_cli::HELP);
+            #[cfg(all(target_os = "linux", feature = "linux-product-credentials"))]
+            print!("{}", ai_daemon::product_credentials::CLI_HELP);
+            #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
+            print!("{}", claude_profiles::HELP);
+            #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
+            print!("{}", claude_windows_profiles::HELP);
+            #[cfg(all(windows,feature="windows-product-credentials"))]
+            print!("{}",windows_product_setup::HELP);
+            #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+            println!("  ai-daemon lab-claude-recover-socket <dir> --confirm (offline only)");
+            #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+            print!("{}", claude_read::HELP);
+        }
         [cmd] if cmd == "--version" => println!("ai-daemon {}", env!("CARGO_PKG_VERSION")),
         [cmd, dir] if cmd == "init" => {
             let db = Instance::initialize(Path::new(dir)).await?;
@@ -165,7 +257,10 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir] if cmd == "upgrade" => {
             Instance::upgrade(Path::new(dir)).await?;
-            println!("schema upgraded to 12");
+            println!(
+                "schema upgraded to {}",
+                ai_persistence::CURRENT_SCHEMA_VERSION
+            );
         }
         [cmd, dir] if cmd == "policy" => {
             let db = Instance::open(Path::new(dir)).await?;
@@ -403,6 +498,17 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             .await;
             db.close().await;
             result?;
+        }
+        [cmd, dir, job] if cmd == "lab-check-cancel-reason" => {
+            let id: JobId = parse_id(job)?;
+            let db = Instance::open(Path::new(dir)).await?;
+            let result = db.check_cancel_reason(&id).await;
+            db.close().await;
+            println!(
+                "job={} cancel_reason={}",
+                id.as_str(),
+                result?.map_or("none", |r| r.as_str())
+            );
         }
         [cmd, dir, job] if cmd == "lab-check-job-history" => {
             let id: JobId = parse_id(job)?;
@@ -649,6 +755,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 let report = startup.recover(&mut db).await?;
+                #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+                f24_startup::recover(&mut db).await;
                 if signals.stop_pending().await {
                     return Ok(());
                 }
@@ -764,6 +872,21 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
+    #[cfg(all(windows,feature="windows-product-ipc"))]
+    if args.first().is_some_and(|s|s=="lab-win-product-catalogue-child"){
+        return if windows_catalogue_child::run(&args).await.is_ok(){ExitCode::SUCCESS}else{ExitCode::FAILURE};
+    }
+    #[cfg(all(windows,feature="windows-product-credentials"))]
+    match windows_product_setup::run(&args).await {
+        Ok(true)=>return ExitCode::SUCCESS,Ok(false)=>{},
+        Err(error)=>{eprintln!("ai-daemon: {error}");return ExitCode::FAILURE;}
+    }
+    #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
+    match claude_windows_profiles::run(&args).await {
+        Ok(Some(code)) => return ExitCode::from(code),
+        Ok(None) => {},
+        Err(error) => { eprintln!("ai-daemon: {error}"); return ExitCode::FAILURE; }
+    }
     match run(&args).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => {

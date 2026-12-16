@@ -1,8 +1,29 @@
 # Estado de fases
 
+> Objetivo transversal: fusionar todas las ramas útiles en develop, conectar el código existente y mantener un inventario explícito de funcionalidades pendientes. Seguimiento por bloques: [Reconciliación global](docs/integration/reconciliacion-global.md). La integración de código no acredita validación ni cierre funcional.
+
 Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0.52: F01 recuperación y protección temporal + F06 harness (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] R6.5b: checkpoint privado de custodia ligado a digest F01, reconstrucción histórica de intento/reserva/snapshot/transferencia, readback de resultado y cierre con recibo idempotente después de reapertura/revocación/cierre de sesión; sin replay ni borrado automático del árbol. Regresiones escritas, no ejecutadas. [Reconciliación global](docs/integration/reconciliacion-global.md).
+- [x] R6.5c.1/R6.6a: rescate de supervisor físico F18 de #18 (Linux cgroup/Windows Job y gate), testigo de cgroup reutilizado en puente F19b, checkpoint v2 con intención irreversible de despacho y observación exacta de proceso, revisión separada de árbol/reserva/efectos para cierre y recuperación. Regresiones escritas, no ejecutadas; inventario de divergencias F20 #29.
+- [ ] R6.5c.2/R6.6b: consumidor físico real F19b (fence del gate, reserva física y efectos autenticados; sin grants sintéticos), recovery de v1/previo al checkpoint, slots/restore, remanentes #5 y reconciliación del worker/reservas F20 #29, transportes/mTLS y UI. No marcar aceptación física ni merge de #18/#29.
+
+- [x] R6.4b/R6.5a: transición y guard F21/F01 ligados al digest exacto del job remoto y puente host Linux opt-in sobre Runner con custodia; liberación transaccional de snapshot/reserva con resultado para revisión o parada explícita. Regresiones escritas, no ejecutadas. [Reconciliación global](docs/integration/reconciliacion-global.md).
+
+- [x] R6.4a: guard lógico transaccional F01 para admisión remota, enlazando head, snapshot, recibo de transferencia, nodo vigente y reserva Agent del mismo trabajo; consumidor host y traducción de identidades pendientes. Regresión escrita no ejecutada. [Reconciliación global](docs/integration/reconciliacion-global.md).
+
+- [x] R6.3b.3: custodia del snapshot transferida a Active, cierre condicionado a recibo exacto y release prevalidado, conservación de copia ante pérdida de custodia y pin retenido ante fallo de cierre; regresiones escritas sin ejecución. [Reconciliación global](docs/integration/reconciliacion-global.md).
+
+- [x] R6.3b.2: conectado el runner F19b al pipeline de snapshot durable con comprobación previa de bytes, admisión existente y reloj fresco; handle de un intento, custodia física aún del host. Regresión escrita sin ejecución. [Reconciliación global](docs/integration/reconciliacion-global.md).
+
+- [x] R6.2c/R6.3b.1: enlace de materialización de snapshots a journal/head exactos y lease vivo mediante el CAS scoped existente, con comprobación común usada por captura de overlay; regresiones escritas sin ejecución. [Reconciliación global](docs/integration/reconciliacion-global.md).
+
+- [x] R6.2b/R6.3a: revisión de interfaces de snapshots y runner de #14, conservación de identidad de proceso observado al rechazar backend y certificación de resultados condicionada a coincidencia de mirror y autoridad. Regresiones escritas, no ejecutadas. [Reconciliación global](docs/integration/reconciliacion-global.md).
+
+- [x] R6.1/R6.2a: inventario de #14 contra #30, recuperación de cuatro ADR/evidencias históricas y enlace del binding exacto de Journal/Store al pipeline existente. Regresión escrita, no ejecutada. [Reconciliación global](docs/integration/reconciliacion-global.md).
+- [ ] R6.2b–R6.8: revisar divergencias de snapshots, runner, resultados, autoridad F01/F18 y conectar scheduler/CAS, RPC/mTLS y UI; validación física diferida. No equivale al cierre de F19.
 
 - [x] PR-04: API de escritor live con muestra guardada y suelo combinado transaccional, sellado ante fallo y uso del suelo compartido para claim/finish/expiración de checks; integración de productores y scheduler externo todavía pendiente.
 - [x] **PR-04, desarrollo:** gate de recuperación y admisión para el daemon, IPC de diagnóstico, supervisor y ejecución manual. Conserva la selección y claim atómicos de PR-02. Ver [ADR](docs/adr/054-maintenance-clock-guard.md).

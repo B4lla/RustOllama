@@ -1,5 +1,6 @@
 [package]
 name = "ai-daemon"
+default-run = "ai-daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,19 +10,46 @@ license.workspace = true
 [features]
 browser-inference-lab = ["browser-session-lab", "dep:ai-agent-core", "dep:ai-runtime"]
 browser-session-lab = ["dep:ai-context-engine", "dep:ai-tool-broker", "dep:serde_json"]
+rpc-transport-host = ["dep:ai-node-agent", "ai-node-agent/rpc-transport-host", "ai-runtime-llamacpp/rpc-mtls"]
+remote-agent-host = ["dep:ai-node-agent", "ai-node-agent/remote-workspace-lab", "dep:ai-provider-gateway"]
+credential-marketplace = ["dep:ai-provider-gateway", "ai-persistence/tool-scope"]
+canonical-provider-host = ["dep:ai-provider-gateway"]
+codex-provider-service = ["canonical-provider-host"]
+codex-attachment-service = ["codex-provider-service", "dep:ai-context-engine", "ai-context-engine/export-lab", "dep:ai-tool-broker"]
+linux-mcp-supervisor = ["linux-product-credentials", "ai-provider-gateway/connector-mcp"]
+linux-mcp-oauth = ["linux-mcp-supervisor", "ai-provider-gateway/connector-mcp-oauth", "ai-persistence/credential-mcp-oauth"]
+linux-product-credentials = ["credential-marketplace", "codex-attachment-service", "claude-native-linux-lab", "ai-persistence/credential-linux", "ai-provider-gateway/linux-credential-store"]
+claude-profile-lab = ["dep:ai-provider-gateway"]
+claude-windows-profile-lab = ["dep:ai-provider-gateway", "ai-provider-gateway/claude-windows-tracked-external-lab"]
+windows-product-credentials = ["claude-windows-profile-lab", "ai-persistence/credential-windows", "ai-provider-gateway/windows-credential-store", "dep:ai-workspace"]
+windows-product-ipc = ["windows-product-credentials", "ai-provider-gateway/windows-product-ipc"]
+claude-session-lab = ["claude-profile-lab", "ai-provider-gateway/claude-linux-ipc-lab"]
+claude-native-linux-lab = ["claude-session-lab", "ai-provider-gateway/claude-linux-platform-lab"]
+linux-scheduler-project-view = ["scheduler-local-service-lab", "ai-persistence/tool-scope"]
+linux-cas-backup-lab = ["ai-model-store/encrypted-backup-lab", "dep:keyring", "dep:zeroize"]
+windows-cas-backup-lab = ["ai-model-store/encrypted-backup-lab", "dep:keyring", "dep:zeroize", "dep:getrandom"]
+linux-scheduler-notice-lab = ["ai-agent-core/scheduler-lab-notice-host", "ai-agent-core/scheduler-lab-calendar", "dep:sqlx"]
+scheduler-local-service-lab = ["dep:ai-agent-core", "ai-agent-core/scheduler-lab-operator"]
+f24-experiments = ["ai-persistence/f24-experiments"]
 
 [dependencies]
-serde_json = { workspace = true, optional = true }
-ai-agent-core = { path = "../../crates/agent-core", optional = true, features = ["agent-resident-lab"] }
-ai-runtime = { path = "../../crates/runtime", optional = true }
 ai-context-engine = { path = "../../crates/context-engine", optional = true, features = ["browser-context-lab"] }
 ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
+serde_json = { workspace = true, optional = true }
+ai-runtime = { path = "../../crates/runtime", optional = true }
 ai-ipc = { path = "../../crates/ipc" }
 ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
 tokio.workspace = true
+ai-agent-core = { path = "../../crates/agent-core", optional = true, features = ["agent-resident-lab"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ai-node-agent = { path = "../node-agent", optional = true }
+ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }
+keyring = { workspace = true, optional = true, features = ["sync-secret-service", "crypto-rust"] }
+zeroize = { workspace = true, optional = true }
+ai-agent-core = { path = "../../crates/agent-core" }
+sqlx = { workspace = true, optional = true }
 ai-runtime-llamacpp = { path = "../../crates/runtime-llamacpp", features = ["rpc-journal"] }
 fs2.workspace = true
 tempfile.workspace = true
@@ -31,11 +59,16 @@ sha2.workspace = true
 getrandom.workspace = true
 ai-gguf-format = { path = "../../crates/gguf-format" }
 ai-model-store = { path = "../../crates/model-store" }
-ai-agent-core = { path = "../../crates/agent-core" }
 ai-tool-broker = { path = "../../crates/tool-broker" }
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+ai-workspace = { path = "../../crates/workspace", optional = true }
+ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }
+ai-model-store = { path = "../../crates/model-store", optional = true }
+keyring = { workspace = true, optional = true, features = ["windows-native"] }
+zeroize = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 # Safe wrapper of QueryUnbiasedInterruptTimePrecise; Windows-only.
 suspend-time = "=0.1.2"
 
@@ -44,3 +77,8 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "ai-daemon-notice-lab"
+path = "src/bin/notice_lab.rs"
+required-features = ["linux-scheduler-notice-lab"]

@@ -10,7 +10,7 @@ pub enum PreferenceScope {
     Session(SessionId),
 }
 impl PreferenceScope {
-    fn parts(&self) -> (i64, &str) {
+    pub(super) fn parts(&self) -> (i64, &str) {
         match self {
             Self::Global => (0, "global"),
             Self::Workspace(id) => (1, id.as_str()),

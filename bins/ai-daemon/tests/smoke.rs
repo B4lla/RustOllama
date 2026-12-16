@@ -22,7 +22,7 @@ fn offline_commands_create_backup_restore_and_refuse_overwrite() -> io::Result<(
     let out = Command::new(exe).arg("status").arg(a.path()).output()?;
     assert!(out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("schema=12 wal=true runs=0 interrupted=0")
+        String::from_utf8_lossy(&out.stdout).contains("schema=44 wal=true runs=0 interrupted=0")
     );
     assert!(
         Command::new(exe)
@@ -395,6 +395,36 @@ fn offline_restore_audit_rejects_stale_and_does_not_authorize()
             .output()?
             .status
             .success()
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_cancel_reason_is_readable_without_mutation() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    let exe = env!("CARGO_BIN_EXE_ai-daemon");
+    for command in ["init", "queue-check-job", "cancel-check-job"] {
+        let mut child = Command::new(exe);
+        child.arg(command).arg(dir.path());
+        if command != "init" {
+            child.arg("cancelled");
+        }
+        assert!(child.output()?.status.success());
+    }
+    let result = Command::new(exe)
+        .arg("lab-check-cancel-reason")
+        .arg(dir.path())
+        .arg("cancelled")
+        .output()?;
+    assert!(result.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        "job=cancelled cancel_reason=operator"
     );
     Ok(())
 }

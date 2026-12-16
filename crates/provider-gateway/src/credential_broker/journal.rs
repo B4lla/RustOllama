@@ -357,6 +357,13 @@ impl SqliteAuthorityJournal {
 /// Single writer, with a principal-wide single-dispatch limit. The limit
 /// is intentionally conservative pending durable per-account effect leases.
 /// No mutable reference to the underlying volatile Broker is exported.
+#[cfg(feature="connector-mcp")]
+struct AcceptedMcp {
+    grant:Grant,
+    deadline_ms:u64,
+    stop:super::supervised::StopSource,
+}
+
 pub struct DurableBroker {
     broker: Broker,
     journal: SqliteAuthorityJournal,
@@ -369,6 +376,8 @@ pub struct DurableBroker {
     push_outcome: Option<Outcome>,
     native_terminal: Option<super::native_adapter::Terminal>,
     flight: Option<super::supervised::Flight>,
+    #[cfg(feature="connector-mcp")]
+    accepted_mcp:Option<AcceptedMcp>,
 }
 
 impl DurableBroker {
@@ -413,6 +422,8 @@ impl DurableBroker {
             push_outcome: None,
             native_terminal: None,
             flight: None,
+            #[cfg(feature="connector-mcp")]
+            accepted_mcp:None,
         })
     }
 
@@ -481,6 +492,8 @@ impl DurableBroker {
             push_outcome: None,
             native_terminal: None,
             flight: None,
+            #[cfg(feature="connector-mcp")]
+            accepted_mcp:None,
         };
         this.persist().await?;
         Ok(this)
@@ -540,7 +553,20 @@ impl DurableBroker {
                 flight.stop.request();
             }
         }
+        #[cfg(feature="connector-mcp")]
+        if let Some(f)=&self.accepted_mcp{
+            if self.poisoned||!self.broker.available||f.stop.expired()
+                ||!matches!(self.broker.phase(&f.grant),Some(Phase::Dispatched|Phase::Completed|Phase::Failed|Phase::Cancelled)){
+                f.stop.request();
+            }
+        }
     }
+    #[cfg(feature="connector-mcp")]
+    fn accepted_stop(&self)->Option<&super::supervised::StopSource>{
+        self.accepted_mcp.as_ref().map(|f|&f.stop)
+    }
+    #[cfg(not(feature="connector-mcp"))]
+    fn accepted_stop(&self)->Option<&super::supervised::StopSource>{None}
     pub(crate) fn check_pair<B: OsStore>(
         &self,
         vault: &DurableVault<B>,
@@ -614,6 +640,15 @@ impl DurableBroker {
         !self.broker.evidence.contains(evidence.as_str())
             && self.broker.evidence.len() < MAX_EVIDENCE
     }
+    /// Verify every known provider account, including historical locator
+    /// bindings that may not be represented in the current vault inventory.
+    pub(crate) fn connector_account_indices(&self,provider:&str)->BTreeSet<AccountIndex>{
+        self.broker.connector_account_indices(provider)
+    }
+    pub(crate) fn connector_accounts_retired(&self, provider: &str) -> bool {
+        self.broker.connector_accounts_retired(provider)
+    }
+
     pub(crate) fn account_revoked(&self, account: &AccountKey) -> bool {
         self.broker
             .revoked_accounts
@@ -641,7 +676,7 @@ impl DurableBroker {
     }
     fn ready(&self) -> Result<(), JournalError> {
         self.healthy()?;
-        if self.hold.is_some() {
+        if self.hold.is_some()||self.accepted_stop().is_some() {
             return Err(JournalError::Busy);
         }
         Ok(())
@@ -656,8 +691,10 @@ impl DurableBroker {
     async fn persist(&mut self) -> Result<(), JournalError> {
         self.signal_stops();
         self.poisoned = true;
-        let mut stop_on_failure =
-            super::supervised::StopOnFailure(self.flight.as_ref().map(|f| &f.stop));
+        let source=self.flight.as_ref().map(|f|&f.stop);
+        #[cfg(feature="connector-mcp")]
+        let source=source.or_else(||self.accepted_mcp.as_ref().map(|f|&f.stop));
+        let mut stop_on_failure=super::supervised::StopOnFailure(source);
         self.revision = self
             .journal
             .save(
@@ -913,7 +950,7 @@ impl DurableBroker {
     // Tighten (never extend) the execution deadline using local host proof
     // and slot expiry. Maintenance can observe it while the effect runs.
     fn limit_flight(&mut self, now: u64, d: &Dispatch, deadline: u64) -> Result<u64, JournalError> {
-        if self.flight.is_some() {
+        if self.flight.is_some()||self.accepted_stop().is_some() {
             return Err(JournalError::Busy);
         }
         let entry = self
@@ -1134,6 +1171,12 @@ impl DurableBroker {
             self.signal_stops();
             return Err(JournalError::Broker(Error::Evidence));
         }
+        #[cfg(feature="connector-mcp")]
+        if matches!(&flight.expected,super::supervised::Expected::Mcp(_)){
+            self.broker.interrupt(now,&d.grant())?;
+            self.signal_stops();
+            return Err(JournalError::Broker(Error::Evidence));
+        }
         let flight = self.flight.take().ok_or(JournalError::Recovery)?;
         let outcome = match (flight.expected, event.terminal) {
             (
@@ -1191,7 +1234,7 @@ impl DurableBroker {
         live: &Live,
     ) -> Result<(), JournalError> {
         self.same_live(&d.grant())?;
-        if self.flight.is_some() {
+        if self.flight.is_some()||self.accepted_stop().is_some() {
             return Err(JournalError::Busy);
         }
         if matches!(&d.access().operation, Operation::Git(op) if op.action == super::GitAction::Push)
@@ -1397,6 +1440,7 @@ impl DurableBroker {
     ) -> Result<(), JournalError> {
         self.check_pair(vault)?;
         self.terminal(grant)?;
+        if self.accepted_stop().is_some(){return Err(JournalError::Recovery);}
         if !self.hold.as_ref().is_some_and(|h| h.vault_use) {
             return Err(JournalError::Vault);
         }
@@ -1663,5 +1707,157 @@ impl DurableBroker {
             .remove(now, &mut self.broker, slot, true)
             .await
             .map_err(|_| JournalError::Vault)
+    }
+}
+
+#[cfg(feature = "connector-mcp")]
+impl DurableBroker {
+    pub(super) fn arm_mcp(&mut self,now:u64,d:&Dispatch,live:&Live,
+        op:&super::mcp_adapter::McpOperation,slot_deadline:u64)
+        ->Result<(super::supervised::Ticket,super::supervised::Control,super::host::StopSignal),JournalError>{
+        let Operation::Connector(c)=op.operation() else{return Err(JournalError::Invalid);};
+        self.arm_typed_mcp(now,d,live,&c,slot_deadline)
+    }
+    pub(super) fn arm_typed_mcp(&mut self,now:u64,d:&Dispatch,live:&Live,
+        op:&connector_adapter::ConnectorOperation,slot_deadline:u64)
+        ->Result<(super::supervised::Ticket,super::supervised::Control,super::host::StopSignal),JournalError>{
+        self.same_live(&d.grant())?;
+        self.broker.revalidate(now,d,live)?;
+        if !op.matches_typed_dispatch(d,now){return Err(JournalError::Broker(Error::Denied));}
+        let deadline=self.limit_flight(now,d,slot_deadline.min(op.deadline_ms().ok_or(JournalError::Invalid)?))?;
+        let (stop,control)=super::supervised::StopSource::pair(now,deadline);
+        use sha2::{Digest,Sha256};
+        let mut hash=Sha256::new();
+        hash.update(b"f18-mcp-flight-v1");hash.update(op.digest());
+        hash.update(d.grant().broker_epoch);hash.update(d.grant().id.to_be_bytes());
+        hash.update(d.grant().nonce);
+        let handle:Hash=hash.finalize().into();
+        let signal=stop.registration(d.grant(),handle).map_err(|_|JournalError::Recovery)?;
+        let ticket=self.register_flight(now,d,deadline,
+            super::supervised::Expected::Mcp(op.digest()),Ok(handle),stop)?;
+        Ok((ticket,control,signal))
+    }
+    fn check_typed_mcp(&self,now:u64,d:&Dispatch,op:&connector_adapter::ConnectorOperation,
+        ticket:&super::supervised::Ticket)->Result<(),JournalError>{
+        self.same_live(&d.grant())?;
+        let flight=self.flight.as_ref().ok_or(JournalError::Recovery)?;
+        if !op.matches_typed_dispatch(d,now)||ticket.grant!=d.grant()||ticket.handle!=flight.handle
+            ||ticket.deadline_ms()!=flight.deadline_ms||flight.grant!=d.grant()
+            ||!matches!(&flight.expected,super::supervised::Expected::Mcp(hash) if *hash==op.digest())
+            ||flight.stop.requested()||flight.stop.expired()||now>=flight.deadline_ms{
+            return Err(JournalError::Broker(Error::Evidence));
+        }
+        Ok(())
+    }
+    pub(super) async fn stage_mcp<B:OsStore>(&mut self,vault:&mut DurableVault<B>,
+        now:u64,d:&Dispatch,live:&Live,op:&super::mcp_adapter::McpOperation,
+        ticket:&super::supervised::Ticket,control:&super::supervised::Control,
+        custody:&mut impl super::mcp_adapter::Custody)->Result<(),JournalError>{
+        let Operation::Connector(c)=op.operation() else{return Err(JournalError::Invalid);};
+        self.stage_typed_mcp(vault,now,d,live,&c,ticket,control,
+            |secret,stop|custody.stage(op,secret,stop)).await
+    }
+    pub(super) async fn stage_typed_mcp<B:OsStore>(&mut self,vault:&mut DurableVault<B>,
+        now:u64,d:&Dispatch,live:&Live,op:&connector_adapter::ConnectorOperation,
+        ticket:&super::supervised::Ticket,control:&super::supervised::Control,
+        consume:impl FnOnce(&[u8],super::supervised::StopObservation)->Result<(),()>)->Result<(),JournalError>{
+        self.check_typed_mcp(now,d,op,ticket)?;
+        self.broker.revalidate(now,d,live)?;
+        let result=self.use_vault_secret_inner(vault,now,d,live,|secret|{
+            if control.stop_requested(){return Err(());}
+            consume(secret,control.stop_observation())?;
+            if control.stop_requested(){Err(())}else{Ok(())}
+        }).await;
+        if result.is_err()||control.stop_requested(){
+            let _=self.interrupt(now,&d.grant());
+            self.signal_stops();
+            return Err(JournalError::Recovery);
+        }
+        self.check_typed_mcp(now,d,op,ticket)
+    }
+    pub(super) async fn finish_mcp(&mut self,now:u64,d:Dispatch,live:&Live,
+        op:&super::mcp_adapter::McpOperation,ticket:super::supervised::Ticket,
+        terminal:&super::mcp_adapter::TerminalEvidence)->Result<(),JournalError>{
+        let Operation::Connector(c)=op.operation() else{return Err(JournalError::Invalid);};
+        let metadata=terminal.checked(op,&d,now);
+        self.finish_typed_mcp(now,d,live,&c,ticket,metadata).await
+    }
+    pub(super) async fn finish_typed_mcp(&mut self,now:u64,d:Dispatch,live:&Live,
+        op:&connector_adapter::ConnectorOperation,ticket:super::supervised::Ticket,
+        metadata:std::result::Result<ResultMetadata,Error>)->Result<(),JournalError>{
+        let grant=d.grant();
+        let result=(||{
+            self.check_typed_mcp(now,&d,op,&ticket)?;
+            if !self.hold.as_ref().is_some_and(|h|h.vault_use){
+                return Err(JournalError::Recovery);
+            }
+            metadata.map_err(JournalError::Broker)
+        })();
+        let metadata=match result{
+            Ok(m)=>m,Err(e)=>{let _=self.interrupt(now,&grant);self.signal_stops();return Err(e);}
+        };
+        let flight=self.flight.take().ok_or(JournalError::Recovery)?;
+        self.accepted_mcp=Some(AcceptedMcp{grant,deadline_ms:flight.deadline_ms,stop:flight.stop});
+        let result=self.broker.finish_checked(now,d,metadata,live,true);
+        self.signal_stops();result?;
+        // Do not release the vault intent or the registered stop here.
+        self.persist().await
+    }
+}
+
+
+#[cfg(feature="connector-mcp")]
+impl DurableBroker {
+    pub(super) fn current_mcp(&mut self,now:u64,grant:&Grant,handle:Hash,
+        op:&super::mcp_adapter::McpOperation,live:&Live)->Result<(),JournalError>{
+        self.same_live(grant)?;
+        self.broker.advance(now)?;
+        let result=(||{
+            let flight=self.flight.as_ref().ok_or(JournalError::Recovery)?;
+            if &flight.grant!=grant||flight.handle!=handle||now>=flight.deadline_ms
+                ||flight.stop.requested()||flight.stop.expired()
+                ||!matches!(&flight.expected,super::supervised::Expected::Mcp(v) if *v==op.digest())
+                ||!op.valid_access(&live.access,now){
+                return Err(JournalError::Recovery);
+            }
+            let entry=self.broker.entries.get(&grant.id).filter(|e|&e.grant==grant
+                &&e.phase==Phase::Dispatched&&e.review.access==live.access)
+                .ok_or(JournalError::Recovery)?;
+            self.broker.preflight(&entry.review.access,live)?;
+            Broker::check_observation(entry,live)?;
+            let entry=self.broker.entries.get_mut(&grant.id).ok_or(JournalError::Recovery)?;
+            entry.live_deadline=live.valid_until_ms.min(flight.deadline_ms);
+            entry.observed_ms=live.observed_ms;
+            entry.live_evidence=live.evidence.clone();
+            Ok(())
+        })();
+        if result.is_err(){let _=self.broker.interrupt(now,grant);}
+        self.signal_stops();result
+    }
+}
+
+#[cfg(feature="connector-mcp")]
+impl DurableBroker{
+    pub(super) async fn close_mcp_dispatch<B:OsStore>(&mut self,vault:&mut DurableVault<B>,
+        grant:&Grant,now:u64)->Result<(),JournalError>{
+        self.check_pair(vault)?;
+        self.terminal(grant)?;
+        let f=self.accepted_mcp.as_ref().filter(|f|&f.grant==grant).ok_or(JournalError::Recovery)?;
+        if !matches!(self.broker.phase(grant),Some(Phase::Completed|Phase::Failed|Phase::Cancelled)){
+            return Err(JournalError::Recovery);
+        }
+        if now>=f.deadline_ms||f.stop.requested()||f.stop.expired()||!self.hold.as_ref().is_some_and(|h|h.vault_use){
+            return Err(JournalError::Recovery);
+        }
+        vault.finish_use(&self.broker,grant).await.map_err(|_|JournalError::Vault)?;
+        if self.accepted_stop().is_none_or(|stop|stop.requested()||stop.expired()){
+            self.poisoned=true;return Err(JournalError::Recovery);
+        }
+        // Keep the accepted stop source across the final durable CAS.
+        self.clear().await?;
+        let mut f=self.accepted_mcp.take().ok_or(JournalError::Recovery)?;
+        if f.stop.requested()||f.stop.expired(){self.poisoned=true;return Err(JournalError::Recovery);}
+        f.stop.disarm();
+        Ok(())
     }
 }

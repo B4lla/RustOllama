@@ -5,6 +5,12 @@ pub mod delegation;
 pub mod frame;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod claude_runtime;
+pub mod product_credentials;
+pub mod connector_consent;
+pub mod history;
+pub mod provider_runtime;
+pub mod provider_auth;
 
 use ai_domain::{OwnerId, RunEvent, RunId, Version};
 use std::{error::Error, fmt};

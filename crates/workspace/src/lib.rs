@@ -14,6 +14,7 @@ mod patch;
 mod revision;
 mod session;
 mod structure;
+pub mod sync;
 mod tree;
 mod watch;
 pub use binding::{

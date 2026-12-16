@@ -3,7 +3,20 @@
 //! supplied by the trusted host. A lease is a correlation key, not permission.
 use crate::Revision;
 use ai_tool_broker::Scope;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+pub mod control;
+pub mod coordinator;
+pub mod durable;
+#[cfg(feature = "scheduler-lab-calendar")]
+pub mod maintenance;
+pub mod presentation;
+pub mod timeline;
+use control::Control;
+use coordinator::SharedPolicy;
+use timeline::{CalendarPlan, Lineage, LinkKind};
+#[cfg(feature = "scheduler-lab-calendar")]
+pub mod calendar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -17,32 +30,57 @@ pub enum Error {
     Limit,
     Stale,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Missed {
     Skip,
+    /// Legacy lab contract, retained for wire compatibility. New calendar
+    /// consumers should select an explicit grace or Skip.
     RunOnce,
+    RunOnceWithin {
+        grace_ms: u64,
+    },
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Missed {
+    fn coalesces(self) -> bool {
+        !matches!(self, Self::Skip)
+    }
+    fn first_deadline(self, o: Occurrence) -> Option<u64> {
+        match self {
+            Self::Skip => Some(o.latest_start_ms),
+            Self::RunOnce => None,
+            Self::RunOnceWithin { grace_ms } => {
+                Some(o.latest_start_ms.max(o.due_ms.saturating_add(grace_ms)))
+            }
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Context {
     Live,
     Snapshot(Revision),
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Target {
     Local { model: String },
     Provider { model: String, account: String },
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoneyLimit {
     pub currency: String,
     pub micros: u64,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Occurrence {
     pub due_ms: u64,
     pub latest_start_ms: u64,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Job {
     pub id: String,
     pub revision: Revision,
@@ -63,7 +101,8 @@ pub struct Job {
     pub retry_delay_ms: u64,
     pub notify_local: bool,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum State {
     Pending,
     Claimed,
@@ -84,7 +123,8 @@ impl State {
         )
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Lease {
     pub job: String,
     pub due_ms: u64,
@@ -108,6 +148,8 @@ pub struct Authorization {
     pub preapproved: bool,
     pub valid_until_ms: u64,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Record {
     occurrence: Occurrence,
     state: State,
@@ -117,19 +159,35 @@ struct Record {
     lease_until: u64,
     run_until: u64,
 }
+#[derive(Clone)]
 struct Entry {
     job: Job,
     paused: bool,
     records: BTreeMap<u64, Record>,
+    plan: Option<CalendarPlan>,
+    lineage: Option<Lineage>,
+    control: Option<Control>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacementPreview {
+    pub old_job: String,
+    pub old_revision: Revision,
+    pub new_job: String,
+    pub new_revision: Revision,
+    pub cancel_pending: Vec<u64>,
+    pub retain_terminal: Vec<u64>,
+    pub new_occurrences: Vec<u64>,
 }
 /// Finite calendar horizon; host resolves TZ IANA/DST outside this module.
 /// Each (job ID, UTC due) remains reserved until the instance is dropped.
+#[derive(Clone)]
 pub struct Scheduler {
     scope: Scope,
     now: u64,
     parallel: usize,
     clock_blocked: bool,
     jobs: BTreeMap<String, Entry>,
+    shared: Option<SharedPolicy>,
 }
 fn id_ok(s: &str) -> bool {
     !s.is_empty()
@@ -162,6 +220,14 @@ impl Job {
             && cost_ok
             && text_ok(&self.timezone)
             && self.expires_ms > now
+            && !matches!(self.missed, Missed::RunOnceWithin { grace_ms: 0 })
+            && (match self.missed {
+                Missed::RunOnceWithin { grace_ms } => self
+                    .occurrences
+                    .iter()
+                    .all(|o| o.due_ms.checked_add(grace_ms).is_some()),
+                _ => true,
+            })
             && self.max_tokens > 0
             && self.max_runtime_ms > 0
             && (1..=16).contains(&self.max_attempts)
@@ -189,6 +255,7 @@ impl Scheduler {
             parallel,
             clock_blocked: false,
             jobs: BTreeMap::new(),
+            shared: None,
         })
     }
     fn check(&self, scope: &Scope) -> Result<(), Error> {
@@ -236,16 +303,141 @@ impl Scheduler {
                 job,
                 paused: false,
                 records,
+                plan: None,
+                lineage: None,
+                control: None,
             },
         );
         self.refresh();
         Ok(())
     }
+    /// Conservative laboratory reschedule: a fresh ID and revision, future
+    /// dates only, no active/uncertain lease. Retain all old identities.
+    /// No grant is copied; the replacement starts paused.
+    pub fn preview_replacement(
+        &self,
+        scope: &Scope,
+        old: &str,
+        expected: Revision,
+        new: &Job,
+    ) -> Result<ReplacementPreview, Error> {
+        self.check(scope)?;
+        if self.clock_blocked {
+            return Err(Error::Clock);
+        }
+        let entry = self.jobs.get(old).ok_or(Error::Missing)?;
+        if entry.job.revision != expected {
+            return Err(Error::Stale);
+        }
+        if self.has_successor(old) || entry.control.is_some() {
+            return Err(Error::State);
+        }
+        if !new.valid(self.now)
+            || new.id == old
+            || new.revision == expected
+            || new.occurrences.iter().any(|o| o.due_ms <= self.now)
+        {
+            return Err(Error::Invalid);
+        }
+        if self.jobs.contains_key(&new.id) {
+            return Err(Error::Duplicate);
+        }
+        if self.jobs.len() >= 128 {
+            return Err(Error::Limit);
+        }
+        if entry.records.values().any(|r| r.state.occupies_slot()) {
+            return Err(Error::State);
+        }
+        let mut cancel_pending = Vec::new();
+        let mut retain_terminal = Vec::new();
+        for r in entry.records.values() {
+            if r.state == State::Pending {
+                cancel_pending.push(r.occurrence.due_ms);
+            } else {
+                retain_terminal.push(r.occurrence.due_ms);
+            }
+        }
+        // No repeated replacement of an already retired job and no replay of
+        // old terminal dates, including manually cancelled future dates.
+        if cancel_pending.is_empty()
+            || new.occurrences.iter().any(|o| {
+                retain_terminal.binary_search(&o.due_ms).is_ok()
+                    || self.ancestor_has_due(old, o.due_ms)
+            })
+        {
+            return Err(Error::State);
+        }
+        Ok(ReplacementPreview {
+            old_job: old.into(),
+            old_revision: expected,
+            new_job: new.id.clone(),
+            new_revision: new.revision,
+            cancel_pending,
+            retain_terminal,
+            new_occurrences: new.occurrences.iter().map(|o| o.due_ms).collect(),
+        })
+    }
+
+    /// Recompute the preview at application; no partial mutation on rejection.
+    /// This is atomic in memory and through DurableScheduler, not authorization.
+    pub fn replace_pending(
+        &mut self,
+        scope: &Scope,
+        old: &str,
+        expected: Revision,
+        new: Job,
+    ) -> Result<ReplacementPreview, Error> {
+        let preview = self.preview_replacement(scope, old, expected, &new)?;
+        // Both existing and new entries are known, distinct and validated.
+        let records = new
+            .occurrences
+            .iter()
+            .map(|&o| {
+                (
+                    o.due_ms,
+                    Record {
+                        occurrence: o,
+                        state: State::Pending,
+                        attempt: 0,
+                        retry_at: o.due_ms,
+                        lease: None,
+                        lease_until: 0,
+                        run_until: 0,
+                    },
+                )
+            })
+            .collect();
+        let entry = self.jobs.get_mut(old).ok_or(Error::Missing)?;
+        entry.paused = true;
+        for r in entry.records.values_mut() {
+            if r.state == State::Pending {
+                r.state = State::Cancelled;
+            }
+        }
+        self.jobs.insert(
+            new.id.clone(),
+            Entry {
+                job: new,
+                paused: true,
+                records,
+                plan: None,
+                lineage: Some(Lineage {
+                    predecessor: old.into(),
+                    predecessor_revision: expected,
+                    kind: LinkKind::Replacement,
+                }),
+                control: None,
+            },
+        );
+        Ok(preview)
+    }
+
     /// Advance wall clock supplied by host. Backwards time fails closed; the
     /// production host must use monotonic deadlines and handle clock changes.
     pub fn advance(&mut self, now: u64) -> Result<(), Error> {
         if now < self.now {
             self.clock_blocked = true;
+            self.quarantine_controlled();
             return Err(Error::Clock);
         }
         self.now = now;
@@ -266,8 +458,12 @@ impl Scheduler {
                 match r.state {
                     State::Pending if now >= entry.job.expires_ms => r.state = State::Expired,
                     State::Pending if r.occurrence.due_ms <= now && r.attempt == 0 => {
-                        if (entry.job.missed == Missed::Skip && now > r.occurrence.latest_start_ms)
-                            || (entry.job.missed == Missed::RunOnce
+                        if entry
+                            .job
+                            .missed
+                            .first_deadline(r.occurrence)
+                            .is_some_and(|end| now > end)
+                            || (entry.job.missed.coalesces()
                                 && Some(r.occurrence.due_ms) != latest_due)
                         {
                             r.state = State::Skipped;
@@ -277,7 +473,7 @@ impl Scheduler {
                         r.state = State::Expired
                     }
                     State::Pending
-                        if entry.job.missed == Missed::RunOnce
+                        if entry.job.missed.coalesces()
                             && r.occurrence.due_ms <= now
                             && Some(r.occurrence.due_ms) != latest_due =>
                     {
@@ -298,6 +494,7 @@ impl Scheduler {
                 }
             }
         }
+        self.refresh_control();
     }
     pub fn state(&self, scope: &Scope, job: &str, due: u64) -> Result<State, Error> {
         self.check(scope)?;
@@ -322,6 +519,11 @@ impl Scheduler {
             }
         };
         for e in self.jobs.values() {
+            if let Some(c) = &e.control {
+                for t in c.wall_events(self.now) {
+                    consider(t);
+                }
+            }
             for r in e.records.values() {
                 match r.state {
                     State::Pending => {
@@ -330,10 +532,13 @@ impl Scheduler {
                         if !e.paused {
                             consider(r.retry_at);
                         }
-                        if e.job.missed == Missed::Skip || r.attempt > 0 {
-                            if let Some(t) = r.occurrence.latest_start_ms.checked_add(1) {
-                                consider(t);
-                            }
+                        let end = if r.attempt > 0 {
+                            Some(r.occurrence.latest_start_ms)
+                        } else {
+                            e.job.missed.first_deadline(r.occurrence)
+                        };
+                        if let Some(t) = end.and_then(|v| v.checked_add(1)) {
+                            consider(t);
                         }
                     }
                     State::Claimed => {
@@ -359,6 +564,9 @@ impl Scheduler {
         if self.clock_blocked {
             return Err(Error::Clock);
         }
+        if self.shared.as_ref().is_some_and(|p| p.draining) {
+            return Ok(Vec::new());
+        }
         let occupied = self
             .jobs
             .values()
@@ -370,11 +578,19 @@ impl Scheduler {
         }
         let mut candidates = Vec::new();
         for (id, e) in &self.jobs {
-            if e.paused || e.records.values().any(|r| r.state.occupies_slot()) {
+            if e.paused
+                || e.records.values().any(|r| r.state.occupies_slot())
+                || !self.shared_allows(&e.job)
+            {
                 continue;
             }
             for r in e.records.values() {
-                if r.state == State::Pending && r.retry_at <= self.now {
+                if r.state == State::Pending
+                    && r.retry_at <= self.now
+                    && e.control.as_ref().map_or(self.shared.is_none(), |c| {
+                        c.eligible(&e.job, r.occurrence.due_ms, self.now)
+                    })
+                {
                     candidates.push((r.retry_at, id.clone(), r.occurrence.due_ms));
                 }
             }
@@ -387,6 +603,9 @@ impl Scheduler {
     }
     pub fn pause(&mut self, scope: &Scope, job: &str, paused: bool) -> Result<(), Error> {
         self.check(scope)?;
+        if !paused && self.has_successor(job) {
+            return Err(Error::State);
+        }
         self.jobs.get_mut(job).ok_or(Error::Missing)?.paused = paused;
         self.refresh();
         Ok(())
@@ -402,6 +621,21 @@ impl Scheduler {
             && now < entry.job.expires_ms
     }
     pub fn claim(
+        &mut self,
+        scope: &Scope,
+        job: &str,
+        due: u64,
+        worker: &str,
+        lease_ms: u64,
+        auth: &Authorization,
+    ) -> Result<Lease, Error> {
+        self.check(scope)?;
+        if self.shared.is_some() || self.jobs.get(job).is_some_and(|e| e.control.is_some()) {
+            return Err(Error::Denied);
+        }
+        self.claim_inner(scope, job, due, worker, lease_ms, auth)
+    }
+    fn claim_inner(
         &mut self,
         scope: &Scope,
         job: &str,
@@ -476,6 +710,23 @@ impl Scheduler {
         auth: &Authorization,
     ) -> Result<(), Error> {
         self.check(scope)?;
+        if self.shared.is_some()
+            || self
+                .jobs
+                .get(&lease.job)
+                .is_some_and(|e| e.control.is_some())
+        {
+            return Err(Error::Denied);
+        }
+        self.start_inner(scope, lease, auth)
+    }
+    fn start_inner(
+        &mut self,
+        scope: &Scope,
+        lease: &Lease,
+        auth: &Authorization,
+    ) -> Result<(), Error> {
+        self.check(scope)?;
         if self.clock_blocked {
             return Err(Error::Clock);
         }
@@ -491,11 +742,23 @@ impl Scheduler {
             .min(e.job.expires_ms)
             .min(auth.valid_until_ms);
         let missed = e.job.missed;
+        let latest_due = e
+            .records
+            .range(..=self.now)
+            .next_back()
+            .map(|(due, _)| *due);
         let r = Self::record_mut(e, lease)?;
         if r.state != State::Claimed {
             return Err(Error::State);
         }
-        if self.now > r.occurrence.latest_start_ms && (r.attempt > 1 || missed == Missed::Skip) {
+        let end = if r.attempt > 1 {
+            Some(r.occurrence.latest_start_ms)
+        } else {
+            missed.first_deadline(r.occurrence)
+        };
+        if end.is_some_and(|end| self.now > end)
+            || (missed.coalesces() && latest_due != Some(r.occurrence.due_ms))
+        {
             return Err(Error::Denied);
         }
         r.run_until = deadline;
@@ -511,6 +774,15 @@ impl Scheduler {
         auth: &Authorization,
     ) -> Result<(), Error> {
         self.check(scope)?;
+        // The F20 legacy bridge must not bypass F16 controlled admission.
+        if self.shared.is_some()
+            || self
+                .jobs
+                .get(&lease.job)
+                .is_some_and(|e| e.control.is_some())
+        {
+            return Err(Error::Denied);
+        }
         if self.clock_blocked {
             return Err(Error::Clock);
         }
@@ -530,6 +802,24 @@ impl Scheduler {
     /// Renew an unexpired lease with fresh host authorization. A stale or
     /// quarantined lease cannot be resurrected. Runtime deadline never extends.
     pub fn renew(
+        &mut self,
+        scope: &Scope,
+        lease: &Lease,
+        lease_ms: u64,
+        auth: &Authorization,
+    ) -> Result<(), Error> {
+        self.check(scope)?;
+        if self.shared.is_some()
+            || self
+                .jobs
+                .get(&lease.job)
+                .is_some_and(|e| e.control.is_some())
+        {
+            return Err(Error::Denied);
+        }
+        self.renew_inner(scope, lease, lease_ms, auth)
+    }
+    fn renew_inner(
         &mut self,
         scope: &Scope,
         lease: &Lease,
@@ -562,6 +852,18 @@ impl Scheduler {
     /// Only call after a trusted supervisor proves nothing was dispatched and
     /// releases the worker. Never retry a Running or Unknown execution.
     pub fn reject_before_dispatch(&mut self, scope: &Scope, lease: &Lease) -> Result<(), Error> {
+        self.check(scope)?;
+        if self.shared.is_some()
+            || self
+                .jobs
+                .get(&lease.job)
+                .is_some_and(|e| e.control.is_some())
+        {
+            return Err(Error::Denied);
+        }
+        self.reject_before_dispatch_inner(scope, lease)
+    }
+    fn reject_before_dispatch_inner(&mut self, scope: &Scope, lease: &Lease) -> Result<(), Error> {
         self.check(scope)?;
         if self.clock_blocked {
             return Err(Error::Clock);
@@ -626,6 +928,15 @@ impl Scheduler {
         outcome: Outcome,
     ) -> Result<(), Error> {
         self.check(scope)?;
+        // Controlled F16 attempts require their own durable reconciliation.
+        if self.shared.is_some()
+            || self
+                .jobs
+                .get(&binding.job)
+                .is_some_and(|e| e.control.is_some())
+        {
+            return Err(Error::Denied);
+        }
         let entry = self.jobs.get_mut(&binding.job).ok_or(Error::Missing)?;
         if entry.job.revision != binding.revision
             || entry.job.policy != binding.policy
@@ -670,6 +981,24 @@ impl Scheduler {
 
     /// Host must prove worker exit/release and outcome for this exact lease.
     pub fn reconcile(
+        &mut self,
+        scope: &Scope,
+        lease: &Lease,
+        outcome: Outcome,
+        released: bool,
+    ) -> Result<(), Error> {
+        self.check(scope)?;
+        if self.shared.is_some()
+            || self
+                .jobs
+                .get(&lease.job)
+                .is_some_and(|e| e.control.is_some())
+        {
+            return Err(Error::Denied);
+        }
+        self.reconcile_inner(scope, lease, outcome, released)
+    }
+    fn reconcile_inner(
         &mut self,
         scope: &Scope,
         lease: &Lease,

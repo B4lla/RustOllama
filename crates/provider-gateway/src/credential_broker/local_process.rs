@@ -19,6 +19,56 @@ use std::{
 use tokio::process::{Child, Command};
 use tokio::{sync::watch, task::JoinHandle};
 
+/// Opt-in, reviewed Linux cgroup v2 process-tree ownership.
+#[cfg(target_os = "linux")]
+pub mod linux_tree;
+/// Opt-in Windows Job Object ownership, using the same safe wrapper as F13.
+#[cfg(all(windows, feature = "windows-process-tree"))]
+pub mod windows_tree;
+
+// Platform facade: consumers use one physical task/report API, without
+// falling back to an uncontained DirectChild on unsupported targets.
+#[cfg(target_os = "linux")]
+pub use linux_tree::{Review as TreeReview, TreeTask as ContainedTask};
+#[cfg(all(windows, feature = "windows-process-tree"))]
+pub use windows_tree::{Review as TreeReview, TreeTask as ContainedTask};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeObservation {
+    Exited(ExitStatus),
+    Stopped(StopReason),
+    GateFailed,
+    WaitFailed,
+    TaskLost,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupCleanup {
+    /// Observed empty, without a group kill being needed.
+    Empty,
+    /// Group termination requested; then observed empty.
+    Terminated,
+    /// Windows kill-on-last-close requested; emptiness was not observed.
+    TerminationRequested,
+    Unconfirmed,
+}
+/// Physical evidence only: neither empty nor terminated is provider-side
+/// reconciliation, credential revocation or a broker Terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+    pub observation: TreeObservation,
+    pub child: Cleanup,
+    pub group: GroupCleanup,
+}
+
+impl Report {
+    /// Positive evidence of process-tree cleanup only. Never sufficient
+    /// on its own for effects_resolved or permission/credential cleanup.
+    pub fn tree_empty(&self) -> bool {
+        matches!(self.child, Cleanup::Reaped(_))
+            && matches!(self.group, GroupCleanup::Empty | GroupCleanup::Terminated)
+    }
+}
+
 const MAX_ARGS: usize = 128;
 const MAX_ARG_BYTES: usize = 8192;
 const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
@@ -274,6 +324,25 @@ impl LocalTask {
         Ok(())
     }
 
+    /// Explicit shutdown of this exact physical task. Stop is latched
+    /// before awaiting; if the wait is cancelled the caller retains the
+    /// JoinHandle and can collect again. A previously completed exit can
+    /// still be returned: this report never authorizes broker completion.
+    pub async fn stop_and_collect(
+        &mut self,
+        grant: &Grant,
+        handle: Hash,
+    ) -> Result<TaskReport, TaskError> {
+        if *grant != self.grant || handle != self.handle {
+            return Err(TaskError::Scope);
+        }
+        if self.join.is_none() {
+            return Err(TaskError::Consumed);
+        }
+        self.request_stop(grant)?;
+        self.collect(grant, handle).await
+    }
+
     /// Cancellation-safe collection: borrow the join handle across await
     /// and consume it only once ready. A panic or lost task stays uncertain.
     /// No mapping to effects_resolved or automatic broker reconciliation.
@@ -519,6 +588,35 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[tokio::test]
+    async fn stop_and_collect_is_exact_and_consumes_only_the_physical_report() {
+        let (_source, control) = StopSource::pair(0, 60_000);
+        let first = grant(1);
+        let other = grant(2);
+        let mut task = task(&first, control);
+        let handle = task.handle();
+        assert_eq!(
+            task.stop_and_collect(&other, handle).await,
+            Err(TaskError::Scope)
+        );
+        assert_eq!(
+            task.stop_and_collect(&first, [0; 32]).await,
+            Err(TaskError::Scope)
+        );
+        assert!(!*task.stop.borrow());
+        assert!(matches!(
+            task.stop_and_collect(&first, handle).await,
+            Ok(TaskReport::Child(Observation::Stopped {
+                cleanup: Cleanup::Reaped(_),
+                ..
+            }))
+        ));
+        assert_eq!(
+            task.stop_and_collect(&first, handle).await,
+            Err(TaskError::Consumed)
+        );
     }
 
     #[tokio::test]

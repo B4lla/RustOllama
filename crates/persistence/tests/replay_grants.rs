@@ -150,7 +150,10 @@ async fn v3_upgrade_preserves_binding_without_grants() -> TestResult {
     ));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 12);
+    assert_eq!(
+        db.status().await?.schema_version,
+        ai_persistence::CURRENT_SCHEMA_VERSION
+    );
     assert!(
         db.replay_next_local(42, &RunId::parse("run")?, &ClientId::parse("ui")?)
             .await?

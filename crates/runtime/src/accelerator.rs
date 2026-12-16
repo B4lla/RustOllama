@@ -1,6 +1,8 @@
 //! F22 offline contracts. Observations must come from a future trusted collector.
 //! No device discovery, driver loading, cache I/O, dispatch or authorization.
 
+use sha2::{Digest as Hash, Sha256};
+
 pub type Digest = [u8; 32];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +104,51 @@ impl Key {
         Ok(())
     }
 
+    /// Stable, domain-separated full identity; no Rust enum layout or Debug
+    /// strings. This is not a signature or an authorization credential.
+    pub fn digest(self) -> Result<Digest, Error> {
+        self.validate()?;
+        let mut hash = Sha256::new();
+        hash.update(b"rustollama:accelerator-key:v1\0");
+        hash.update(self.node.to_be_bytes());
+        hash.update([
+            match self.device {
+                Device::Cpu => 1,
+                Device::IntelArc => 2,
+                Device::IntelNpu => 3,
+            },
+            match self.backend {
+                Backend::Cpu => 1,
+                Backend::LlamaVulkan => 2,
+                Backend::LlamaSycl => 3,
+                Backend::OpenVinoGenAi => 4,
+                Backend::OpenVinoGguf => 5,
+            },
+            match self.format {
+                Format::Gguf => 1,
+                Format::OpenVinoIr => 2,
+            },
+            match self.task {
+                Task::Generation => 1,
+                Task::Embedding => 2,
+                Task::Reranking => 3,
+                Task::Classification => 4,
+                Task::ToolSelection => 5,
+                Task::Subagent => 6,
+            },
+        ]);
+        for value in [
+            self.device_id,
+            self.model,
+            self.runtime,
+            self.driver,
+            self.configuration,
+        ] {
+            hash.update(value);
+        }
+        Ok(hash.finalize().into())
+    }
+
     fn same_work(self, other: Self) -> bool {
         self.node == other.node
             && self.model == other.model
@@ -129,6 +176,62 @@ pub struct Observation {
 
 fn fresh(at: u64, now: u64, max_age: u64) -> bool {
     max_age != 0 && at != 0 && now.checked_sub(at).is_some_and(|age| age <= max_age)
+}
+
+/// A host-reviewed compatibility result for the full model/task key, separate
+/// from enumeration or a synthetic graph. The host authenticates the evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskReview {
+    pub key: Key,
+    pub inventory_evidence: Digest,
+    pub task_evidence: Digest,
+    pub observed_at: u64,
+    pub support: Support,
+}
+
+pub fn reviewed_task(
+    detection: Observation,
+    review: TaskReview,
+    now: u64,
+    max_age: u64,
+) -> Result<Observation, Error> {
+    let identity = detection.key.digest()?;
+    if detection.key != review.key {
+        return Err(Error::KeyMismatch);
+    }
+    if detection.support != Support::Unknown
+        || !detection.detected
+        || detection.evidence == [0; 32]
+        || review.inventory_evidence != detection.evidence
+        || review.task_evidence == [0; 32]
+        || review.support == Support::Unknown
+    {
+        return Err(Error::Unverified);
+    }
+    if review.observed_at < detection.observed_at
+        || !fresh(detection.observed_at, now, max_age)
+        || !fresh(review.observed_at, now, max_age)
+    {
+        return Err(Error::Stale);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"rustollama:accelerator-task-review:v1\0");
+    hash.update(identity);
+    hash.update(detection.evidence);
+    hash.update(review.task_evidence);
+    hash.update(detection.observed_at.to_be_bytes());
+    hash.update(review.observed_at.to_be_bytes());
+    hash.update([match review.support {
+        Support::Verified => 1,
+        Support::Rejected => 2,
+        Support::Unknown => return Err(Error::Unverified),
+    }]);
+    // The oldest observation determines expiry, not the most recent review.
+    Ok(Observation {
+        support: review.support,
+        evidence: hash.finalize().into(),
+        ..detection
+    })
 }
 
 /// Eligibility for a lab candidate only, never permission to start a runtime.
@@ -217,6 +320,18 @@ pub fn completed(receipt: Receipt, now: u64, max_age: u64) -> Result<(), Error> 
     Ok(())
 }
 
+pub(crate) fn validate_fallback(primary: Key, target: Key) -> Result<(), Error> {
+    primary.validate()?;
+    target.validate()?;
+    if target == primary
+        || !primary.same_work(target)
+        || !matches!(target.device, Device::Cpu | Device::IntelArc)
+    {
+        return Err(Error::FallbackNotAllowed);
+    }
+    Ok(())
+}
+
 /// Exact, explicitly approved alternate candidate, after a failed attempt.
 /// No fallback after cancellation or success, no model/task/config change, no
 /// cross-node transfer, and no retry before physical cleanup is confirmed.
@@ -238,12 +353,7 @@ pub fn fallback(
         return Err(Error::Stale);
     }
     let target = approved.ok_or(Error::FallbackNotAllowed)?;
-    if target == failed.requested
-        || !failed.requested.same_work(target)
-        || !matches!(target.device, Device::Cpu | Device::IntelArc)
-    {
-        return Err(Error::FallbackNotAllowed);
-    }
+    validate_fallback(failed.requested, target)?;
     eligible(target, alternative, now, max_age)?;
     Ok(target)
 }

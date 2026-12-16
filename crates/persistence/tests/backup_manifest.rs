@@ -13,7 +13,7 @@ fn receipt(bytes: &[u8]) -> CiphertextReceipt {
 }
 fn fixture() -> Result<BackupManifest, ManifestError> {
     BackupManifest::new(
-        12,
+        13,
         receipt(b"synthetic snapshot"),
         CasInventory::Included(receipt(b"synthetic CAS")),
     )
@@ -25,7 +25,7 @@ fn roundtrip_and_payload_sum() -> TestResult {
     let decoded = BackupManifest::parse_lab_json(&encoded)?;
     assert_eq!(manifest, decoded);
     assert_eq!(decoded.to_lab_json()?, encoded);
-    assert_eq!(decoded.sqlite_schema(), 12);
+    assert_eq!(decoded.sqlite_schema(), 13);
     assert_eq!(decoded.described_payload_bytes(), 31);
     assert!(!decoded.backup_authorized());
     assert!(!decoded.restore_authorized());
@@ -35,10 +35,10 @@ fn roundtrip_and_payload_sum() -> TestResult {
 fn empty_and_unknown_cas_are_distinct() -> TestResult {
     let db = receipt(b"fixture");
     assert_eq!(
-        BackupManifest::new(12, db, CasInventory::Unknown),
+        BackupManifest::new(13, db, CasInventory::Unknown),
         Err(ManifestError::UnknownCas)
     );
-    let empty = BackupManifest::new(12, db, CasInventory::VerifiedEmpty)?;
+    let empty = BackupManifest::new(13, db, CasInventory::VerifiedEmpty)?;
     assert_eq!(empty.described_payload_bytes(), db.bytes);
     assert_eq!(
         BackupManifest::parse_lab_json(&empty.to_lab_json()?)?.cas(),
@@ -56,18 +56,18 @@ fn invalid_sizes_and_schema() {
         sha256: [0; 32],
     };
     assert_eq!(
-        BackupManifest::new(12, zero, CasInventory::VerifiedEmpty),
+        BackupManifest::new(13, zero, CasInventory::VerifiedEmpty),
         Err(ManifestError::EmptyPayload)
     );
     assert_eq!(
-        BackupManifest::new(12, db, CasInventory::Included(zero)),
+        BackupManifest::new(13, db, CasInventory::Included(zero)),
         Err(ManifestError::EmptyPayload)
     );
     assert_eq!(
-        BackupManifest::new(12, huge, CasInventory::Included(db)),
+        BackupManifest::new(13, huge, CasInventory::Included(db)),
         Err(ManifestError::SizeOverflow)
     );
-    for schema in [-1, 0, 11, 13] {
+    for schema in [-1, 0, 12, 14] {
         assert_eq!(
             BackupManifest::new(schema, db, CasInventory::VerifiedEmpty),
             Err(ManifestError::UnsupportedSchema)
@@ -153,7 +153,7 @@ fn parser_revalidates_semantics() -> TestResult {
     let base: Value = serde_json::from_slice(&fixture()?.to_lab_json()?)?;
     for (field, replacement, expected) in [
         ("version", json!(2), ManifestError::UnsupportedVersion),
-        ("sqlite_schema", json!(13), ManifestError::UnsupportedSchema),
+        ("sqlite_schema", json!(14), ManifestError::UnsupportedSchema),
         ("cas", json!("unknown"), ManifestError::UnknownCas),
     ] {
         let mut value = base.clone();

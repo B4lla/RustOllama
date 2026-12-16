@@ -65,6 +65,35 @@ impl AccountCleanup {
     }
 }
 
+/// Redacted, anchored inventory for a separate principal-wide account review.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ConnectorRetirementInventory {
+    pub accounts: Vec<String>,
+    pub pending: Vec<String>,
+    pub revisions: (u64,u64),
+}
+
+/// A linear, borrowed F18 barrier for the exact F01 connector lifecycle.
+/// No token material or implicit revocation. Holds the existing service lock.
+pub struct ConnectorRetirementFence<'a, B> {
+    service: &'a mut Service<B>,
+    owner: ai_domain::OwnerId,
+    provider: crate::ProviderId,
+    accounts: Vec<String>,
+    revisions: (u64,u64),
+}
+impl<B: OsStore> ConnectorRetirementFence<'_,B> {
+    pub fn matches(&self, owner:&str, provider:&str, accounts:&[String])->bool {
+        self.owner.as_str()==owner && self.provider.as_str()==provider
+            && self.accounts.as_slice()==accounts
+    }
+    pub async fn recheck(&mut self, now:u64)->Result<(),Error>{
+        self.service.verify_connector_retirement(now,&self.owner,&self.provider,&self.accounts).await?;
+        if self.service.revisions()!=self.revisions { return Err(Error::Recovery); }
+        Ok(())
+    }
+}
+
 /// No mutable journal references are exposed. A single host lock serializes
 /// maintenance, grants, revocations and adapter effects in this process.
 pub struct Service<B> {
@@ -161,6 +190,71 @@ impl<B: OsStore> Service<B> {
             available: self.broker.available(),
             slots,
         })
+    }
+
+    /// Merge all known F18 account identities with exact F01 account rows.
+    /// No vault aliases, secrets, mutation or implicit review are returned.
+    pub async fn connector_retirement_inventory(&mut self,now:u64,owner:&ai_domain::OwnerId,
+        provider:&crate::ProviderId,f01:&[String])->Result<ConnectorRetirementInventory,Error>{
+        self.verify().await?;
+        if self.broker.owner()!=owner||self.available()||self.dispatch_held()
+            ||self.vault.pending().is_some()||!self.emergency.is_empty()||!self.broker.stop_required().is_empty()
+            ||!matches!(provider.as_str(),"vercel"|"neon"|"stripe")||f01.len()>4096{
+            return Err(Error::Recovery);
+        }
+        let mut ids=std::collections::BTreeSet::new();
+        for (principal,_,id) in self.broker.connector_account_indices(provider.as_str()){
+            if principal!=owner.as_str(){return Err(Error::Recovery);}
+            ids.insert(id);
+        }
+        for status in self.inspect(now,0)?{
+            if status.slot.account.provider==*provider{
+                if status.slot.account.owner!=*owner||status.health==Health::Uncertain{return Err(Error::Recovery);}
+                ids.insert(status.slot.account.account.as_str().to_owned());
+            }
+        }
+        ids.extend(f01.iter().cloned());
+        if ids.len()>4096{return Err(Error::Configuration);}
+        let mut pending=Vec::new();
+        for id in &ids{
+            let key=AccountKey{owner:owner.clone(),provider:provider.clone(),
+                account:crate::AccountId::parse(id).map_err(|_|Error::Configuration)?};
+            if !self.broker.account_revoked(&key){pending.push(id.clone());}
+        }
+        Ok(ConnectorRetirementInventory{accounts:ids.into_iter().collect(),pending,revisions:self.revisions()})
+    }
+    async fn verify_connector_retirement(&mut self, now:u64, owner:&ai_domain::OwnerId,
+        provider:&crate::ProviderId, accounts:&[String])->Result<(),Error>{
+        self.verify().await?;
+        if self.broker.owner()!=owner || self.available() || self.dispatch_held()
+            || self.vault.pending().is_some() || !self.emergency.is_empty()
+            || !self.broker.stop_required().is_empty()
+            || !matches!(provider.as_str(),"vercel"|"neon"|"stripe")
+            || !self.broker.connector_accounts_retired(provider.as_str())
+            || accounts.len()>4096 || accounts.windows(2).any(|w|w[0]>=w[1]) {
+            return Err(Error::Recovery);
+        }
+        for id in accounts {
+            let account=AccountKey{owner:owner.clone(),provider:provider.clone(),
+                account:crate::AccountId::parse(id).map_err(|_|Error::Configuration)?};
+            if !self.broker.account_revoked(&account){return Err(Error::Recovery);}
+        }
+        for status in self.inspect(now,0)? {
+            if status.slot.account.provider==*provider
+                && (!self.broker.account_revoked(&status.slot.account)
+                    || status.health==Health::Uncertain){
+                return Err(Error::Recovery);
+            }
+        }
+        Ok(())
+    }
+    /// No automatic principal-wide revocation or reactivation. Account
+    /// retirement is a separately reviewed effect; stop delivery is not proof.
+    pub async fn connector_retirement_fence(&mut self,now:u64,owner:&ai_domain::OwnerId,
+        provider:&crate::ProviderId,accounts:Vec<String>)->Result<ConnectorRetirementFence<'_,B>,Error>{
+        self.verify_connector_retirement(now,owner,provider,&accounts).await?;
+        let revisions=self.revisions();
+        Ok(ConnectorRetirementFence{service:self,owner:owner.clone(),provider:provider.clone(),accounts,revisions})
     }
 
     /// Resolve exactly one current local slot, without reading secret bytes.
@@ -673,6 +767,21 @@ impl<B: OsStore> Service<B> {
         Ok(result?)
     }
 
+    /// Foreground owner shutdown: close admission even if the local clock
+    /// or durable fence fails, and always attempt supervisor stop delivery.
+    /// A failed fence remains an error; no synthetic terminal evidence.
+    pub async fn suspend_registered(&mut self, clock: &impl Clock) -> Result<(), Error> {
+        let fenced = match clock.now_ms() {
+            Ok(now) => self.set_available(now, false, false).await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        if fenced.is_err() {
+            self.fail_closed();
+        }
+        let delivered = self.deliver_registered_stops();
+        fenced.and(delivered)
+    }
+
     async fn tick(&mut self, now: u64, warning_ms: u64) -> Result<maintenance::Report, Error> {
         self.verify().await?;
         match self
@@ -687,6 +796,24 @@ impl<B: OsStore> Service<B> {
             }
         }
     }
+    /// One complete maintenance cycle for a foreground product owner.
+    /// Always attempt delivery of queued stops, even on a failed clock or
+    /// journal check. The caller must not cancel this future mid-write.
+    pub async fn maintain_once(
+        &mut self,
+        clock: &impl Clock,
+        warning_ms: u64,
+    ) -> Result<(), Error> {
+        let result = match clock.now_ms() {
+            Ok(now) => self.tick(now, warning_ms).await.map(|_| ()),
+            Err(error) => {
+                self.fail_closed();
+                Err(error)
+            }
+        };
+        let delivery = self.deliver_registered_stops();
+        result.and(delivery)
+    }
     fn pending_stops(&mut self) -> Vec<Grant> {
         let mut stops = self.broker.stop_required();
         for grant in &self.emergency {
@@ -697,6 +824,12 @@ impl<B: OsStore> Service<B> {
         self.requested.retain(|grant| stops.contains(grant));
         stops.retain(|grant| !self.requested.contains(grant));
         stops
+    }
+    /// Deliver pending stop requests through this service's actual supervisor
+    /// registry. Delivery is not terminal evidence; durable holds remain.
+    pub fn deliver_registered_stops(&mut self) -> Result<(), Error> {
+        let mut registry = self.stop_registry();
+        self.send_stops(&mut registry)
     }
     fn send_stops(&mut self, stopper: &mut impl Stopper) -> Result<(), Error> {
         let mut failed = false;
@@ -773,10 +906,27 @@ pub struct StopRegistry {
     active: Arc<std::sync::Mutex<Option<StopSignal>>>,
 }
 impl StopRegistry {
-    fn same_instance(&self, other: &Self) -> bool {
+    /// Process-local identity of the actual broker-owned supervisor registry.
+    /// A clone matches; an independently created registry never matches.
+    /// This is not a persisted installation or principal identity.
+    pub fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.active, &other.active)
     }
 
+    #[cfg(feature="connector-mcp")]
+    fn stopped_for(&self,grant:&Grant)->Result<bool,Error>{
+        let active=self.active.lock().map_err(|_|Error::StopFailed)?;
+        let signal=active.as_ref().filter(|s|s.grant==*grant).ok_or(Error::StopFailed)?;
+        Ok(*signal.sender.borrow())
+    }
+    #[cfg(feature="connector-mcp")]
+    fn release_completed(&self,grant:&Grant,handle:Hash)->Result<(),Error>{
+        let mut active=self.active.lock().map_err(|_|Error::StopFailed)?;
+        if !active.as_ref().is_some_and(|s|s.matches(grant,handle)&&!*s.sender.borrow()){
+            return Err(Error::StopFailed);
+        }
+        *active=None;Ok(())
+    }
     fn empty(&self) -> Result<bool, Error> {
         Ok(self.active.lock().map_err(|_| Error::StopFailed)?.is_none())
     }
@@ -1180,3 +1330,260 @@ pub async fn maintain<B: OsStore>(
         }
     }
 }
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::StopRegistry;
+    #[test]
+    fn registry_identity_requires_the_same_live_service() {
+        let registry = StopRegistry::default();
+        assert!(registry.same_instance(&registry.clone()));
+        assert!(!registry.same_instance(&StopRegistry::default()));
+    }
+}
+
+#[cfg(feature="connector-mcp")]
+struct StopOnDrop(Option<StopSignal>);
+#[cfg(feature="connector-mcp")]
+impl StopOnDrop {
+    fn request(&self) {
+        if let Some(signal) = &self.0 {
+            signal.sender.send_replace(true);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+#[cfg(feature="connector-mcp")]
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.request();
+    }
+}
+
+
+#[cfg(feature="connector-mcp")]
+impl<B:OsStore> Service<B>{
+    fn check_registered_stop(&mut self,now:u64,grant:&Grant)->Result<(),Error>{
+        match self.stop_registry.stopped_for(grant){
+            Ok(false)=>Ok(()),
+            _=>{let _=self.broker.interrupt(now,grant);self.fail_closed();Err(Error::Recovery)}
+        }
+    }
+}
+// Dedicated, principal-local MCP arming and settlement. Neither object is
+// serializable or reconstructible from an audit record. Abandonment requests
+// stop and retains the durable hold. No generic remote receipt is created.
+#[cfg(feature = "connector-mcp")]
+pub struct McpArm {
+    stop:StopOnDrop,
+    ticket:supervised::Ticket,
+    control:supervised::Control,
+    operation:Hash,
+    staged:bool,
+    started:bool,
+}
+#[cfg(feature = "connector-mcp")]
+impl McpArm {
+    pub fn control(&self)->&supervised::Control{&self.control}
+    #[cfg(feature="connector-mcp")]
+    pub fn registration(&self)->Result<McpRegistration,Error>{
+        let signal=self.stop.0.as_ref().ok_or(Error::Recovery)?.clone();
+        Ok(McpRegistration{signal,operation:self.operation,observer:self.control.stop_observation()})
+    }
+    pub fn deadline_ms(&self)->u64{self.ticket.deadline_ms()}
+    pub fn matches(&self,d:&Dispatch,op:&super::mcp_adapter::McpOperation,now:u64)->bool{
+        self.ticket.grant==d.grant()&&self.operation==op.digest()
+            &&op.matches_dispatch(d,now)&&now<self.deadline_ms()&&!self.control.stop_requested()
+    }
+    /// Linear local admission immediately before the exact physical call.
+    /// The transport still owns I/O deadlines, egress and cancellation.
+    fn begin_call(&mut self,now:u64,d:&Dispatch,op:&super::mcp_adapter::McpOperation,
+        call:&mut ai_tool_broker::connectors::invocation::dispatcher::mcp::Call<'_>)->Result<(),Error>{
+        if self.started||!self.staged||!self.matches(d,op,now)
+            ||!op.matches_call(call,now)||call.deadline_ms>self.deadline_ms()
+            ||!call.checkpoint()||self.control.stop_requested(){
+            self.stop.request();return Err(Error::Recovery);
+        }
+        self.started=true;Ok(())
+    }
+    /// Run exactly one real SDK call under the original F10 and F18 fences.
+    /// The caller still owes independent terminal evidence and both durable
+    /// completions. No retry or release on a transport error.
+    pub fn invoke(&mut self,now:u64,d:&Dispatch,op:&super::mcp_adapter::McpOperation,
+        mut call:ai_tool_broker::connectors::invocation::dispatcher::mcp::Call<'_>,
+        sdk:&mut impl ai_tool_broker::connectors::invocation::dispatcher::mcp::SdkSession)
+        ->Result<ai_tool_broker::connectors::invocation::dispatcher::mcp::Reply,Error>{
+        use ai_tool_broker::connectors::invocation::dispatcher::mcp::{Error as McpError,ReplyKind};
+        let id=call.request_id;let incarnation=call.session.incarnation;
+        let deadline=call.deadline_ms.min(self.deadline_ms());
+        let cap=usize::try_from(d.access().limits.max_result_bytes).unwrap_or(usize::MAX)
+            .min(call.max_output_bytes);
+        let observer=self.control.stop_observation();
+        let result=call.with_limits(deadline,cap,||!observer.stopped(),|mut exact|{
+            self.begin_call(now,d,op,&mut exact).map_err(|_|McpError::Stale)?;
+            if sdk.live().ok().as_ref()!=Some(exact.session){return Err(McpError::Stale);}
+            sdk.call_once(exact)
+        });
+        match result{
+            Ok(reply) if !observer.stopped()&&reply.request_id==id&&reply.incarnation==incarnation
+                &&reply.effects_resolved&&matches!(&reply.kind,ReplyKind::Result{output,..} if output.len()<=cap)=>Ok(reply),
+            _=>{self.stop.request();sdk.quarantine(id);Err(Error::Recovery)}
+        }
+    }
+}
+#[cfg(feature = "connector-mcp")]
+pub struct McpSettlement {
+    stop:StopOnDrop,
+    grant:Grant,
+    handle:Hash,
+    operation:Hash,
+    audit:ai_tool_broker::connectors::invocation::Output,
+    deadline_ms:u64,
+    observer:supervised::StopObservation,
+}
+#[cfg(feature = "connector-mcp")]
+impl McpSettlement {
+    pub fn audit(&self)->&ai_tool_broker::connectors::invocation::Output{&self.audit}
+    /// A failed F01 terminal write must stop the retained F18 registration immediately.
+    pub fn request_stop(&self){self.stop.request();}
+    pub fn matches(&self,grant:&Grant,operation:Hash)->bool{
+        &self.grant==grant&&self.operation==operation
+    }
+}
+#[cfg(feature = "connector-mcp")]
+impl<B:OsStore> Service<B>{
+    /// Caller already committed F01 reservation and redeemed F18 grant.
+    /// No physical I/O or credential read before registration succeeds.
+    pub async fn arm_mcp(&mut self,now:u64,d:&Dispatch,live:&Live,
+        op:&super::mcp_adapter::McpOperation)->Result<McpArm,Error>{
+        let Operation::Connector(c)=op.operation() else{return Err(Error::Recovery);};
+        self.arm_typed_mcp(now,d,live,&c).await
+    }
+    async fn arm_typed_mcp(&mut self,now:u64,d:&Dispatch,live:&Live,
+        op:&connector_adapter::ConnectorOperation)->Result<McpArm,Error>{
+        self.verify().await?;
+        if !self.stop_registry.empty()?{return Err(Error::Recovery);}
+        self.admit(now,d.access())?;
+        let deadline=self.vault.current_deadline(&d.access().credential,now).ok_or(JournalError::Vault)?;
+        let (ticket,control,signal)=self.broker.arm_typed_mcp(now,d,live,op,deadline)?;
+        let stop=StopOnDrop(Some(signal.clone()));
+        if let Err(e)=self.stop_registry.register(&d.grant(),ticket.handle,signal){
+            let _=self.broker.interrupt(now,&d.grant());
+            self.fail_closed();return Err(e);
+        }
+        Ok(McpArm{stop,ticket,control,operation:op.digest(),staged:false,started:false})
+    }
+    pub async fn stage_mcp(&mut self,now:u64,d:&Dispatch,live:&Live,
+        op:&super::mcp_adapter::McpOperation,arm:&mut McpArm,
+        custody:&mut impl super::mcp_adapter::Custody)->Result<(),Error>{
+        self.verify().await?;
+        self.check_registered_stop(now,&d.grant())?;
+        if arm.staged||arm.started||!arm.matches(d,op,now){
+            arm.stop.request();return Err(Error::Recovery);
+        }
+        let result=self.broker.stage_mcp(&mut self.vault,now,d,live,op,&arm.ticket,&arm.control,custody).await;
+        self.broker.signal_stops();
+        if result.is_err(){arm.stop.request();}
+        result?;
+        arm.staged=true;Ok(())
+    }
+    /// Persist F18 terminal metadata while retaining the vault-use intent,
+    /// stop source and principal-wide hold. No result or receipt publication.
+    pub async fn finish_mcp(&mut self,now:u64,d:Dispatch,live:&Live,
+        op:&super::mcp_adapter::McpOperation,arm:McpArm,
+        terminal:super::mcp_adapter::TerminalEvidence)->Result<McpSettlement,Error>{
+        self.verify().await?;
+        let grant=d.grant();
+        self.check_registered_stop(now,&grant)?;
+        if !arm.started||!arm.staged||!arm.matches(&d,op,now)||!self.vault.current_for_completion(&d.access().credential,&grant,now){
+            let _=self.broker.interrupt(now,&grant);
+            return Err(Error::Recovery);
+        }
+        let McpArm{stop,ticket,control,operation,..}=arm;
+        let handle=ticket.handle;let deadline_ms=ticket.deadline_ms();
+        let observer=control.stop_observation();
+        self.broker.finish_mcp(now,d,live,op,ticket,&terminal).await?;
+        if observer.stopped(){self.fail_closed();return Err(Error::Recovery);}
+        Ok(McpSettlement{stop,grant,handle,operation,audit:terminal.audit,deadline_ms,observer})
+    }
+    /// The authenticated F01 host must re-read the exact persisted terminal
+    /// under the existing lease. The callback is a trusted database query,
+    /// not model input or an acknowledgement bit received over IPC.
+    pub async fn close_mcp_after_f01<F:std::future::Future<Output=Result<(),Error>>>(
+        &mut self,clock:&impl Clock,mut settled:McpSettlement,
+        verify_f01:impl FnOnce(ai_tool_broker::connectors::invocation::Output)->F)
+        ->Result<(),Error>{
+        let audit=settled.audit.clone();let verify=||verify_f01(audit);
+        self.close_typed_mcp(clock,&mut settled.stop,settled.grant,settled.handle,
+            settled.deadline_ms,&settled.observer,verify).await
+    }
+    async fn close_typed_mcp<F:std::future::Future<Output=Result<(),Error>>>(
+        &mut self,clock:&impl Clock,stop:&mut StopOnDrop,grant:Grant,handle:Hash,
+        deadline:u64,observer:&supervised::StopObservation,verify_f01:impl FnOnce()->F)
+        ->Result<(),Error>{
+        self.verify().await?;
+        let before=clock.now_ms()?;
+        if before>=deadline||observer.stopped(){return Err(Error::Recovery);}
+        self.check_registered_stop(before,&grant)?;
+        verify_f01().await?;
+        let after=clock.now_ms()?;
+        if after<before||after>=deadline||observer.stopped(){return Err(Error::Recovery);}
+        self.check_registered_stop(after,&grant)?;
+        if let Err(e)=self.broker.close_mcp_dispatch(&mut self.vault,&grant,after).await{
+            self.fail_closed();return Err(e.into());
+        }
+        if observer.stopped()||!clock.now_ms().is_ok_and(|n|n>=after&&n<deadline){
+            self.fail_closed();return Err(Error::Recovery);
+        }
+        if let Err(e)=self.stop_registry.release_completed(&grant,handle){
+            self.fail_closed();return Err(e);
+        }
+        stop.disarm();Ok(())
+    }
+}
+
+
+/// Exact registered grant and original stop source. No ability to launch,
+/// reset the deadline or manufacture a new registration.
+#[cfg(feature="connector-mcp")]
+pub struct McpRegistration {
+    signal:StopSignal,
+    operation:Hash,
+    observer:supervised::StopObservation,
+}
+#[cfg(feature="connector-mcp")]
+impl McpRegistration {
+    pub fn grant(&self)->Grant{self.signal.grant}
+    pub fn operation(&self)->Hash{self.operation}
+    pub fn observer(&self)->supervised::StopObservation{self.observer.clone()}
+    pub fn request_stop(&self){self.signal.sender.send_replace(true);}
+}
+#[cfg(feature="connector-mcp")]
+impl<B:OsStore> Service<B>{
+    /// Fresh authority for an already staged exact MCP flight. Works while
+    /// the linear dispatch is held by the SDK wrapper, not by the caller.
+    pub async fn current_mcp(&mut self,now:u64,registration:&McpRegistration,
+        op:&super::mcp_adapter::McpOperation,live:&Live)->Result<(),Error>{
+        self.verify().await?;
+        let grant=registration.grant();
+        self.check_registered_stop(now,&grant)?;
+        if registration.operation()!=op.digest()||registration.observer.stopped()
+            ||!self.vault.current_for_completion(&live.access.credential,&grant,now){
+            registration.request_stop();return Err(Error::Recovery);
+        }
+        let active=self.stop_registry.active.lock().map_err(|_|Error::StopFailed)?
+            .as_ref().is_some_and(|s|s.matches(&grant,registration.signal.handle));
+        if !active{registration.request_stop();self.fail_closed();return Err(Error::Recovery);}
+        let result=self.broker.current_mcp(now,&grant,registration.signal.handle,op,live);
+        if result.is_err(){registration.request_stop();}
+        self.broker.signal_stops();Ok(result?)
+    }
+}
+
+#[cfg(feature="connector-mcp-oauth")]
+mod discovery;
+#[cfg(feature="connector-mcp-oauth")]
+pub use discovery::{DiscoveryFlight,DiscoverySettlement,DiscoveryTerminal};

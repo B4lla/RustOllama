@@ -158,7 +158,7 @@ fn exists_private(path: &Path, uid: u32) -> Result<bool, Error> {
     }
 }
 
-fn verify_handle(file: &File, path: &Path, uid: u32) -> Result<Metadata, Error> {
+pub(crate) fn verify_handle(file: &File, path: &Path, uid: u32) -> Result<Metadata, Error> {
     let name = fs::symlink_metadata(path)?;
     let handle = file.metadata()?;
     private_file(&name, uid)?;
@@ -235,7 +235,7 @@ fn bounded_read(reader: impl Read, max: usize) -> Result<Vec<u8>, Error> {
     Ok(result)
 }
 
-fn read_private(path: &Path, uid: u32, max: usize) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn read_private(path: &Path, uid: u32, max: usize) -> Result<Option<Vec<u8>>, Error> {
     if !exists_private(path, uid)? {
         return Ok(None);
     }
@@ -261,7 +261,7 @@ fn load(dir: &Path, uid: u32, scope: &Scope) -> Result<AgentCatalog, Error> {
     Ok(AgentCatalog::decode(scope.clone(), ceiling(), &bytes)?)
 }
 
-fn publish(dir: &Path, path: &Path, uid: u32, bytes: &[u8], create: bool) -> Result<(), Error> {
+pub(crate) fn publish(dir: &Path, path: &Path, uid: u32, bytes: &[u8], create: bool) -> Result<(), Error> {
     let parent = File::open(dir)?;
     let mut temporary = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)

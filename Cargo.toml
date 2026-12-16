@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/domain", "crates/ipc", "crates/performance", "bins/ai-cli", "crates/persistence", "bins/ai-daemon", "crates/runtime", "crates/runtime-llamacpp", "crates/gguf-format", "crates/model-store", "crates/workspace", "crates/tool-broker", "crates/terminal", "crates/agent-core", "crates/context-engine", "crates/git-inspect", "crates/provider-gateway", "bins/node-agent"]
+members = ["crates/domain", "crates/ipc", "crates/performance", "bins/ai-cli", "crates/persistence", "bins/ai-daemon", "crates/runtime", "crates/runtime-llamacpp", "crates/gguf-format", "crates/model-store", "crates/workspace", "crates/tool-broker", "crates/terminal", "crates/agent-core", "crates/context-engine", "crates/git-inspect", "crates/provider-gateway", "bins/node-agent", "crates/node-contracts"]
 
 [workspace.package]
 version = "0.0.52"
@@ -19,7 +19,14 @@ serde_json = "=1.0.140"
 reqwest = { version = "=0.12.15", default-features = false, features = ["json"] }
 getrandom = "=0.3.2"
 sha2 = "=0.10.8"
+chacha20poly1305 = "=0.10.1"
+zeroize = "=1.9.2"
+keyring = { version = "=3.6.3", default-features = false }
+chrono = { version = "=0.4.41", default-features = false, features = ["std"] }
+chrono-tz = { version = "=0.10.4", default-features = false, features = ["std"] }
 prost = "=0.13.5"
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "ring"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

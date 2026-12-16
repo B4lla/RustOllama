@@ -93,7 +93,10 @@ async fn explicit_v6_upgrade_preserves_conversation() -> TestResult {
     ));
     Instance::upgrade(dir.path()).await?;
     let mut db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 12);
+    assert_eq!(
+        db.status().await?.schema_version,
+        ai_persistence::CURRENT_SCHEMA_VERSION
+    );
     db.create_session(
         42,
         &SessionId::parse("session")?,
