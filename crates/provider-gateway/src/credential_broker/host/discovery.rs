@@ -52,6 +52,8 @@ impl DiscoverySettlement{
     pub fn receipt(&self)->&Receipt{self.discovered.receipt()}
     pub fn snapshot(&self)->&Snapshot{self.discovered.snapshot()}
     pub fn request_stop(&self){self.stop.request();}
+    pub fn deadline_ms(&self)->u64{self.deadline}
+    pub fn current(&self,now:u64)->bool{now<self.deadline&&!self.observer.stopped()}
 }
 impl<B:OsStore> Service<B>{
     /// Caller already owns the exact reviewed F01 account/head and redeemed

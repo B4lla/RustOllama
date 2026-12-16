@@ -127,18 +127,20 @@ impl ProductCredentials{
                 .await.map_err(|_|Error::Reconcile)?;
             let at=tick(host,at,deadline,until)?;
             let receipt=flight.receipt().clone();
+            if !flight.current(at){return Err(Error::Reconcile);}
+            let publication_deadline=deadline.min(receipt.expires_ms()).min(flight.deadline_ms());
             let discovery=Discovery::Stateless(flight.snapshot().copy_stateless(&r.target,at).map_err(|_|Error::Denied)?);
             let specs=review_tools(&r.target,discovery.snapshot(),at)?;
             let at=tick(host,at,deadline,until)?;
             let catalog=discovery.review(Session{binding:r.target.binding.clone(),incarnation:fresh()?,
                 protocol_revision:discovery.version().to_owned()},&r.target,specs,at).map_err(|_|Error::Denied)?;
-            let publication_deadline=deadline.min(receipt.expires_ms());
             let request=super::super::connector_discovery_review(&r.installation_scope,&r.session,&r.key,
                 &r.record,r.environment,r.expected,&discovery,&catalog,publication_deadline);
             let approval=host.approve(&request,"Publish freshly reviewed tool schemas. All exposures start Off.",publication_deadline)
                 .map_err(Error::Protocol)?;
             let at=tick(host,at,publication_deadline,until)?;
-            if current(db,uid,&r,&run,&credential,r.expected,at).await?!=fence{return Err(Error::Reconcile);}
+            if approval.expires_ms()<publication_deadline||!flight.current(at)
+                ||current(db,uid,&r,&run,&credential,r.expected,at).await?!=fence{return Err(Error::Reconcile);}
             ai_tool_broker::installation_journal::require_review(&request,policy,approval,at).map_err(|_|Error::Denied)?;
             let terminal=host.terminal(&flight,at)?;
             if terminal.grant!=grant||terminal.operation!=op.digest()||terminal.receipt!=receipt{
@@ -149,6 +151,8 @@ impl ProductCredentials{
             // ready_parts() cannot be re-entered while the F18 hold exists.
             // Use the already leased Instance, never a second broker/DB.
             if current(db,uid,&r,&run,&credential,r.expected,at).await?!=fence{return Err(Error::Reconcile);}
+            let at=tick(host,at,publication_deadline.min(settled.deadline_ms()),until)?;
+            if !settled.current(at){return Err(Error::Reconcile);}
             let key=db.seal_brokered_mcp_catalog(uid,&r.installation_scope,&r.session,&r.key,&r.record,
                 r.environment,r.expected,&r.target,&discovery,&catalog,at,limits).await.map_err(Error::Store)?;
             if key.account!=r.key||r.expected.checked_add(1)!=Some(key.revision){return Err(Error::Reconcile);}
@@ -166,8 +170,12 @@ impl ProductCredentials{
                     r.environment,&r.target,&discovery,&catalog,fresh).await.map_err(|_|HostError::Recovery)?;
                 Ok(())
             }).await.map_err(|_|Error::Reconcile)?;
+            closed=true;
             let at=tick(host,at,publication_deadline,until)?;
-            if snapshot.digest()!=receipt.snapshot()||current(db,uid,&r,&run,&credential,key.revision,at).await?!=fence{
+            let selected=broker.select_credential(at,&account(r.record.binding())?,Purpose::Connector)
+                .await.map_err(|_|Error::Reconcile)?;
+            if selected!=credential||snapshot.digest()!=receipt.snapshot()
+                ||current(db,uid,&r,&run,&credential,key.revision,at).await?!=fence{
                 return Err(Error::Reconcile);
             }
             Ok((key,Discovery::Stateless(snapshot),catalog))
@@ -178,7 +186,12 @@ impl ProductCredentials{
                 // Keep the original F18 grant/hold for explicit recovery.
                 // A failed F01 readback may already have published; do not
                 // roll back or pretend the effect never happened.
-                if let Ok(at)=host.now_ms(){let _=broker.interrupt(at,&grant).await;}
+                // After a successful close, an egress failure denies the
+                // result but does not reopen or interrupt the settled grant.
+                if !closed{
+                    if let Ok(at)=host.now_ms(){let _=broker.interrupt(at,&grant).await;}
+                    let _=broker.deliver_registered_stops();
+                }
                 Err(Error::Reconcile)
             }
         }
