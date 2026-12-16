@@ -23,6 +23,9 @@ pub mod credential_marketplace;
 #[cfg(all(target_os = "linux", feature = "credential-marketplace"))]
 pub mod connector_installation;
 
+#[cfg(all(target_os = "linux", feature = "remote-agent-host"))]
+pub mod remote_agent_host;
+
 #[cfg(all(target_os = "linux", feature = "rpc-transport-host"))]
 pub mod inference_stop;
 #[cfg(all(target_os = "linux", feature = "rpc-transport-host"))]

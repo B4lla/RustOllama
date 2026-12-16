@@ -6,6 +6,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0
 
 ## Desarrollo
 
+- [x] R6.4b/R6.5a: transición y guard F21/F01 ligados al digest exacto del job remoto y puente host Linux opt-in sobre Runner con custodia; liberación transaccional de snapshot/reserva con resultado para revisión o parada explícita. Regresiones escritas, no ejecutadas. [Reconciliación global](docs/integration/reconciliacion-global.md).
+- [ ] R6.5b: recuperación durable de path/binding y recibos, intentos sin running/commit incierto, autoridad física F05/F18, cierre de sesión y comparación maintenance #5; integrar driver/transportes #29, RPC/mTLS y UI. No equivale al cierre de F19.
+
 - [x] R6.4a: guard lógico transaccional F01 para admisión remota, enlazando head, snapshot, recibo de transferencia, nodo vigente y reserva Agent del mismo trabajo; consumidor host y traducción de identidades pendientes. Regresión escrita no ejecutada. [Reconciliación global](docs/integration/reconciliacion-global.md).
 
 - [x] R6.3b.3: custodia del snapshot transferida a Active, cierre condicionado a recibo exacto y release prevalidado, conservación de copia ante pérdida de custodia y pin retenido ante fallo de cierre; regresiones escritas sin ejecución. [Reconciliación global](docs/integration/reconciliacion-global.md).

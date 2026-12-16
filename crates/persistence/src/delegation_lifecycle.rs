@@ -6,9 +6,10 @@ use crate::delegation_workflow::{GateState, gate_on};
 use crate::physical_cas::put_physical_ref_on;
 use crate::revision_metadata::current_workspace_snapshot_on;
 use crate::scheduled_jobs::{int, owner, uint};
+use crate::sync_metadata::{check_remote_agent_snapshot_on, release_snapshot_on};
 use crate::{
     CasNamespace, CasObject, CasPhysicalLimits, DelegationAttemptKey, DelegationFence, Instance,
-    PreferenceScope, ResourceKind, Result, StoreError, VerifiedBlob,
+    PreferenceScope, ResourceKind, Result, SnapshotDraft, StoreError, TransferDraft, TransferStatus, VerifiedBlob,
 };
 use ai_domain::{RunId, SessionId};
 use sha2::{Digest, Sha256};
@@ -25,6 +26,45 @@ pub struct DelegatedResultDraft {
     pub artifact_id: String,
     pub tokens: u64,
     pub release_evidence: [u8; 32],
+}
+/// Trusted-host mapping of one protocol job to the F01 snapshot and F21
+/// attempt. protocol_binding commits to the independently verified job,
+/// sync scope/revision, control session and reservation fence. Not a bearer
+/// credential, authenticated channel or proof of physical isolation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAgentBinding {
+    pub snapshot: SnapshotDraft,
+    pub transfer: TransferDraft,
+    pub authenticated_spki: [u8; 32],
+    pub protocol_binding: [u8; 32],
+}
+impl RemoteAgentBinding {
+    fn digest(&self, k: &DelegationAttemptKey) -> Result<[u8; 32]> {
+        let s = &self.snapshot;
+        let t = &self.transfer;
+        if !k.placement.remote || s.node != k.lease.node || s.work_ref != k.attempt
+            || t.status != TransferStatus::Verified
+            || !valid_hash(&self.authenticated_spki) || !valid_hash(&self.protocol_binding)
+        {
+            return Err(StoreError::DelegationTransition);
+        }
+        let mut h = Sha256::new();
+        h.update(b"rustollama/f21/remote-agent-binding/v1\0");
+        for field in [k.task.as_str(), k.attempt.as_str(), k.lease.id.as_str(),
+                      s.id.as_str(), s.workspace.as_str(), s.revision.as_str(),
+                      s.node.id.as_str(), s.work_ref.as_str(), t.id.as_str()] {
+            h.update((field.len() as u64).to_be_bytes());
+            h.update(field.as_bytes());
+        }
+        for number in [s.node.epoch, s.bytes, s.acquired_ms, s.expires_ms, t.bytes_received] {
+            h.update(number.to_be_bytes());
+        }
+        for hash in [s.policy_hash, t.manifest_hash, t.evidence_hash,
+                     self.authenticated_spki, self.protocol_binding] {
+            h.update(hash);
+        }
+        Ok(h.finalize().into())
+    }
 }
 pub struct DelegatedResultContent {
     pub task: String,
@@ -132,6 +172,63 @@ async fn release(
     }
     Ok(())
 }
+// Confirm the exact registered certificate and the narrowest live F21
+// deadline. Inventory is not an authenticated online heartbeat.
+async fn peer_deadline_on(
+    tx: &mut Transaction<'_, Sqlite>, owner: &str, session: &SessionId,
+    run: &RunId, k: &DelegationAttemptKey, authenticated_spki: [u8; 32], now: u64,
+) -> Result<u64> {
+        // Confirm the same registered certificate and the narrowest live
+        // lease deadline; never treat inventory as an online heartbeat.
+        let deadline:Option<i64>=sqlx::query_scalar("SELECT min(l.expires_ms,n.expires_ms,t.deadline_ms,b.deadline_ms)
+            FROM delegated_attempt a JOIN delegated_task t USING(owner_id,run_id,task_id)
+            JOIN delegation_budget b USING(owner_id,run_id)
+            JOIN resource_lease l ON l.owner_id=a.owner_id AND l.lease_id=a.lease_id
+            JOIN node_identity_epoch n ON n.owner_id=l.owner_id AND n.node_id=l.node_id AND n.epoch=l.epoch
+            JOIN run_session rs ON rs.owner_id=a.owner_id AND rs.run_id=a.run_id
+            JOIN conversation_session cs ON cs.owner_id=rs.owner_id AND cs.session_id=rs.session_id
+            JOIN conversation c ON c.owner_id=cs.owner_id AND c.conversation_id=cs.conversation_id
+            WHERE a.owner_id=?1 AND a.run_id=?2 AND a.task_id=?3 AND a.attempt_id=?4 AND a.lease_id=?5
+            AND b.session_id=?6 AND rs.session_id=b.session_id AND cs.closed_ms IS NULL AND c.deleted_ms IS NULL
+            AND n.spki_hash=?7 AND n.revoked_ms IS NULL AND n.paired_ms<=?8 AND n.expires_ms>?8
+            AND l.released_ms IS NULL AND l.acquired_ms<=?8 AND l.expires_ms>?8")
+            .bind(owner).bind(run.as_str()).bind(&k.task).bind(&k.attempt).bind(&k.lease.id)
+            .bind(session.as_str()).bind(authenticated_spki.as_slice()).bind(int(now)?)
+            .fetch_optional(&mut **tx).await?;
+        let deadline=uint(deadline.ok_or(StoreError::DelegationTransition)?)?;
+        if now>=deadline{return Err(StoreError::DelegationTransition);}
+    Ok(deadline)
+}
+async fn check_remote_binding_on(
+    tx: &mut Transaction<'_, Sqlite>, uid: u32, owner: &str, session: &SessionId,
+    run: &RunId, k: &DelegationAttemptKey, f: &DelegationFence,
+    binding: &RemoteAgentBinding, now: u64,
+) -> Result<u64> {
+    let _ = binding.digest(k)?;
+    if binding.snapshot.policy_hash != f.policy_hash {
+        return Err(StoreError::DelegationTransition);
+    }
+    check_remote_agent_snapshot_on(tx, uid, owner, &f.workspace, &binding.snapshot,
+        &binding.transfer, &k.lease, now).await?;
+    let deadline = peer_deadline_on(tx, owner, session, run, k, binding.authenticated_spki, now).await?;
+    Ok(deadline.min(binding.snapshot.expires_ms))
+}
+
+/// A bound attempt cannot use the unbound lab result/stop transitions.
+async fn require_remote_binding_on(
+    tx: &mut Transaction<'_, Sqlite>, owner: &str, run: &RunId,
+    k: &DelegationAttemptKey, binding: Option<&RemoteAgentBinding>,
+) -> Result<()> {
+    let recorded: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT evidence_hash FROM delegated_event WHERE owner_id=? AND run_id=? AND task_id=? AND state='running'"
+    ).bind(owner).bind(run.as_str()).bind(&k.task)
+     .fetch_optional(&mut **tx).await?.flatten();
+    let expected = binding.map(|b| b.digest(k)).transpose()?;
+    if recorded.as_deref() != expected.as_ref().map(|h| h.as_slice()) {
+        return Err(StoreError::DelegationTransition);
+    }
+    Ok(())
+}
 impl Instance {
     pub async fn record_agent_started(
         &mut self,
@@ -141,6 +238,23 @@ impl Instance {
         k: &DelegationAttemptKey,
         f: &DelegationFence,
         now: u64,
+    ) -> Result<()> {
+        self.record_agent_started_inner(uid, session, run, k, f, None, now).await
+    }
+
+    /// Durable pre-effect intent for one exact remote job. The host must
+    /// independently check model, scope translation, control and physical
+    /// isolation; this state transition is not evidence that a worker ran.
+    pub async fn record_remote_agent_started(
+        &mut self, uid: u32, session: &SessionId, run: &RunId,
+        k: &DelegationAttemptKey, f: &DelegationFence, binding: &RemoteAgentBinding, now: u64,
+    ) -> Result<()> {
+        self.record_agent_started_inner(uid, session, run, k, f, Some(binding), now).await
+    }
+
+    async fn record_agent_started_inner(
+        &mut self, uid: u32, session: &SessionId, run: &RunId,
+        k: &DelegationAttemptKey, f: &DelegationFence, binding: Option<&RemoteAgentBinding>, now: u64,
     ) -> Result<()> {
         let (expected, limits) = self
             .verify_reserved_inputs(uid, session, run, &k.task, f, now, "reserved")
@@ -160,7 +274,15 @@ impl Instance {
         {
             return Err(StoreError::DelegationTransition);
         }
-        event(&mut tx, &owner, run, k, seq, "running", now, None).await?;
+        let evidence = if let Some(binding) = binding {
+            check_remote_binding_on(&mut tx, uid, &owner, session, run, k, f, binding, now).await?;
+            Some(binding.digest(k)?)
+        } else {
+            // Compatibility path for offline placement laboratory. It
+            // cannot be used with the bound remote lease consumer.
+            None
+        };
+        event(&mut tx, &owner, run, k, seq, "running", now, evidence).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -194,6 +316,25 @@ impl Instance {
         evidence: [u8; 32],
         now: u64,
     ) -> Result<()> {
+        self.reconcile_agent_stop_inner(uid, session, run, k, None, stop, evidence, now).await
+    }
+
+    /// The host has independently confirmed exact tree absence, cessation
+    /// and snapshot cleanup. Release both durable holds in one transaction
+    /// even if the original node or lease expired. Never infer cessation.
+    pub async fn reconcile_remote_agent_stop(
+        &mut self, uid: u32, session: &SessionId, run: &RunId,
+        k: &DelegationAttemptKey, binding: &RemoteAgentBinding,
+        stop: AgentStop, evidence: [u8; 32], now: u64,
+    ) -> Result<()> {
+        self.reconcile_agent_stop_inner(uid, session, run, k, Some(binding), stop, evidence, now).await
+    }
+
+    async fn reconcile_agent_stop_inner(
+        &mut self, uid: u32, session: &SessionId, run: &RunId,
+        k: &DelegationAttemptKey, binding: Option<&RemoteAgentBinding>,
+        stop: AgentStop, evidence: [u8; 32], now: u64,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let owner = owner(&mut tx, uid, &PreferenceScope::Session(session.clone())).await?;
         let (state, seq) = attempt_on(&mut tx, &owner, session, run, k, now).await?;
@@ -203,6 +344,10 @@ impl Instance {
         ) || (stop == AgentStop::Cancelled && state == "running")
         {
             return Err(StoreError::DelegationTransition);
+        }
+        require_remote_binding_on(&mut tx, &owner, run, k, binding).await?;
+        if let Some(binding) = binding {
+            release_snapshot_on(&mut tx, &owner, &binding.snapshot, evidence, now).await?;
         }
         release(&mut tx, &owner, k, evidence, now).await?;
         event(
@@ -237,6 +382,25 @@ impl Instance {
         now: u64,
         limits: CasPhysicalLimits,
     ) -> Result<[u8; 32]> {
+        self.record_agent_result_inner(uid, session, run, k, f, None, d, text, now, limits).await
+    }
+
+    /// Remote review candidate: exact bound job, current F01/F21 authority,
+    /// separately observed physical cleanup and result. Both logical holds
+    /// and review publication commit together, without automatic acceptance.
+    pub async fn record_remote_agent_result(
+        &mut self, uid: u32, session: &SessionId, run: &RunId,
+        k: &DelegationAttemptKey, f: &DelegationFence, binding: &RemoteAgentBinding,
+        d: &DelegatedResultDraft, text: &str, now: u64, limits: CasPhysicalLimits,
+    ) -> Result<[u8; 32]> {
+        self.record_agent_result_inner(uid, session, run, k, f, Some(binding), d, text, now, limits).await
+    }
+
+    async fn record_agent_result_inner(
+        &mut self, uid: u32, session: &SessionId, run: &RunId,
+        k: &DelegationAttemptKey, f: &DelegationFence, binding: Option<&RemoteAgentBinding>,
+        d: &DelegatedResultDraft, text: &str, now: u64, limits: CasPhysicalLimits,
+    ) -> Result<[u8; 32]> {
         check_text(text)?;
         if !valid_id(&d.artifact_id) || !valid_hash(&d.release_evidence) {
             return Err(StoreError::DelegationTransition);
@@ -267,6 +431,10 @@ impl Instance {
             != expected
         {
             return Err(StoreError::DelegationTransition);
+        }
+        require_remote_binding_on(&mut tx, &owner, run, k, binding).await?;
+        if let Some(binding) = binding {
+            check_remote_binding_on(&mut tx, uid, &owner, session, run, k, f, binding, now).await?;
         }
         let budget: i64 = sqlx::query_scalar(
             "SELECT tokens FROM delegated_task WHERE owner_id=? AND run_id=? AND task_id=?",
@@ -305,6 +473,9 @@ impl Instance {
             |_| Ok(()),
         )
         .await?;
+        if let Some(binding) = binding {
+            release_snapshot_on(&mut tx, &owner, &binding.snapshot, d.release_evidence, now).await?;
+        }
         release(&mut tx, &owner, k, d.release_evidence, now).await?;
         sqlx::query("INSERT INTO delegated_result(owner_id,run_id,task_id,session_id,result_ref,result_hash,model_hash,tokens,recorded_ms) VALUES(?,?,?,?,?,?,?,?,?)")
             .bind(&owner).bind(run.as_str()).bind(&k.task).bind(session.as_str()).bind(&d.artifact_id).bind(hash.as_slice()).bind(k.placement.model_hash.as_slice()).bind(int(d.tokens)?).bind(int(now)?).execute(&mut *tx).await?;
@@ -459,25 +630,28 @@ impl Instance {
         let (state,seq)=attempt_on(&mut tx,&owner,session,run,k,now).await?;
         if state!="running"||seq==0{return Err(StoreError::DelegationTransition);}
         current_on(&mut tx,&owner,session,run,k,f,now,true).await?;
-        // Confirm the same registered certificate and the narrowest live
-        // lease deadline; never treat inventory as an online heartbeat.
-        let deadline:Option<i64>=sqlx::query_scalar("SELECT min(l.expires_ms,n.expires_ms,t.deadline_ms,b.deadline_ms)
-            FROM delegated_attempt a JOIN delegated_task t USING(owner_id,run_id,task_id)
-            JOIN delegation_budget b USING(owner_id,run_id)
-            JOIN resource_lease l ON l.owner_id=a.owner_id AND l.lease_id=a.lease_id
-            JOIN node_identity_epoch n ON n.owner_id=l.owner_id AND n.node_id=l.node_id AND n.epoch=l.epoch
-            JOIN run_session rs ON rs.owner_id=a.owner_id AND rs.run_id=a.run_id
-            JOIN conversation_session cs ON cs.owner_id=rs.owner_id AND cs.session_id=rs.session_id
-            JOIN conversation c ON c.owner_id=cs.owner_id AND c.conversation_id=cs.conversation_id
-            WHERE a.owner_id=?1 AND a.run_id=?2 AND a.task_id=?3 AND a.attempt_id=?4 AND a.lease_id=?5
-            AND b.session_id=?6 AND rs.session_id=b.session_id AND cs.closed_ms IS NULL AND c.deleted_ms IS NULL
-            AND n.spki_hash=?7 AND n.revoked_ms IS NULL AND n.paired_ms<=?8 AND n.expires_ms>?8
-            AND l.released_ms IS NULL AND l.acquired_ms<=?8 AND l.expires_ms>?8")
-            .bind(&owner).bind(run.as_str()).bind(&k.task).bind(&k.attempt).bind(&k.lease.id)
-            .bind(session.as_str()).bind(authenticated_spki.as_slice()).bind(int(now)?)
-            .fetch_optional(&mut *tx).await?;
-        let deadline=uint(deadline.ok_or(StoreError::DelegationTransition)?)?;
-        if now>=deadline{return Err(StoreError::DelegationTransition);}
+        let deadline = peer_deadline_on(&mut tx, &owner, session, run, k, authenticated_spki, now).await?;
         tx.commit().await?;Ok((seq,deadline))
+    }
+}
+
+impl Instance {
+    /// Fresh F01/F21 observation for the original bound remote job only.
+    /// No resume/replay, authentication or permission is created by a read.
+    pub async fn running_remote_agent_lease(
+        &self, uid: u32, session: &SessionId, run: &RunId,
+        k: &DelegationAttemptKey, f: &DelegationFence, binding: &RemoteAgentBinding, now: u64,
+    ) -> Result<(u64, u64)> {
+        let mut tx = self.pool.begin().await?;
+        let owner = owner(&mut tx, uid, &PreferenceScope::Session(session.clone())).await?;
+        let (state, seq) = attempt_on(&mut tx, &owner, session, run, k, now).await?;
+        if state != "running" || seq == 0 {
+            return Err(StoreError::DelegationTransition);
+        }
+        current_on(&mut tx, &owner, session, run, k, f, now, true).await?;
+        require_remote_binding_on(&mut tx, &owner, run, k, Some(binding)).await?;
+        let deadline = check_remote_binding_on(&mut tx, uid, &owner, session, run, k, f, binding, now).await?;
+        tx.commit().await?;
+        Ok((seq, deadline))
     }
 }

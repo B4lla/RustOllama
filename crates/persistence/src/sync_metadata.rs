@@ -185,6 +185,86 @@ async fn exact_snapshot(
         Err(StoreError::SyncTransition)
     }
 }
+/// Shared F01 fence. Call inside the caller's transaction so the attempt
+/// transition and snapshot observation cannot observe different DB states.
+pub(super) async fn check_remote_agent_snapshot_on(
+    tx: &mut Transaction<'_, Sqlite>, uid: u32, expected_owner: &str,
+    head: &WorkspaceSnapshot, snapshot: &SnapshotDraft, transfer: &TransferDraft,
+    reservation: &ResourceReservation, now: u64,
+) -> Result<()> {
+        if !snapshot_ok(snapshot)
+            || snapshot.workspace.as_str() != head.workspace_id
+            || snapshot.revision != head.head.id
+            || snapshot.node != reservation.node
+            || snapshot.work_ref != reservation.work_ref
+            || reservation.kind != ResourceKind::Agent
+            || reservation.bytes == 0
+            || !valid_id(&reservation.id)
+            || !valid_id(&reservation.domain)
+            || reservation.inventory == 0
+            || snapshot.acquired_ms > now
+            || now >= snapshot.expires_ms
+            || reservation.acquired_ms > now
+            || now >= reservation.expires_ms
+            || transfer.status != TransferStatus::Verified
+            || transfer.manifest_hash != head.manifest_hash
+            || transfer.bytes_received != snapshot.bytes
+            || !valid_id(&transfer.id)
+            || !valid_hash(&transfer.evidence_hash)
+        {
+            return Err(StoreError::SyncTransition);
+        }
+        let scope = PreferenceScope::Workspace(snapshot.workspace.clone());
+        let owner_id = owner(tx, uid, &scope).await?;
+        if owner_id != expected_owner {
+            return Err(StoreError::SyncTransition);
+        }
+        if crate::revision_metadata::current_workspace_snapshot_on(tx, &owner_id, &scope)
+            .await?.as_ref() != Some(head)
+        {
+            return Err(StoreError::SyncTransition);
+        }
+        exact_snapshot(tx, &owner_id, snapshot).await?;
+        let at = int(now)?;
+        let observed: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workspace_transfer_receipt t
+             JOIN workspace_snapshot_lease s USING(owner_id,snapshot_id)
+             JOIN node_identity_epoch n ON n.owner_id=s.owner_id AND n.node_id=s.node_id AND n.epoch=s.epoch
+             JOIN resource_lease r ON r.owner_id=s.owner_id AND r.node_id=s.node_id AND r.epoch=s.epoch AND r.work_ref=s.work_ref
+             WHERE t.owner_id=?1 AND t.snapshot_id=?2 AND t.receipt_id=?3
+             AND t.manifest_hash=?4 AND t.bytes_received=?5 AND t.evidence_hash=?6 AND t.status='verified'
+             AND t.recorded_ms<=?7 AND s.released_ms IS NULL AND s.acquired_ms<=?7 AND ?7<s.expires_ms
+             AND n.revoked_ms IS NULL AND n.paired_ms<=?7 AND ?7<n.expires_ms
+             AND r.lease_id=?8 AND r.inventory_no=?9 AND r.domain_id=?10 AND r.kind='agent'
+             AND r.bytes=?11 AND r.acquired_ms=?12 AND r.expires_ms=?13
+             AND r.released_ms IS NULL AND r.acquired_ms<=?7 AND ?7<r.expires_ms)"
+        )
+        .bind(&owner_id).bind(&snapshot.id).bind(&transfer.id)
+        .bind(transfer.manifest_hash.as_slice()).bind(int(transfer.bytes_received)?)
+        .bind(transfer.evidence_hash.as_slice()).bind(at)
+        .bind(&reservation.id).bind(int(reservation.inventory)?).bind(&reservation.domain)
+        .bind(int(reservation.bytes)?).bind(int(reservation.acquired_ms)?).bind(int(reservation.expires_ms)?)
+        .fetch_one(&mut **tx).await?;
+        if observed != 1 {
+            return Err(StoreError::SyncTransition);
+        }
+        Ok(())
+}
+pub(super) async fn release_snapshot_on(
+    tx: &mut Transaction<'_, Sqlite>, owner: &str, d: &SnapshotDraft,
+    evidence: [u8; 32], now: u64,
+) -> Result<()> {
+        if !snapshot_ok(d) || !valid_hash(&evidence) || now < d.acquired_ms {
+            return Err(StoreError::SyncTransition);
+        }
+        exact_snapshot(tx, owner, d).await?;
+        let n=sqlx::query("UPDATE workspace_snapshot_lease SET released_ms=?,release_evidence=? WHERE owner_id=? AND snapshot_id=? AND released_ms IS NULL")
+            .bind(int(now)?).bind(evidence.as_slice()).bind(owner).bind(&d.id).execute(&mut **tx).await?.rows_affected();
+        if n != 1 {
+            return Err(StoreError::SyncTransition);
+        }
+    Ok(())
+}
 impl Instance {
     /// Append root identity/policy declaration. Retired IDs cannot be revived.
     pub async fn append_project_root(
@@ -350,60 +430,9 @@ impl Instance {
         reservation: &ResourceReservation,
         now: u64,
     ) -> Result<()> {
-        if !snapshot_ok(snapshot)
-            || snapshot.workspace.as_str() != head.workspace_id
-            || snapshot.revision != head.head.id
-            || snapshot.node != reservation.node
-            || snapshot.work_ref != reservation.work_ref
-            || reservation.kind != ResourceKind::Agent
-            || reservation.bytes == 0
-            || !valid_id(&reservation.id)
-            || !valid_id(&reservation.domain)
-            || reservation.inventory == 0
-            || snapshot.acquired_ms > now
-            || now >= snapshot.expires_ms
-            || reservation.acquired_ms > now
-            || now >= reservation.expires_ms
-            || transfer.status != TransferStatus::Verified
-            || transfer.manifest_hash != head.manifest_hash
-            || transfer.bytes_received != snapshot.bytes
-            || !valid_id(&transfer.id)
-            || !valid_hash(&transfer.evidence_hash)
-        {
-            return Err(StoreError::SyncTransition);
-        }
         let mut tx = self.pool.begin().await?;
-        let scope = PreferenceScope::Workspace(snapshot.workspace.clone());
-        let owner_id = owner(&mut tx, uid, &scope).await?;
-        if crate::revision_metadata::current_workspace_snapshot_on(&mut tx, &owner_id, &scope)
-            .await?.as_ref() != Some(head)
-        {
-            return Err(StoreError::SyncTransition);
-        }
-        exact_snapshot(&mut tx, &owner_id, snapshot).await?;
-        let at = int(now)?;
-        let observed: i64 = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM workspace_transfer_receipt t
-             JOIN workspace_snapshot_lease s USING(owner_id,snapshot_id)
-             JOIN node_identity_epoch n ON n.owner_id=s.owner_id AND n.node_id=s.node_id AND n.epoch=s.epoch
-             JOIN resource_lease r ON r.owner_id=s.owner_id AND r.node_id=s.node_id AND r.epoch=s.epoch AND r.work_ref=s.work_ref
-             WHERE t.owner_id=?1 AND t.snapshot_id=?2 AND t.receipt_id=?3
-             AND t.manifest_hash=?4 AND t.bytes_received=?5 AND t.evidence_hash=?6 AND t.status='verified'
-             AND t.recorded_ms<=?7 AND s.released_ms IS NULL AND s.acquired_ms<=?7 AND ?7<s.expires_ms
-             AND n.revoked_ms IS NULL AND n.paired_ms<=?7 AND ?7<n.expires_ms
-             AND r.lease_id=?8 AND r.inventory_no=?9 AND r.domain_id=?10 AND r.kind='agent'
-             AND r.bytes=?11 AND r.acquired_ms=?12 AND r.expires_ms=?13
-             AND r.released_ms IS NULL AND r.acquired_ms<=?7 AND ?7<r.expires_ms)"
-        )
-        .bind(&owner_id).bind(&snapshot.id).bind(&transfer.id)
-        .bind(transfer.manifest_hash.as_slice()).bind(int(transfer.bytes_received)?)
-        .bind(transfer.evidence_hash.as_slice()).bind(at)
-        .bind(&reservation.id).bind(int(reservation.inventory)?).bind(&reservation.domain)
-        .bind(int(reservation.bytes)?).bind(int(reservation.acquired_ms)?).bind(int(reservation.expires_ms)?)
-        .fetch_one(&mut *tx).await?;
-        if observed != 1 {
-            return Err(StoreError::SyncTransition);
-        }
+        let owner_id = owner(&mut tx, uid, &PreferenceScope::Workspace(snapshot.workspace.clone())).await?;
+        check_remote_agent_snapshot_on(&mut tx, uid, &owner_id, head, snapshot, transfer, reservation, now).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -417,9 +446,6 @@ impl Instance {
         evidence: [u8; 32],
         now: u64,
     ) -> Result<()> {
-        if !snapshot_ok(d) || !valid_hash(&evidence) || now < d.acquired_ms {
-            return Err(StoreError::SyncTransition);
-        }
         let mut tx = self.pool.begin().await?;
         let owner = owner(
             &mut tx,
@@ -427,12 +453,7 @@ impl Instance {
             &PreferenceScope::Workspace(d.workspace.clone()),
         )
         .await?;
-        exact_snapshot(&mut tx, &owner, d).await?;
-        let n=sqlx::query("UPDATE workspace_snapshot_lease SET released_ms=?,release_evidence=? WHERE owner_id=? AND snapshot_id=? AND released_ms IS NULL")
-            .bind(int(now)?).bind(evidence.as_slice()).bind(&owner).bind(&d.id).execute(&mut *tx).await?.rows_affected();
-        if n != 1 {
-            return Err(StoreError::SyncTransition);
-        }
+        release_snapshot_on(&mut tx, &owner, d, evidence, now).await?;
         tx.commit().await?;
         Ok(())
     }

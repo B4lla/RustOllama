@@ -481,6 +481,25 @@ fn placement(k: &NodeKey, remote: bool) -> AgentPlacement {
         remote,
     }
 }
+fn remote_binding(
+    k: &DelegationAttemptKey, f: &DelegationFence, snapshot_id: &str,
+    transfer_id: &str, spki: [u8; 32], acquired: u64, expires: u64,
+) -> std::result::Result<RemoteAgentBinding, Box<dyn Error>> {
+    Ok(RemoteAgentBinding {
+        snapshot: SnapshotDraft {
+            id: snapshot_id.into(), workspace: WorkspaceId::parse(&f.workspace.workspace_id)?,
+            revision: f.workspace.head.id.clone(), node: k.lease.node.clone(),
+            work_ref: k.attempt.clone(), policy_hash: f.policy_hash, bytes: 10,
+            acquired_ms: acquired, expires_ms: expires,
+        },
+        transfer: TransferDraft {
+            id: transfer_id.into(), manifest_hash: f.workspace.manifest_hash,
+            bytes_received: 10, status: TransferStatus::Verified, evidence_hash: [6; 32],
+        },
+        authenticated_spki: spki,
+        protocol_binding: [5; 32],
+    })
+}
 #[tokio::test]
 async fn remote_first_atomic_reservation_result_review_and_fan_in() -> TestResult {
     let (dir, mut db) = fixture().await?;
@@ -607,19 +626,35 @@ async fn remote_first_atomic_reservation_result_review_and_fan_in() -> TestResul
             .await
             .is_err()
     );
-    db.record_agent_started(UID, &s, &r, &a, &f, 112).await?;
+    let binding = remote_binding(&a, &f, "snapshot-a", "transfer-a", H, 111, 139)?;
+    assert!(db.record_remote_agent_started(UID, &s, &r, &a, &f, &binding, 112).await.is_err());
+    db.record_snapshot_lease(UID, &binding.snapshot).await?;
+    assert!(db.record_remote_agent_started(UID, &s, &r, &a, &f, &binding, 112).await.is_err());
+    db.record_transfer_receipt(UID, &binding.snapshot, &binding.transfer, 112).await?;
+    let mut wrong = binding.clone();
+    wrong.authenticated_spki = [8; 32];
+    assert!(db.record_remote_agent_started(UID, &s, &r, &a, &f, &wrong, 112).await.is_err());
+    db.record_remote_agent_started(UID, &s, &r, &a, &f, &binding, 112).await?;
+    assert_eq!(db.running_remote_agent_lease(UID, &s, &r, &a, &f, &binding, 112).await?, (2,139));
+    assert!(db.running_remote_agent_lease(UID, &s, &r, &a, &f, &wrong, 112).await.is_err());
+    let mut wrong_job = binding.clone();
+    wrong_job.protocol_binding = [3; 32];
+    assert!(db.running_remote_agent_lease(UID, &s, &r, &a, &f, &wrong_job, 112).await.is_err());
+    assert!(db.record_remote_agent_started(UID, &s, &r, &a, &f, &binding, 112).await.is_err());
+    assert!(db.reconcile_agent_stop(UID, &s, &r, &a, AgentStop::Failed, H, 112).await.is_err());
     let result = DelegatedResultDraft {
         artifact_id: "result-a".into(),
         tokens: 41,
         release_evidence: H,
     };
     assert!(
-        db.record_agent_result(
+        db.record_remote_agent_result(
             UID,
             &s,
             &r,
             &a,
             &f,
+            &binding,
             &result,
             "findings",
             113,
@@ -639,19 +674,25 @@ async fn remote_first_atomic_reservation_result_review_and_fan_in() -> TestResul
         tokens: 25,
         ..result
     };
+    assert!(db.record_agent_result(UID, &s, &r, &a, &f, &result, "findings", 114, physical_limits()).await.is_err());
+    assert!(db.record_remote_agent_result(UID, &s, &r, &a, &f, &wrong_job, &result, "findings", 114, physical_limits()).await.is_err());
+    assert_eq!(db.list_snapshot_leases(UID, &binding.snapshot.workspace, None, 10).await?.records[0].released_ms, None);
     let hash = db
-        .record_agent_result(
+        .record_remote_agent_result(
             UID,
             &s,
             &r,
             &a,
             &f,
+            &binding,
             &result,
             "findings",
             114,
             physical_limits(),
         )
         .await?;
+    assert_eq!(db.list_snapshot_leases(UID, &binding.snapshot.workspace, None, 10).await?.records[0].released_ms, Some(114));
+    assert_eq!(db.list_resource_reservations(UID, "remote", None, 10).await?.records[0].released_ms, Some(114));
     assert!(
         db.read_agent_result(UID, &s, &r, "a", hash, true, 100)
             .await
@@ -2433,6 +2474,48 @@ async fn broker_connector_uses_exact_existing_approval_and_journal() -> TestResu
         db.broker_grant_status(UID, "connector", 128).await?.state,
         BrokerGrantState::Failed
     );
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_remote_stop_releases_both_holds_only_for_original_job_after_revocation() -> TestResult {
+    let (dir, mut db) = fixture().await?;
+    let s = SessionId::parse("s")?;
+    let r = RunId::parse("run")?;
+    budget(&mut db, &s, &r).await?;
+    db.append_delegated_tasks(UID, &s, &r, 0, &[task("a", 30, vec![])], 107).await?;
+    let node = db.record_node_epoch(UID, "node", 0, H, "review", 108, 300).await?;
+    db.append_node_inventory(UID, &node, 0, &inventory(), 109).await?;
+    let f = fence(&db, &s).await?;
+    let k = db.reserve_agent_attempt(UID, &s, &r, "a", &f, &placement(&node, true),
+        "attempt-a", "lease-a", 110, 140, 30).await?;
+    let binding = remote_binding(&k, &f, "snapshot-a", "transfer-a", H, 110, 135)?;
+    let alternate = remote_binding(&k, &f, "snapshot-b", "transfer-b", H, 110, 135)?;
+    for b in [&binding, &alternate] {
+        db.record_snapshot_lease(UID, &b.snapshot).await?;
+        db.record_transfer_receipt(UID, &b.snapshot, &b.transfer, 111).await?;
+    }
+    db.record_remote_agent_started(UID, &s, &r, &k, &f, &binding, 112).await?;
+    assert!(db.running_remote_agent_lease(UID, &s, &r, &k, &f, &alternate, 112).await.is_err());
+    db.request_agent_cancel(UID, &s, &r, &k, 113).await?;
+    db.revoke_node_epoch(UID, &node, 114).await?;
+    db.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    assert!(db.running_remote_agent_lease(UID, &s, &r, &k, &f, &binding, 140).await.is_err());
+    assert!(db.reconcile_agent_stop(UID, &s, &r, &k, AgentStop::Cancelled, H, 141).await.is_err());
+    assert!(db.reconcile_remote_agent_stop(UID, &s, &r, &k, &alternate, AgentStop::Cancelled, H, 141).await.is_err());
+    assert!(db.reconcile_remote_agent_stop(UID, &s, &r, &k, &binding, AgentStop::Cancelled, [0; 32], 141).await.is_err());
+    let leases = db.list_snapshot_leases(UID, &binding.snapshot.workspace, None, 10).await?;
+    assert!(leases.records.iter().all(|l| l.released_ms.is_none()));
+    assert_eq!(db.list_resource_reservations(UID, "node", None, 10).await?.records[0].released_ms, None);
+    db.reconcile_remote_agent_stop(UID, &s, &r, &k, &binding, AgentStop::Cancelled, H, 142).await?;
+    let leases = db.list_snapshot_leases(UID, &binding.snapshot.workspace, None, 10).await?;
+    assert_eq!(leases.records[0].released_ms, Some(142));
+    assert_eq!(leases.records[1].released_ms, None);
+    assert_eq!(db.list_resource_reservations(UID, "node", None, 10).await?.records[0].released_ms, Some(142));
+    assert!(db.reconcile_remote_agent_stop(UID, &s, &r, &k, &binding, AgentStop::Cancelled, H, 143).await.is_err());
+    db.record_snapshot_release(UID, &alternate.snapshot, H, 143).await?;
     db.close().await;
     Ok(())
 }

@@ -11,6 +11,7 @@ license.workspace = true
 browser-inference-lab = ["browser-session-lab", "dep:ai-agent-core", "dep:ai-runtime"]
 browser-session-lab = ["dep:ai-context-engine", "dep:ai-tool-broker", "dep:serde_json"]
 rpc-transport-host = ["dep:ai-node-agent", "ai-node-agent/rpc-transport-host", "ai-runtime-llamacpp/rpc-mtls"]
+remote-agent-host = ["dep:ai-node-agent", "ai-node-agent/remote-workspace-lab"]
 credential-marketplace = ["dep:ai-provider-gateway", "ai-persistence/tool-scope"]
 canonical-provider-host = ["dep:ai-provider-gateway"]
 codex-provider-service = ["canonical-provider-host"]
