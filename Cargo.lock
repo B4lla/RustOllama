@@ -205,6 +205,7 @@ dependencies = [
  "ai-workspace",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

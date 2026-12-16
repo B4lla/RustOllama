@@ -593,3 +593,75 @@ fn cancel_after_completion_review_cannot_publish_success() {
     assert_eq!(out.final_state, RunState::Cancelled);
     assert!(out.text.is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn prepared_job_uses_durable_workspace_and_fresh_admission() {
+    use ai_workspace::sync::{blob_store::Store, journal::Journal, pipeline, snapshot::source::Source};
+    use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
+
+    fn private() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        d
+    }
+    let local = private();
+    let storage = private();
+    let records = private();
+    let staging = private();
+    fs::write(local.path().join("a.rs"), b"hello").unwrap();
+    let source = Source::open(
+        scope(), BTreeMap::from([("src".into(), local.path().to_path_buf())]), vec![], true,
+    ).unwrap();
+    let (mut c, session) = control();
+    let mut m = mirror();
+    let mut store = Store::open(storage.path(), scope(), node(), 1024, true).unwrap();
+    let mut journal = Journal::open(records.path(), scope(), node()).unwrap();
+    let capture = source.capture(None, [41; 32], true).unwrap();
+    pipeline::publish_capture(
+        &mut m, &mut store, &mut journal, &capture, staging.path(), 1, 100, [42; 32], true,
+    ).unwrap();
+    let rev = capture.revision();
+    let j = job(session, rev);
+    let l = live(&j);
+    let mut x = r::Runner::new(session.peer).unwrap();
+
+    let mut expired = x.prepare_job(2, &mut c, &mut m, &store, &journal, j.clone(), &l, staging.path(), true).unwrap();
+    assert!(matches!(
+        x.start_prepared(|| 60, &mut c, &mut m, &mut expired, l.clone(), pin(&j.job, rev), true),
+        Err(r::PreparedError::Runner(r::Error::Stale))
+    ));
+    assert!(m.held().is_empty());
+    assert!(matches!(
+        x.start_prepared(|| 60, &mut c, &mut m, &mut expired, l.clone(), pin(&j.job, rev), true),
+        Err(r::PreparedError::Runner(r::Error::Stale))
+    ));
+    expired.close().unwrap();
+
+    let mut fresh = l.clone();
+    fresh.observed_ms = 60;
+    fresh.valid_until_ms = 79;
+    fresh.evidence = [43; 32];
+    let mut prepared = x.prepare_job(61, &mut c, &mut m, &store, &journal, j.clone(), &fresh, staging.path(), true).unwrap();
+    assert_eq!(fs::read(prepared.path().join("src/a.rs")).unwrap(), b"hello");
+    assert!(m.held().is_empty());
+    let mut wrong = pin(&j.job, rev);
+    wrong.job = "other".into();
+    assert!(matches!(
+        x.start_prepared(|| 62, &mut c, &mut m, &mut prepared, fresh.clone(), wrong, true),
+        Err(r::PreparedError::Runner(r::Error::Denied))
+    ));
+    let start = x.start_prepared(|| 62, &mut c, &mut m, &mut prepared, fresh.clone(), pin(&j.job, rev), true).unwrap();
+    assert_eq!(start.lease.revision, rev.hash());
+    assert_eq!(m.held(), vec![start.lease.clone()]);
+    assert!(matches!(
+        x.start_prepared(|| 63, &mut c, &mut m, &mut prepared, fresh, pin(&j.job, rev), true),
+        Err(r::PreparedError::Runner(r::Error::Stale))
+    ));
+    x.cancel(63, &mut c, &mut m, &start).unwrap();
+    prepared.close().unwrap();
+    let mut receipt = cleanup(&start);
+    receipt.process = None;
+    x.finish(64, &mut c, &mut m, receipt).unwrap();
+    assert!(m.held().is_empty());
+}

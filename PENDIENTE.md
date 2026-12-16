@@ -6,6 +6,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0
 
 ## Desarrollo
 
+- [x] R6.3b.2: conectado el runner F19b al pipeline de snapshot durable con comprobación previa de bytes, admisión existente y reloj fresco; handle de un intento, custodia física aún del host. Regresión escrita sin ejecución. [Reconciliación global](docs/integration/reconciliacion-global.md).
+
 - [x] R6.2c/R6.3b.1: enlace de materialización de snapshots a journal/head exactos y lease vivo mediante el CAS scoped existente, con comprobación común usada por captura de overlay; regresiones escritas sin ejecución. [Reconciliación global](docs/integration/reconciliacion-global.md).
 
 - [x] R6.2b/R6.3a: revisión de interfaces de snapshots y runner de #14, conservación de identidad de proceso observado al rechazar backend y certificación de resultados condicionada a coincidencia de mirror y autoridad. Regresiones escritas, no ejecutadas. [Reconciliación global](docs/integration/reconciliacion-global.md).

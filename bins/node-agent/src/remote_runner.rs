@@ -1,5 +1,6 @@
 //! F19b: adapter joining the existing control registry, snapshot mirror,
-//! supervisor and real agent Harness. No model/network/process I/O.
+//! supervisor and real agent Harness. Optional local snapshot preparation;
+//! no model/network/process I/O.
 //! Host receipts are authenticated externally, never accepted as wire data.
 //! Read/search only, offline local inference, no provider or write fallback.
 use crate::{control, supervisor};
@@ -10,7 +11,7 @@ use ai_agent_core::{
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};
 use ai_workspace::sync;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
 
 pub type Hash = [u8; 32];
 const MAX_LIVE: u64 = 60_000;
@@ -107,6 +108,47 @@ pub struct Job {
     pub tools: BTreeSet<ToolKind>,
     pub deadline_ms: u64,
 }
+/// Host-owned clean snapshot prepared for one exact job, including its
+/// reservation. Not a credential, process isolation or durable dispatch
+/// record. Keep it alive until the exact process is confirmed absent.
+pub struct PreparedJob {
+    job: Job,
+    snapshot: sync::snapshot::Snapshot,
+    attempted: bool,
+}
+impl PreparedJob {
+    pub fn path(&self) -> &Path {
+        self.snapshot.path()
+    }
+
+    /// The host must establish cleanup safety before consuming this handle.
+    pub fn close(self) -> Result<(), sync::snapshot::SnapshotError> {
+        self.snapshot.close()
+    }
+}
+
+#[derive(Debug)]
+pub enum PreparedError {
+    Runner(Error),
+    Pipeline(sync::pipeline::PipelineError),
+    Snapshot(sync::snapshot::SnapshotError),
+}
+impl From<Error> for PreparedError {
+    fn from(e: Error) -> Self {
+        Self::Runner(e)
+    }
+}
+impl From<sync::pipeline::PipelineError> for PreparedError {
+    fn from(e: sync::pipeline::PipelineError) -> Self {
+        Self::Pipeline(e)
+    }
+}
+impl From<sync::snapshot::SnapshotError> for PreparedError {
+    fn from(e: sync::snapshot::SnapshotError) -> Self {
+        Self::Snapshot(e)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Live {
     pub job: Job,
@@ -340,6 +382,76 @@ impl Runner {
         }
         Ok(())
     }
+    /// Connect the durable workspace pipeline to pre-dispatch preparation.
+    /// No pin is acquired, and no process is started. The trusted host
+    /// owns scratch allocation and must coordinate all writers.
+    pub fn prepare_job(
+        &mut self,
+        now: u64,
+        control: &mut control::Coordinator,
+        mirror: &mut sync::Mirror,
+        store: &sync::blob_store::Store,
+        journal: &sync::journal::Journal,
+        job: Job,
+        live: &Live,
+        staging_root: &Path,
+        confirmed: bool,
+    ) -> Result<PreparedJob, PreparedError> {
+        self.advance(now, control, mirror)?;
+        if !confirmed || job.session.peer != self.node {
+            return Err(Error::Denied.into());
+        }
+        if self.active.is_some() || self.supervisor.state() != supervisor::State::Idle {
+            return Err(Error::Busy.into());
+        }
+        Self::check_live(&job, live, now)?;
+        control.metrics(job.session).map_err(Error::from)?;
+        let head = mirror.head().ok_or(Error::State)?;
+        if head.scope() != &job.sync_scope || head.hash() != job.snapshot {
+            return Err(Error::Stale.into());
+        }
+        let snapshot = sync::pipeline::prepare_job_overlay(
+            mirror, store, journal, now, job.snapshot, staging_root, true,
+        )?;
+        Ok(PreparedJob {
+            job,
+            snapshot,
+            attempted: false,
+        })
+    }
+
+    /// Verify the physical copy before the existing admission path acquires
+    /// the pin. Sample trusted monotonic time *after* potentially slow I/O.
+    /// The host retains the handle even on a failed/uncertain admission;
+    /// never replay an attempted handle or infer cleanup from a failure.
+    pub fn start_prepared(
+        &mut self,
+        clock: impl FnOnce() -> u64,
+        control: &mut control::Coordinator,
+        mirror: &mut sync::Mirror,
+        prepared: &mut PreparedJob,
+        live: Live,
+        pin: sync::Pin,
+        confirmed: bool,
+    ) -> Result<Start, PreparedError> {
+        if prepared.attempted {
+            return Err(Error::Stale.into());
+        }
+        if !confirmed || !pin.verified_overlay_and_pin || live.job != prepared.job
+            || pin.scope != prepared.job.sync_scope
+            || pin.node != sync_node(prepared.job.session)
+            || pin.job != prepared.job.job
+            || pin.revision != prepared.snapshot.revision().hash()
+        {
+            return Err(Error::Denied.into());
+        }
+        prepared.snapshot.verify()?;
+        prepared.attempted = true;
+        Ok(self.start(
+            clock(), control, mirror, prepared.job.clone(), live, pin, true,
+        )?)
+    }
+
     /// Before dispatch: exact authorized immutable snapshot, external
     /// reservation, local model, read-only tool subset. No second F21 ledger.
     pub fn start(

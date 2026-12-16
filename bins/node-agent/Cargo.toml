@@ -24,3 +24,6 @@ ai-runtime-llamacpp = { path = "../../crates/runtime-llamacpp", optional = true,
 tokio = { workspace = true, optional = true, features = ["net"] }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
