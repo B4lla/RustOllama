@@ -1796,6 +1796,7 @@ const TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec { since: 47, name: "local_windows_owner", columns: &["singleton", "owner_id"] },
+    TableSpec { since: 48, name: "provider_selection_revision", columns: &["owner_id","session_id","revision","account_id","account_epoch","recorded_ms"] },
 ];
 // Only objects with non-NULL SQL appear here. SQLite-owned autoindexes have
 // NULL SQL and are excluded; their semantics are not authenticated by this check.
@@ -2461,6 +2462,10 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (47, "trigger", "local_owner_no_windows"),
     (47, "trigger", "credential_registry_windows_owner"),
     (47, "trigger", "credential_authority_windows_owner"),
+    (48, "table", "provider_selection_revision"),
+    (48, "trigger", "provider_selection_birth"),
+    (48, "trigger", "provider_selection_no_update"),
+    (48, "trigger", "provider_selection_no_delete"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

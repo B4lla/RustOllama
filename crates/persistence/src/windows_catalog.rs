@@ -20,9 +20,9 @@ const CREATE_SESSION:&str="INSERT INTO conversation_session(owner_id,session_id,
  WHERE o.singleton=1 AND o.owner_id=?1 AND c.conversation_id=?3 AND c.deleted_ms IS NULL
  ON CONFLICT(owner_id,session_id) DO NOTHING";
 
-struct Local<'a>{db:&'a Instance,principal:Principal}
+pub(super) struct Local<'a>{db:&'a Instance,principal:Principal}
 impl<'a> Local<'a>{
-    async fn open(db:&'a Instance)->Result<Self>{
+    pub(super) async fn open(db:&'a Instance)->Result<Self>{
         let principal=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
         let this=Self{db,principal};
         this.check()?;
@@ -30,11 +30,11 @@ impl<'a> Local<'a>{
         this.check()?;
         Ok(this)
     }
-    fn check(&self)->Result<()>{
+    pub(super) fn check(&self)->Result<()>{
         verify_product_store(&self.principal,self.db.instance_directory()).map_err(|_|StoreError::UnsafePath)
     }
-    fn id(&self)->&str{self.principal.owner().as_str()}
-    async fn commit(&self,tx:Transaction<'_,Sqlite>)->Result<()>{
+    pub(super) fn id(&self)->&str{self.principal.owner().as_str()}
+    pub(super) async fn commit(&self,tx:Transaction<'_,Sqlite>)->Result<()>{
         self.check()?;
         tx.commit().await?;
         self.check()

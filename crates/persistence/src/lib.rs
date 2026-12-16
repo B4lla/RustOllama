@@ -33,6 +33,10 @@ mod credential_host;
 mod credential_host_windows;
 #[cfg(all(windows, feature = "credential-windows"))]
 mod windows_catalog;
+#[cfg(all(windows, feature = "credential-windows"))]
+mod windows_provider_selection;
+#[cfg(all(windows, feature = "credential-windows"))]
+pub use windows_provider_selection::{ProviderSelection,SelectionState};
 mod cursors;
 mod delegation_admission;
 mod delegation_context;

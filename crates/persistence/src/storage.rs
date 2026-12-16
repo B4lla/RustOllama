@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub(crate) const SCHEMA: i64 = 47;
+pub(crate) const SCHEMA: i64 = 48;
 pub const CURRENT_SCHEMA_VERSION: i64 = SCHEMA;
 const MIGRATION_15: &str = include_str!("../migrations/0015_model_workspace_revisions.sql");
 const MIGRATION_16: &str = include_str!("../migrations/0016_scheduler_metadata.sql");
@@ -41,6 +41,7 @@ const MIGRATION_43: &str = include_str!("../migrations/0043_conversation_title.s
 const MIGRATION_45: &str = include_str!("../migrations/0045_provider_compaction_receipt.sql");
 const MIGRATION_46: &str = include_str!("../migrations/0046_provider_turn_capability.sql");
 const MIGRATION_47: &str = include_str!("../migrations/0047_windows_local_owner.sql");
+const MIGRATION_48: &str = include_str!("../migrations/0048_provider_selection.sql");
 const MIGRATION_44: &str = include_str!("../migrations/0044_credential_journal.sql");
 const MIGRATION_38: &str = include_str!("../migrations/0038_workspace_receive.sql");
 const MIGRATION_32: &str = include_str!("../migrations/0032_connector_call_binding.sql");
@@ -761,6 +762,12 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
         ).fetch_one(&mut *conn).await?;
         if invalid!=0{return Err(StoreError::Integrity);}
     }
+    if version >= 48 {
+        let invalid:i64=sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM provider_selection_revision r WHERE NOT EXISTS(SELECT 1 FROM local_windows_owner w WHERE w.owner_id=r.owner_id) OR r.revision<>(SELECT count(*) FROM provider_selection_revision p WHERE p.owner_id=r.owner_id AND p.session_id=r.session_id AND p.revision<=r.revision) OR EXISTS(SELECT 1 FROM provider_selection_revision p WHERE p.owner_id=r.owner_id AND p.session_id=r.session_id AND p.revision<r.revision AND p.recorded_ms>r.recorded_ms))"
+        ).fetch_one(&mut *conn).await?;
+        if invalid!=0{return Err(StoreError::Integrity);}
+    }
     Ok(())
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
@@ -826,7 +833,8 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION_45).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_46).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_47).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=47")
+    sqlx::raw_sql(MIGRATION_48).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=48")
         .execute(&mut *tx)
         .await?;
     integrity_on(&mut tx).await?;
@@ -1105,7 +1113,10 @@ impl Instance {
             if actual < 47 {
                 sqlx::raw_sql(MIGRATION_47).execute(&mut *tx).await?;
             }
-            sqlx::query("PRAGMA user_version=47")
+            if actual < 48 {
+                sqlx::raw_sql(MIGRATION_48).execute(&mut *tx).await?;
+            }
+            sqlx::query("PRAGMA user_version=48")
                 .execute(&mut *tx)
                 .await?;
             // Run all semantic checks against the uncommitted schema on the

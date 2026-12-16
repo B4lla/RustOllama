@@ -2,7 +2,7 @@
 //! Deliberately suspended: canonical identity metadata only, no provider dispatch,
 //! OS credential extraction, IPC authority or new keyring implementation.
 use ai_domain::{OwnerId,WorkspaceId,ProjectId,ConversationId,SessionId};
-use ai_persistence::{Instance,StoreError,ProviderAccountKey,ProviderAccountPage,ProviderAccountSummary,BrowserSessionScope,WorkspaceRecord,ProjectRecord,SessionSummary};
+use ai_persistence::{Instance,StoreError,ProviderAccountKey,ProviderAccountPage,ProviderAccountSummary,BrowserSessionScope,WorkspaceRecord,ProjectRecord,SessionSummary,ProviderSelection,SelectionState};
 use ai_provider_gateway::{
     AccountKey,Scope,
     claude::manual::{authorization::Authority,native::catalog::{self,windows::{
@@ -39,11 +39,13 @@ enum NativeOperation<'a>{
     Review,
     Register{expected_epoch:u64,session:&'a SessionId},
     Match{epoch:&'a ProviderAccountKey,session:&'a SessionId},
+    Select{epoch:&'a ProviderAccountKey,session:&'a SessionId,expected_revision:u64},
 }
 enum NativeResult{
     Proof([u8;32]),
     Registered(ProviderAccountKey),
     Matched(ProviderAccountSummary),
+    Selected(ProviderSelection),
 }
 pub struct WindowsProductCredentials{
     state:Started<WindowsStore>,
@@ -319,6 +321,29 @@ impl WindowsProductCredentials{
             NativeResult::Matched(row)=>Ok(row),_=>Err(Error::Denied),
         }
     }
+    /// Persist an explicitly selected registered account, under the same
+    /// native and physical project leases as the exact proof review.
+    pub async fn select_account<A:Authority>(&mut self,key:&AccountKey,session:&SessionId,epoch:&ProviderAccountKey,expected_revision:u64,authority:A,native_clock:impl FnMut()->Result<u64,catalog::Error>,confirmed:bool)->Result<ProviderSelection,Error>{
+        if !confirmed||epoch.id!=key.account.as_str(){return Err(Error::Denied);}
+        let scope=self.session_scope(session).await?;
+        match self.native_operation(key,&scope,authority,native_clock,NativeOperation::Select{epoch,session,expected_revision}).await?{
+            NativeResult::Selected(selection)=>Ok(selection),_=>Err(Error::Denied),
+        }
+    }
+    /// Historical selection only, including cleared, revoked and closed.
+    /// No restoration of a runtime or automatic switching to another epoch.
+    pub async fn selected_account(&self,session:&SessionId)->Result<Option<ProviderSelection>,Error>{
+        self.metadata_ready().await?;
+        let now=SystemClock.now_ms().map_err(Error::Host)?;
+        self.instance.windows_provider_selection(session,now).await.map_err(Error::Store)
+    }
+    pub async fn clear_selection(&mut self,session:&SessionId,expected_revision:u64,confirmed:bool)->Result<ProviderSelection,Error>{
+        if !confirmed{return Err(Error::Denied);}
+        self.mutation_ready().await?;
+        self.session_scope(session).await?;
+        let now=SystemClock.now_ms().map_err(Error::Host)?;
+        self.instance.windows_set_provider_selection(session,expected_revision,None,now).await.map_err(Error::Store)
+    }
     async fn native_operation<A:Authority>(
         &mut self,key:&AccountKey,scope:&Scope,authority:A,
         mut native_clock:impl FnMut()->Result<u64,catalog::Error>,operation:NativeOperation<'_>,
@@ -328,7 +353,7 @@ impl WindowsProductCredentials{
             self.instance.windows_owner_id().await.map_err(Error::Store)?.as_ref()!=Some(self.principal.owner()){
             return Err(Error::Denied);
         }
-        let session=match &operation{NativeOperation::Review=>None,NativeOperation::Register{session,..}|NativeOperation::Match{session,..}=>Some(*session)};
+        let session=match &operation{NativeOperation::Review=>None,NativeOperation::Register{session,..}|NativeOperation::Match{session,..}|NativeOperation::Select{session,..}=>Some(*session)};
         if let Some(session)=session{if self.session_scope(session).await?!=*scope{return Err(Error::Denied);}}
         // The physical project directory is resolved from the shared registry,
         // never accepted from an independently supplied provider observation.
@@ -380,6 +405,17 @@ impl WindowsProductCredentials{
                 if row.revoked_ms.is_some()||row.bound_ms>after{return Err(Error::Denied);}
                 NativeResult::Matched(row)
             }
+            NativeOperation::Select{epoch,session,expected_revision}=>{
+                let row=self.instance.match_windows_native_account(epoch,proof).await.map_err(Error::Store)?.ok_or(Error::Denied)?;
+                if row.revoked_ms.is_some()||row.bound_ms>after{return Err(Error::Denied);}
+                let selection=self.instance.windows_set_provider_selection(session,expected_revision,Some(epoch),after)
+                    .await.map_err(|_|Error::ReconciliationRequired)?;
+                persisted=true;
+                if selection.state!=SelectionState::Selected||selection.account.as_ref()!=Some(epoch){
+                    return Err(Error::ReconciliationRequired);
+                }
+                NativeResult::Selected(selection)
+            }
         };
         let recheck=async{
             let final_now=SystemClock.now_ms().map_err(Error::Host)?;
@@ -398,6 +434,12 @@ impl WindowsProductCredentials{
             match self.session_scope(session).await{
                 Ok(fresh) if fresh==*scope=>{},
                 _=>return Err(if persisted{Error::ReconciliationRequired}else{Error::Denied}),
+            }
+        }
+        if let NativeResult::Selected(selection)=&result{
+            let now=SystemClock.now_ms().map_err(|_|Error::ReconciliationRequired)?;
+            if self.instance.windows_provider_selection(&selection.session,now).await.map_err(|_|Error::ReconciliationRequired)?.as_ref()!=Some(selection){
+                return Err(Error::ReconciliationRequired);
             }
         }
         self.check().map_err(|e|if persisted{Error::ReconciliationRequired}else{e})?;
