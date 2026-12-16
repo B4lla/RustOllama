@@ -29,6 +29,8 @@ const STAGING: &str = "claude-profiles-v1.pending";
 const EXTERNAL: &str = "claude-external-run-v1.pending";
 #[cfg(windows)]
 mod fixed_fence;
+#[cfg(all(windows, feature = "claude-windows-principal-lab"))]
+pub mod windows;
 const MAX_BYTES: usize = 1024 * 1024;
 // Defensive metadata bound, not a product quota. No implicit eviction.
 const MAX_RETIRED: usize = 256;

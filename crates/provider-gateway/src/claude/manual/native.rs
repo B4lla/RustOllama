@@ -273,6 +273,8 @@ impl Profile {
 #[derive(Clone)]
 pub struct Profiles {
     values: Vec<Profile>,
+    #[cfg(all(windows, feature = "claude-windows-acl-lab"))]
+    private_windows: Option<ai_domain::OwnerId>,
 }
 impl Default for Profiles {
     fn default() -> Self {
@@ -281,7 +283,15 @@ impl Default for Profiles {
 }
 impl Profiles {
     pub fn new() -> Self {
-        Self { values: Vec::new() }
+        Self {
+            values: Vec::new(),
+            #[cfg(all(windows, feature = "claude-windows-acl-lab"))]
+            private_windows: None,
+        }
+    }
+    #[cfg(all(windows, feature = "claude-windows-acl-lab"))]
+    fn require_windows_private(&mut self, owner: ai_domain::OwnerId) {
+        self.private_windows = Some(owner);
     }
     pub fn register(&mut self, profile: Profile) -> Result<(), Error> {
         profile.check()?;
@@ -310,6 +320,20 @@ impl Profiles {
             .find(|p| &p.account == account)
             .ok_or(Error::Account)?;
         p.check()?;
+        #[cfg(all(windows, feature = "claude-windows-acl-lab"))]
+        if let Some(owner) = &self.private_windows {
+            if &account.owner != owner { return Err(Error::Account); }
+            for path in [&p.home, &p.config, &p.temp] {
+                catalog::windows::acl::check_private_directory(owner, path).map_err(|_| Error::Path)?;
+            }
+            for path in [p.home.join("AppData"), p.home.join("AppData").join("Local"), p.home.join("AppData").join("Roaming")] {
+                let path = canonical(&path, false)?;
+                if !within(&path, &p.home) || overlap(&path, &p.config) || overlap(&path, &p.temp) {
+                    return Err(Error::Overlap);
+                }
+                catalog::windows::acl::check_private_directory(owner, &path).map_err(|_| Error::Path)?;
+            }
+        }
         Ok(p)
     }
 }
@@ -338,7 +362,7 @@ impl Prepared {
         let profile = profiles.select(&verified.account.key)?;
         let exe = canonical(verified.target.executable(), true)?;
         let cwd = canonical(verified.target.workspace(), false)?;
-        if overlap(&profile.home, &cwd) || within(&exe, &cwd) || within(&exe, &profile.home) {
+        if profiles.values.iter().any(|p| overlap(&p.home, &cwd) || within(&exe, &p.home)) || within(&exe, &cwd) {
             return Err(Error::Overlap);
         }
         if binary_sha256(&exe)? != verified.target.executable_sha256 {

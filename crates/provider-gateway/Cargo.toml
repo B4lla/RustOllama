@@ -15,6 +15,8 @@ claude-linux-cgroup-lab = ["dep:rustix"]
 claude-linux-platform-lab = ["claude-linux-cgroup-lab", "claude-linux-pty-lab"]
 claude-windows-ipc-lab = ["claude-windows-observation"]
 claude-windows-observation = ["dep:winsafe"]
+claude-windows-principal-lab = ["claude-windows-observation", "winsafe/advapi"]
+claude-windows-acl-lab = ["claude-windows-principal-lab", "dep:windows-permissions"]
 claude-windows-job-lab = ["claude-windows-observation"]
 claude-windows-atomic-lab = ["claude-windows-observation", "dep:windows-spawn"]
 connector-mcp = []
@@ -39,6 +41,7 @@ reqwest = { workspace = true, optional = true, features = ["rustls-tls"] }
 win32job = "=2.0.3"
 winsafe = { version = "=0.0.24", default-features = false, features = ["kernel"], optional = true }
 windows-spawn = { version = "=0.1.0", optional = true }
+windows-permissions = { version = "=0.2.4", optional = true }
 keyring-core = { version = "=0.7.0", optional = true, default-features = false }
 windows-native-keyring-store = { version = "=0.4.0", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -260,6 +260,8 @@ pub struct Journal {
     lock_path: PathBuf,
     owned: Option<[u8; 32]>,
     selection: Option<SelectionBinding>,
+    #[cfg(windows)]
+    windows_flush: Option<Box<dyn Fn(&Path) -> Result<(), Error> + Send + Sync>>,
 }
 impl Journal {
     pub(super) fn root(&self) -> &Path {
@@ -300,6 +302,8 @@ impl Journal {
             lock_path,
             owned: None,
             selection: None,
+            #[cfg(windows)]
+            windows_flush: None,
         };
         journal.check_root()?;
         Ok(journal)
@@ -310,15 +314,41 @@ impl Journal {
         checked_file(&self.marker)?;
         checked_file(&self.lifecycle)
     }
+    /// Install a trusted host barrier once, retaining the existing reservation
+    /// and canonical session binding. A failed initial barrier is never adopted.
+    #[cfg(windows)]
+    pub(super) fn require_windows_flush(
+        &mut self,
+        flush: impl Fn(&Path) -> Result<(), Error> + Send + Sync + 'static,
+    ) -> Result<(), Error> {
+        if self.windows_flush.is_some() {
+            return Err(Error::Pending);
+        }
+        self.check_root()?;
+        flush(&self.root)?;
+        self.check_root()?;
+        self.windows_flush = Some(Box::new(flush));
+        Ok(())
+    }
     pub(super) fn sync_parent(&self) -> Result<(), Error> {
         #[cfg(unix)]
         {
             self.root_handle.sync_all().map_err(|_| Error::Io)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            // Legacy lab callers retain their separate explicit barrier.
+            if let Some(flush) = &self.windows_flush {
+                self.check_root()?;
+                flush(&self.root)?;
+                self.check_root()?;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Ok(())
-        } // directory flush not established on Windows
+        }
     }
     /// Bounded read under the cooperative lock. V1 remains readable for
     /// reconciliation with an independently supplied exact review.
@@ -783,5 +813,27 @@ mod local_session_tests {
         )
         .unwrap();
         assert_eq!(j.pending(), Err(Error::Corrupt));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used)]
+mod windows_flush_integration_tests {
+    use super::*;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    #[test]
+    fn barrier_is_installed_once_and_rechecked_on_sync() {
+        let d = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(d.path()).unwrap();
+        let mut journal = Journal::open(&root).unwrap();
+        assert_eq!(journal.require_windows_flush(|_| Err(Error::Io)), Err(Error::Io));
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        journal.require_windows_flush(move |_| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 { Ok(()) } else { Err(Error::Io) }
+        }).unwrap();
+        assert_eq!(journal.require_windows_flush(|_| Ok(())), Err(Error::Pending));
+        assert_eq!(journal.sync_parent(), Err(Error::Io));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 }
