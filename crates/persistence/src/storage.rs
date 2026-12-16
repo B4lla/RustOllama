@@ -198,7 +198,20 @@ fn lease_with_create(dir: &Path, create: bool) -> Result<Lease> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    #[cfg(windows)]
+    if !create {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000).share_mode(0x1 | 0x2);
+    }
     let file = options.open(&path)?;
+    #[cfg(windows)]
+    if !create {
+        use std::os::windows::fs::MetadataExt;
+        let opened = file.metadata()?;
+        if !opened.is_file() || opened.file_attributes() & 0x400 != 0 {
+            return Err(StoreError::UnsafePath);
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
@@ -825,7 +838,16 @@ pub struct Instance {
     _lease: Lease,
     pub(super) directory: PathBuf,
 }
+/// Offline Windows owner of the existing product lock; no SQLite handle.
+#[cfg(windows)]
+pub struct OfflineLease { _lease: Lease }
 impl Instance {
+    #[cfg(windows)]
+    pub fn lock_existing_offline(dir: &Path) -> Result<OfflineLease> {
+        let lease = lease_with_create(dir, false)?;
+        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        Ok(OfflineLease { _lease: lease })
+    }
     /// Directory of the existing exclusive instance lease, not a new grant.
     pub fn instance_directory(&self) -> &Path {
         &self.directory

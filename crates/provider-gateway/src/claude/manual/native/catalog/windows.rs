@@ -64,3 +64,6 @@ pub mod installation;
 
 #[cfg(feature = "claude-windows-tracked-external-lab")]
 pub mod foreground;
+
+#[cfg(feature = "claude-windows-tracked-external-lab")]
+pub mod desktop;

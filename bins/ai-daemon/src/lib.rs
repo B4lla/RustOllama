@@ -70,3 +70,6 @@ pub mod product_credentials;
 
 #[cfg(all(target_os = "linux", feature = "linux-product-credentials"))]
 pub mod connector_dispatch_backend;
+
+#[cfg(all(windows, feature = "claude-windows-profile-lab"))]
+pub mod claude_windows_desktop;

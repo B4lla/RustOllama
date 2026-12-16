@@ -10,6 +10,8 @@ mod canonical_storage;
 mod catalog;
 #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
 mod claude_profiles;
+#[cfg(all(windows, feature = "claude-windows-profile-lab"))]
+mod claude_windows_profiles;
 #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
 mod claude_read;
 #[cfg(target_os = "linux")]
@@ -234,6 +236,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             print!("{}", ai_daemon::product_credentials::CLI_HELP);
             #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
             print!("{}", claude_profiles::HELP);
+            #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
+            print!("{}", claude_windows_profiles::HELP);
             #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
             println!("  ai-daemon lab-claude-recover-socket <dir> --confirm (offline only)");
             #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
@@ -862,6 +866,12 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
+    #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
+    match claude_windows_profiles::run(&args).await {
+        Ok(Some(code)) => return ExitCode::from(code),
+        Ok(None) => {},
+        Err(error) => { eprintln!("ai-daemon: {error}"); return ExitCode::FAILURE; }
+    }
     match run(&args).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => {

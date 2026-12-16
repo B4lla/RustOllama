@@ -60,6 +60,8 @@ impl Review{
     pub fn runtime(&self)->&Runtime{&self.runtime}
     pub fn token(&self)->&str{&self.token}
     pub fn executable_sha256(&self)->[u8;32]{self.sha256}
+    pub(super) fn root(&self)->&Path{&self.root}
+    pub fn catalog_stamp(&self)->Option<[u8;32]>{self.catalog_stamp}
     pub fn environment(&self)->&[(&'static str,OsString)]{&self.env}
     fn command(&self)->Command{
         let mut command=Command::new(&self.exe);
@@ -399,4 +401,66 @@ pub fn recover_after_restart(root:&Path,confirmed:&str)->Result<(),Error>{
     acl::check_native_store(&principal,&root)?;
     Catalog::open(journal,principal.owner().clone())?;
     Ok(())
+}
+
+/// Inventory under one native lease, independent of executable selection.
+pub fn inventory(root:&Path)->Result<(Vec<ProfileStatus>,bool,Option<[u8;32]>),Error>{
+    let (root,principal,journal)=journal(root)?;
+    let mut c=Catalog::open(journal,principal.owner().clone())?;
+    c.profiles.require_windows_private(principal.owner().clone());
+    let mut rows=c.status()?;
+    for row in &mut rows{row.paths_available=c.profiles.select(&row.account).is_ok();}
+    let fixed=fixed_fence::provisioned_idle(&root)?;
+    acl::check_native_store(&principal,&root)?;
+    principal.recheck()?;
+    c.ready()?;
+    Ok((rows,fixed,c.committed))
+}
+/// Exact existing native profile only; imported report is not authorization.
+pub fn auth_report(root:&Path,id:AccountId,raw:&[u8],exit:i32)->Result<status::Report,Error>{
+    let (root,principal,journal)=journal(root)?;
+    let mut c=Catalog::open(journal,principal.owner().clone())?;
+    c.profiles.require_windows_private(principal.owner().clone());
+    let key=AccountKey{owner:principal.owner().clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Identity)?,account:id};
+    let p=c.profiles.select(&key)?;
+    let report=status::decode(raw,exit,&p.config).map_err(|_|Error::Corrupt)?;
+    c.profiles.select(&key)?;
+    acl::check_native_store(&principal,&root)?;
+    c.ready()?;
+    Ok(report)
+}
+pub fn prepare_recovery(root:&Path)->Result<super::desktop::RecoveryRequest,Error>{
+    let (root,principal,journal)=journal(root)?;
+    if catalog::checked_file(&root,&root.join(catalog::EXTERNAL))?{return Err(Error::Uncertain);}
+    let review=catalog::external_review(&journal,principal.owner())?;
+    let (binding,uptime)=restart_sample(&root,&principal)?;
+    let guard=fixed_fence::Guard::open_recovery(&root,binding,uptime)?;
+    if catalog::external_review(&journal,principal.owner())?!=review{return Err(Error::Uncertain);}
+    drop(guard);
+    super::desktop::RecoveryRequest::new(root,principal.owner().clone(),review.token)
+}
+/// Read-only ACL check for the host, before and after the product lock.
+pub fn check_product_store(root:&Path)->Result<(),Error>{
+    let principal=Principal::current()?;
+    let root=canonical(root,false)?;
+    acl::check_store(&principal,&root)?;
+    principal.recheck()
+}
+/// First-time normal-user provisioning. Exclusive new directory only.
+pub fn create_store(parent:&Path,name:&str)->Result<PathBuf,Error>{
+    require_normal_console()?;
+    let principal=Principal::current()?;
+    let parent=canonical(parent,false)?;
+    volume_identity(&parent)?;
+    let target=acl::new_root_path(&parent,name)?;
+    println!("Create new private store at {:?}",target);
+    prompt_exact("Confirm exact store creation",&format!("CREATE STORE {name}"))?;
+    require_normal_console()?;
+    principal.recheck()?;
+    let root=acl::create_store_root(&principal,&parent,name)?;
+    acl::check_store(&principal,&root)?;
+    acl::ensure_journal_lock(&principal,&root)?;
+    acl::check_store(&principal,&root)?;
+    principal.recheck()?;
+    Ok(root)
 }
