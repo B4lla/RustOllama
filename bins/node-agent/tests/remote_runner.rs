@@ -643,7 +643,7 @@ fn prepared_job_uses_durable_workspace_and_fresh_admission() {
     fresh.valid_until_ms = 79;
     fresh.evidence = [43; 32];
     let mut prepared = x.prepare_job(61, &mut c, &mut m, &store, &journal, j.clone(), &fresh, staging.path(), true).unwrap();
-    assert_eq!(fs::read(prepared.path().join("src/a.rs")).unwrap(), b"hello");
+    assert_eq!(fs::read(prepared.path().unwrap().join("src/a.rs")).unwrap(), b"hello");
     assert!(m.held().is_empty());
     let mut wrong = pin(&j.job, rev);
     wrong.job = "other".into();
@@ -658,10 +658,19 @@ fn prepared_job_uses_durable_workspace_and_fresh_admission() {
         x.start_prepared(|| 63, &mut c, &mut m, &mut prepared, fresh, pin(&j.job, rev), true),
         Err(r::PreparedError::Runner(r::Error::Stale))
     ));
+    assert!(prepared.path().is_none());
+    assert!(matches!(prepared.close(), Err(r::PreparedError::Runner(r::Error::State))));
+    let path = x.active_snapshot_path(&start).unwrap().to_path_buf();
+    assert!(path.exists());
     x.cancel(63, &mut c, &mut m, &start).unwrap();
-    prepared.close().unwrap();
     let mut receipt = cleanup(&start);
     receipt.process = None;
+    let mut invalid = receipt.clone();
+    invalid.pin_release.evidence = [12; 32]; // original pin evidence
+    assert!(matches!(x.finish(64, &mut c, &mut m, invalid), Err(r::Error::Mirror(s::Error::Evidence))));
+    assert!(path.exists());
+    assert_eq!(m.held(), vec![start.lease.clone()]);
     x.finish(64, &mut c, &mut m, receipt).unwrap();
+    assert!(!path.exists());
     assert!(m.held().is_empty());
 }

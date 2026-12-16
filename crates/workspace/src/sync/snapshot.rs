@@ -186,6 +186,13 @@ impl Snapshot {
         Ok(())
     }
 
+    /// Disarm automatic temporary-directory deletion for an unresolved
+    /// host effect. Only an authorized recovery owner may remove this path.
+    /// The pinned tempfile 3.19 API is used; no durable authority is created.
+    pub fn retain_for_recovery(self) -> PathBuf {
+        self.directory.into_path()
+    }
+
     pub fn close(self) -> Result<()> {
         self.directory.close()?;
         Ok(())

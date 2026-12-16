@@ -783,8 +783,9 @@ impl Mirror {
             .map(|a| a.lease.clone())
             .collect()
     }
-    pub fn release(&mut self, now: u64, r: Release) -> Result<(), Error> {
-        self.advance(now)?;
+    /// Validate the exact release before an adapter performs irreversible
+    /// cleanup. This does not release the pin or prove physical absence.
+    pub fn check_release(&self, r: &Release) -> Result<(), Error> {
         let a = self
             .active
             .get(&r.lease.job)
@@ -793,6 +794,11 @@ impl Mirror {
         if !r.resources_released || !valid(r.evidence) || r.evidence == a.pin_evidence {
             return Err(Error::Evidence);
         }
+        Ok(())
+    }
+    pub fn release(&mut self, now: u64, r: Release) -> Result<(), Error> {
+        self.advance(now)?;
+        self.check_release(&r)?;
         self.active.remove(&r.lease.job);
         Ok(())
     }

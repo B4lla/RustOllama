@@ -6,6 +6,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0
 
 ## Desarrollo
 
+- [x] R6.3b.3: custodia del snapshot transferida a Active, cierre condicionado a recibo exacto y release prevalidado, conservación de copia ante pérdida de custodia y pin retenido ante fallo de cierre; regresiones escritas sin ejecución. [Reconciliación global](docs/integration/reconciliacion-global.md).
+
 - [x] R6.3b.2: conectado el runner F19b al pipeline de snapshot durable con comprobación previa de bytes, admisión existente y reloj fresco; handle de un intento, custodia física aún del host. Regresión escrita sin ejecución. [Reconciliación global](docs/integration/reconciliacion-global.md).
 
 - [x] R6.2c/R6.3b.1: enlace de materialización de snapshots a journal/head exactos y lease vivo mediante el CAS scoped existente, con comprobación común usada por captura de overlay; regresiones escritas sin ejecución. [Reconciliación global](docs/integration/reconciliacion-global.md).

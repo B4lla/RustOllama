@@ -11,7 +11,7 @@ use ai_agent_core::{
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};
 use ai_workspace::sync;
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, fs, io, path::{Path, PathBuf}};
 
 pub type Hash = [u8; 32];
 const MAX_LIVE: u64 = 60_000;
@@ -30,6 +30,7 @@ pub enum Error {
     State,
     Limit,
     Evidence,
+    SnapshotCleanup,
     Control(control::Error),
     Mirror(sync::Error),
     Supervisor(supervisor::Error),
@@ -108,22 +109,68 @@ pub struct Job {
     pub tools: BTreeSet<ToolKind>,
     pub deadline_ms: u64,
 }
-/// Host-owned clean snapshot prepared for one exact job, including its
-/// reservation. Not a credential, process isolation or durable dispatch
-/// record. Keep it alive until the exact process is confirmed absent.
+/// Clean pre-dispatch copy for one exact job and reservation. Custody
+/// transfers to the runner when admission creates an active record.
+/// The host still owns physical isolation and authorization.
 pub struct PreparedJob {
     job: Job,
-    snapshot: sync::snapshot::Snapshot,
+    snapshot: Option<sync::snapshot::Snapshot>,
     attempted: bool,
 }
 impl PreparedJob {
-    pub fn path(&self) -> &Path {
-        self.snapshot.path()
+    pub fn path(&self) -> Option<&Path> {
+        self.snapshot.as_ref().map(|s| s.path())
     }
 
-    /// The host must establish cleanup safety before consuming this handle.
-    pub fn close(self) -> Result<(), sync::snapshot::SnapshotError> {
-        self.snapshot.close()
+    /// Only closes a copy still owned by preparation, never an active job.
+    pub fn close(mut self) -> Result<(), PreparedError> {
+        let snapshot = self.snapshot.take().ok_or(Error::State)?;
+        Ok(snapshot.close()?)
+    }
+}
+
+/// One private copy, held by the existing Active record. If the owner
+/// disappears before cleanup, retain its directory for host recovery
+/// rather than deleting a potentially live process's workspace.
+struct SnapshotCustody {
+    path: PathBuf,
+    snapshot: Option<sync::snapshot::Snapshot>,
+    failed_evidence: Option<Hash>,
+}
+impl SnapshotCustody {
+    fn new(snapshot: sync::snapshot::Snapshot) -> Self {
+        Self {
+            path: snapshot.path().to_path_buf(),
+            snapshot: Some(snapshot),
+            failed_evidence: None,
+        }
+    }
+
+    fn close(&mut self, evidence: Hash) -> Result<(), Error> {
+        if let Some(snapshot) = self.snapshot.take() {
+            if snapshot.close().is_err() {
+                self.failed_evidence = Some(evidence);
+                return Err(Error::SnapshotCleanup);
+            }
+        } else if let Some(previous) = self.failed_evidence {
+            // A failed close may have partially removed the tree. Never
+            // retry deletion automatically. A fresh exact cleanup receipt
+            // and actual absence are both necessary to reconcile it.
+            if evidence == previous
+                || !matches!(fs::symlink_metadata(&self.path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(Error::SnapshotCleanup);
+            }
+            self.failed_evidence = None;
+        }
+        Ok(())
+    }
+}
+impl Drop for SnapshotCustody {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            let _retained = snapshot.retain_for_recovery();
+        }
     }
 }
 
@@ -266,6 +313,7 @@ struct Active {
     artifacts: Vec<ToolArtifact>,
     artifact_bytes: u64,
     completion: Option<CompletionReview>,
+    custody: Option<SnapshotCustody>,
 }
 pub struct Runner {
     node: control::PeerId,
@@ -415,15 +463,16 @@ impl Runner {
         )?;
         Ok(PreparedJob {
             job,
-            snapshot,
+            snapshot: Some(snapshot),
             attempted: false,
         })
     }
 
     /// Verify the physical copy before the existing admission path acquires
     /// the pin. Sample trusted monotonic time *after* potentially slow I/O.
-    /// The host retains the handle even on a failed/uncertain admission;
-    /// never replay an attempted handle or infer cleanup from a failure.
+    /// Transfer custody even if admission creates an uncertain active
+    /// record. If no record was created, the prepared copy stays with
+    /// the caller. Never replay an attempted handle.
     pub fn start_prepared(
         &mut self,
         clock: impl FnOnce() -> u64,
@@ -437,19 +486,35 @@ impl Runner {
         if prepared.attempted {
             return Err(Error::Stale.into());
         }
+        if self.active.is_some() {
+            return Err(Error::Busy.into());
+        }
+        let snapshot = prepared.snapshot.as_ref().ok_or(Error::State)?;
         if !confirmed || !pin.verified_overlay_and_pin || live.job != prepared.job
             || pin.scope != prepared.job.sync_scope
             || pin.node != sync_node(prepared.job.session)
             || pin.job != prepared.job.job
-            || pin.revision != prepared.snapshot.revision().hash()
+            || pin.revision != snapshot.revision().hash()
         {
             return Err(Error::Denied.into());
         }
-        prepared.snapshot.verify()?;
+        snapshot.verify()?;
         prepared.attempted = true;
-        Ok(self.start(
+        let result = self.start(
             clock(), control, mirror, prepared.job.clone(), live, pin, true,
-        )?)
+        );
+        if let Some(active) = self.active.as_mut() {
+            let snapshot = prepared.snapshot.take().ok_or(Error::State)?;
+            active.custody = Some(SnapshotCustody::new(snapshot));
+        }
+        Ok(result?)
+    }
+
+    /// Exact host-local path for launch or recovery. Never serialize it
+    /// to a peer. A path is not a launch authorization.
+    pub fn active_snapshot_path(&self, start: &Start) -> Result<&Path, Error> {
+        let active = self.active.as_ref().filter(|a| &a.start == start).ok_or(Error::Stale)?;
+        active.custody.as_ref().map(|c| c.path.as_path()).ok_or(Error::State)
     }
 
     /// Before dispatch: exact authorized immutable snapshot, external
@@ -557,6 +622,7 @@ impl Runner {
             artifacts: Vec::new(),
             artifact_bytes: 0,
             completion: None,
+            custody: None,
         });
         // All preconditions above ensure this transition is legal. If an
         // invariant ever fails retain the pin and require explicit cleanup.
@@ -904,6 +970,17 @@ impl Runner {
         {
             return Err(Error::State);
         }
+        // Validate the logical release before consuming physical custody.
+        // On failed deletion retain the pin and suppress completion until
+        // a fresh host cleanup observation proves absence.
+        m.check_release(&cleanup.pin_release)?;
+        let close = self.active.as_mut().ok_or(Error::State)?
+            .custody.as_mut().map_or(Ok(()), |custody| custody.close(cleanup.evidence));
+        if let Err(e) = close {
+            self.stop_active(true)?;
+            return Err(e);
+        }
+        let a = self.active.as_ref().ok_or(Error::State)?;
         let eligible = a.phase == Phase::Stopping && a.completion.is_some();
         let state = if eligible {
             RunState::Completed
@@ -940,5 +1017,35 @@ impl Runner {
             completion: a.completion,
             cleanup_evidence: cleanup.evidence,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod custody_tests {
+    use super::*;
+    use ai_workspace::sync::{Manifest, Node, Publication, Revision, Scope as SyncScope};
+
+    #[test]
+    fn unresolved_custody_drop_retains_directory() {
+        struct Empty;
+        impl sync::snapshot::BlobSource for Empty {
+            fn read_blob(&mut self, _: &SyncScope, _: Hash, _: u64) -> sync::snapshot::Result<Vec<u8>> {
+                Err(sync::Error::Evidence.into())
+            }
+        }
+        let parent = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let scope = SyncScope { workspace: [1;32], project: [2;32], policy: [3;32], epoch: [4;32] };
+        let rev = Revision::new(scope.clone(), 1, None, [5;32], Manifest::new(vec!["src".into()], vec![], true).unwrap()).unwrap();
+        let mut mirror = sync::Mirror::new(scope, Node { id: [6;32], epoch: [7;32] }, 0).unwrap();
+        let stage = mirror.stage(0, rev.clone(), None, true, 10).unwrap();
+        mirror.publish(1, Publication { stage, manifest: rev.manifest().hash(), evidence: [8;32], committed_and_pinned: true }).unwrap();
+        let snapshot = sync::snapshot::prepare_overlay(&mut mirror, 2, rev.hash(), parent.path(), &mut Empty).unwrap();
+        let custody = SnapshotCustody::new(snapshot);
+        let path = custody.path.clone();
+        drop(custody);
+        assert!(path.is_dir());
+        fs::remove_dir_all(path).unwrap();
     }
 }
