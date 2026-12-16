@@ -168,6 +168,27 @@ fn next(current: i64, expected: u64) -> Result<i64> {
     }
     current.checked_add(1).ok_or(StoreError::IntegerRange)
 }
+enum NativeOwner<'a> {
+    Linux(u32),
+    #[cfg(all(windows,feature="credential-windows"))]
+    Windows(&'a ai_provider_gateway::claude::manual::native::catalog::windows::principal::Principal),
+    #[cfg(not(all(windows,feature="credential-windows")))]
+    _Lifetime(std::marker::PhantomData<&'a ()>),
+}
+async fn native_owner(tx:&mut sqlx::Transaction<'_,sqlx::Sqlite>, access:NativeOwner<'_>)->Result<String>{
+    match access{
+        NativeOwner::Linux(uid)=>owner(tx,uid,&PreferenceScope::Global).await,
+        #[cfg(all(windows,feature="credential-windows"))]
+        NativeOwner::Windows(principal)=>{
+            principal.recheck().map_err(|_|StoreError::OwnerBinding)?;
+            let id:Option<String>=sqlx::query_scalar("SELECT owner_id FROM local_windows_owner WHERE singleton=1 AND owner_id=? AND NOT EXISTS(SELECT 1 FROM local_owner)")
+                .bind(principal.owner().as_str()).fetch_optional(&mut **tx).await?;
+            id.ok_or(StoreError::OwnerBinding)
+        }
+        #[cfg(not(all(windows,feature="credential-windows")))]
+        NativeOwner::_Lifetime(_)=>Err(StoreError::OwnerBinding),
+    }
+}
 impl Instance {
     /// API accounts may be inventoried, but cannot bind a session or turn.
     /// Only opaque vault reference, never a secret; no provider contact.
@@ -213,12 +234,23 @@ impl Instance {
         proof: [u8; 32],
         now: u64,
     ) -> Result<ProviderAccountKey> {
+        self.record_native_provider_account_for(NativeOwner::Linux(uid),id,provider,expected_epoch,proof,now).await
+    }
+    async fn record_native_provider_account_for(
+        &self,
+        access:NativeOwner<'_>,
+        id: &str,
+        provider: ProviderKind,
+        expected_epoch: u64,
+        proof: [u8; 32],
+        now: u64,
+    )->Result<ProviderAccountKey>{
         if !valid_id(id) || !matches!(provider, ProviderKind::Codex | ProviderKind::Claude) {
             return Err(StoreError::ProviderTransition);
         }
         let reference = native_reference(proof)?;
         let mut tx = self.pool.begin().await?;
-        let owner = owner(&mut tx, uid, &PreferenceScope::Global).await?;
+        let owner = native_owner(&mut tx, access).await?;
         let current:i64=sqlx::query_scalar("SELECT coalesce(max(epoch),0) FROM provider_account_epoch WHERE owner_id=? AND account_id=?")
             .bind(&owner).bind(id).fetch_one(&mut *tx).await?;
         let target = expected_epoch
@@ -255,12 +287,21 @@ impl Instance {
         provider: ProviderKind,
         proof: [u8; 32],
     ) -> Result<Option<ProviderAccountSummary>> {
+        self.match_native_provider_account_for(NativeOwner::Linux(uid),k,provider,proof).await
+    }
+    async fn match_native_provider_account_for(
+        &self,
+        access:NativeOwner<'_>,
+        k: &ProviderAccountKey,
+        provider: ProviderKind,
+        proof: [u8; 32],
+    )->Result<Option<ProviderAccountSummary>>{
         if !valid_key(k) || !matches!(provider, ProviderKind::Codex | ProviderKind::Claude) {
             return Err(StoreError::ProviderTransition);
         }
         let reference = native_reference(proof)?;
         let mut tx = self.pool.begin().await?;
-        let owner = owner(&mut tx, uid, &PreferenceScope::Global).await?;
+        let owner = native_owner(&mut tx, access).await?;
         let row:Option<(i64,Option<i64>)>=sqlx::query_as("SELECT bound_ms,revoked_ms FROM provider_account_epoch WHERE owner_id=? AND account_id=? AND epoch=? AND provider=? AND billing_kind='subscription' AND credential_ref=?")
             .bind(&owner).bind(&k.id).bind(int(k.epoch)?).bind(provider.as_str()).bind(reference).fetch_optional(&mut *tx).await?;
         let result = row
@@ -405,11 +446,20 @@ impl Instance {
         after: Option<&str>,
         limit: u32,
     ) -> Result<ProviderAccountPage> {
+        self.list_current_provider_accounts_for(NativeOwner::Linux(uid),provider,after,limit).await
+    }
+    async fn list_current_provider_accounts_for(
+        &self,
+        access:NativeOwner<'_>,
+        provider: Option<ProviderKind>,
+        after: Option<&str>,
+        limit: u32,
+    )->Result<ProviderAccountPage>{
         if !(1..=64).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
             return Err(StoreError::ProviderTransition);
         }
         let mut tx = self.pool.begin().await?;
-        let owner = owner(&mut tx, uid, &PreferenceScope::Global).await?;
+        let owner = native_owner(&mut tx, access).await?;
         let rows:Vec<(String,i64,String,String,i64,Option<i64>)>=sqlx::query_as(
             "SELECT a.account_id,a.epoch,a.provider,a.billing_kind,a.bound_ms,a.revoked_ms FROM provider_account_epoch a WHERE a.owner_id=?1 AND a.account_id>?2 AND (?3 IS NULL OR a.provider=?3) AND a.epoch=(SELECT max(b.epoch) FROM provider_account_epoch b WHERE b.owner_id=a.owner_id AND b.account_id=a.account_id) ORDER BY a.account_id LIMIT ?4")
             .bind(&owner).bind(after.unwrap_or("")).bind(provider.map(|p| p.as_str())).bind(i64::from(limit)+1)
@@ -640,7 +690,7 @@ impl Instance {
         }
         let mut tx = self.pool.begin().await?;
         let owner = owner(&mut tx, uid, &PreferenceScope::Session(session.clone())).await?;
-        let n=sqlx::query("INSERT INTO provider_turn_binding(owner_id,run_id,session_id,turn_ref,created_ms) SELECT p.owner_id,?1,p.session_id,?2,?3 FROM provider_session_binding p WHERE p.owner_id=?4 AND p.session_id=?5 AND p.account_id=?6 AND p.epoch=?7 AND p.capability_revision=?8 AND ?8=(SELECT max(c.revision_no) FROM provider_capability_revision c WHERE c.owner_id=p.owner_id AND c.account_id=p.account_id AND c.epoch=p.epoch)")
+        let n=sqlx::query("INSERT INTO provider_turn_binding(owner_id,run_id,session_id,turn_ref,created_ms,capability_revision) SELECT p.owner_id,?1,p.session_id,?2,?3,?8 FROM provider_session_binding p WHERE p.owner_id=?4 AND p.session_id=?5 AND p.account_id=?6 AND p.epoch=?7 AND p.capability_revision=?8 AND ?8=(SELECT max(c.revision_no) FROM provider_capability_revision c WHERE c.owner_id=p.owner_id AND c.account_id=p.account_id AND c.epoch=p.epoch)")
             .bind(run.as_str()).bind(turn).bind(int(now)?).bind(&owner).bind(session.as_str()).bind(&k.id).bind(int(k.epoch)?).bind(int(capability)?).execute(&mut *tx).await?.rows_affected();
         if n != 1 {
             return Err(StoreError::ProviderTransition);
@@ -664,7 +714,7 @@ impl Instance {
         }
         let mut tx = self.pool.begin().await?;
         let owner = owner(&mut tx, uid, &PreferenceScope::Session(session.clone())).await?;
-        let yes:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding t JOIN provider_session_binding s USING(owner_id,session_id) WHERE t.owner_id=? AND t.session_id=? AND t.run_id=? AND t.turn_ref=? AND s.account_id=? AND s.epoch=? AND s.capability_revision=?)")
+        let yes:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding t JOIN provider_session_binding s USING(owner_id,session_id) WHERE t.owner_id=? AND t.session_id=? AND t.run_id=? AND t.turn_ref=? AND s.account_id=? AND s.epoch=? AND t.capability_revision=?)")
             .bind(&owner).bind(session.as_str()).bind(run.as_str()).bind(turn).bind(&k.id).bind(int(k.epoch)?).bind(int(capability)?).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         Ok(yes == 1)
@@ -861,5 +911,35 @@ impl Instance {
         };
         tx.commit().await?;
         Ok(UsagePage { records, next })
+    }
+}
+
+#[cfg(all(windows,feature="credential-windows"))]
+impl Instance {
+    /// Trusted native host only; the supplied proof must originate from
+    /// independent F14 Authority, not a wire request or CLI report.
+    pub async fn record_windows_native_account(&self,id:&str,expected_epoch:u64,proof:[u8;32],now:u64)->Result<ProviderAccountKey>{
+        use ai_provider_gateway::claude::manual::native::catalog::windows::{principal::Principal,verify_product_store};
+        let p=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        let result=self.record_native_provider_account_for(NativeOwner::Windows(&p),id,ProviderKind::Claude,expected_epoch,proof,now).await?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        Ok(result)
+    }
+    pub async fn match_windows_native_account(&self,key:&ProviderAccountKey,proof:[u8;32])->Result<Option<ProviderAccountSummary>>{
+        use ai_provider_gateway::claude::manual::native::catalog::windows::{principal::Principal,verify_product_store};
+        let p=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        let row=self.match_native_provider_account_for(NativeOwner::Windows(&p),key,ProviderKind::Claude,proof).await?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        Ok(row)
+    }
+    pub async fn list_windows_native_accounts(&self,after:Option<&str>,limit:u32)->Result<ProviderAccountPage>{
+        use ai_provider_gateway::claude::manual::native::catalog::windows::{principal::Principal,verify_product_store};
+        let p=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        let page=self.list_current_provider_accounts_for(NativeOwner::Windows(&p),Some(ProviderKind::Claude),after,limit).await?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        Ok(page)
     }
 }

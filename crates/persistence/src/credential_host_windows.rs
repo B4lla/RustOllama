@@ -1,6 +1,6 @@
 //! Windows composition of the existing F01 instance lease and F18
 //! application-backup anchor. No numeric UID is fabricated from a SID.
-//! The existing Linux-only canonical owner table remains a hard gate.
+//! The SID binding is checked when present; no UID-bound store adoption.
 use crate::{Instance, Result, StoreError};
 use ai_provider_gateway::{
     claude::manual::native::catalog::windows::{principal::Principal,verify_product_store},
@@ -23,8 +23,8 @@ impl Instance {
         verify_product_store(&principal,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
         let owner=principal.owner().clone();
         let incompatible:i64=sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM local_owner) OR EXISTS(SELECT 1 FROM credential_authority WHERE owner_id<>?) OR EXISTS(SELECT 1 FROM credential_registry WHERE owner_id<>?)"
-        ).bind(owner.as_str()).bind(owner.as_str()).fetch_one(&self.pool).await?;
+            "SELECT EXISTS(SELECT 1 FROM local_owner) OR EXISTS(SELECT 1 FROM credential_authority WHERE owner_id<>?) OR EXISTS(SELECT 1 FROM credential_registry WHERE owner_id<>?) OR EXISTS(SELECT 1 FROM local_windows_owner WHERE owner_id<>?)"
+        ).bind(owner.as_str()).bind(owner.as_str()).bind(owner.as_str()).fetch_one(&self.pool).await?;
         if incompatible!=0{return Err(StoreError::OwnerBinding);}
         verify_product_store(&principal,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
         let instance=Arc::new(self);

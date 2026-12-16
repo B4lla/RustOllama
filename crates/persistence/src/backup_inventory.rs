@@ -1795,6 +1795,7 @@ const TABLES: &[TableSpec] = &[
             "observed_ms",
         ],
     },
+    TableSpec { since: 47, name: "local_windows_owner", columns: &["singleton", "owner_id"] },
 ];
 // Only objects with non-NULL SQL appear here. SQLite-owned autoindexes have
 // NULL SQL and are excluded; their semantics are not authenticated by this check.
@@ -2452,6 +2453,14 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (45, "trigger", "provider_compaction_no_update"),
     (45, "trigger", "provider_compaction_no_delete"),
     (45, "trigger", "provider_compaction_duplicate"),
+    (46, "trigger", "provider_turn_capability_birth"),
+    (47, "table", "local_windows_owner"),
+    (47, "trigger", "local_windows_owner_birth"),
+    (47, "trigger", "local_windows_owner_no_update"),
+    (47, "trigger", "local_windows_owner_no_delete"),
+    (47, "trigger", "local_owner_no_windows"),
+    (47, "trigger", "credential_registry_windows_owner"),
+    (47, "trigger", "credential_authority_windows_owner"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2499,16 +2508,18 @@ pub(crate) async fn verify_canonical_metadata(
         .iter()
         .filter(|t| t.since >= 15 && t.since <= version)
     {
+        let mut expected_columns=table.columns.to_vec();
+        if version>=46 && table.name=="provider_turn_binding"{expected_columns.push("capability_revision");}
         let cols: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_xinfo(?) ORDER BY cid LIMIT ?")
                 .bind(table.name)
-                .bind((table.columns.len() + 1) as i64)
+                .bind((expected_columns.len() + 1) as i64)
                 .fetch_all(&mut *conn)
                 .await?;
         if !cols
             .iter()
             .map(String::as_str)
-            .eq(table.columns.iter().copied())
+            .eq(expected_columns.iter().copied())
         {
             return Err(StoreError::Integrity);
         }
@@ -2564,6 +2575,7 @@ pub(crate) async fn verify_inventory(conn: &mut SqliteConnection, version: i64) 
         if version >= 13 && table.name == "maintenance_job" {
             expected_columns.push("cancel_reason");
         }
+        if version>=46 && table.name=="provider_turn_binding"{expected_columns.push("capability_revision");}
         // xinfo also reports generated/hidden columns; unknown columns fail closed.
         let cols: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_xinfo(?) ORDER BY cid LIMIT ?")

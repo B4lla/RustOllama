@@ -70,3 +70,41 @@ impl Instance {
         .transpose()
     }
 }
+
+#[cfg(all(windows,feature="credential-windows"))]
+impl Instance {
+    /// Immutable SID binding. The trusted local host must retain the
+    /// verified suspended broker and explicit confirmation. No UID alias.
+    pub async fn bind_windows_owner(&self,confirmed:bool)->Result<OwnerId>{
+        use ai_provider_gateway::claude::manual::native::catalog::windows::{principal::Principal,verify_product_store};
+        if !confirmed{return Err(StoreError::OwnerBinding);}
+        let p=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        let mut tx=self.pool.begin().await?;
+        let existing:Option<String>=sqlx::query_scalar("SELECT owner_id FROM local_windows_owner WHERE singleton=1").fetch_optional(&mut *tx).await?;
+        let incompatible:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner) OR EXISTS(SELECT 1 FROM credential_registry WHERE owner_id<>?) OR EXISTS(SELECT 1 FROM credential_authority WHERE owner_id<>?)")
+            .bind(p.owner().as_str()).bind(p.owner().as_str()).fetch_one(&mut *tx).await?;
+        if incompatible!=0{return Err(StoreError::OwnerBinding);}
+        match existing{
+            Some(id) if id==p.owner().as_str()=>{},
+            Some(_)=>return Err(StoreError::OwnerBinding),
+            None=>{
+                sqlx::query("INSERT INTO local_windows_owner(singleton,owner_id) VALUES(1,?)")
+                    .bind(p.owner().as_str()).execute(&mut *tx).await?;
+            }
+        }
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        tx.commit().await?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        Ok(p.owner().clone())
+    }
+    pub async fn windows_owner_id(&self)->Result<Option<OwnerId>>{
+        use ai_provider_gateway::claude::manual::native::catalog::windows::{principal::Principal,verify_product_store};
+        let p=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        let row:Option<String>=sqlx::query_scalar("SELECT owner_id FROM local_windows_owner WHERE singleton=1").fetch_optional(&self.pool).await?;
+        if row.as_deref().is_some_and(|id|id!=p.owner().as_str()){return Err(StoreError::OwnerBinding);}
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        Ok(row.map(|_|p.owner().clone()))
+    }
+}
