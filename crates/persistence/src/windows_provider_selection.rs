@@ -68,3 +68,29 @@ impl Instance{
         Ok(result)
     }
 }
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ProviderSelectionPage{
+    pub records:Vec<ProviderSelection>,
+    pub next:Option<SessionId>,
+}
+impl Instance{
+    /// Latest selection revision per session, including cleared and
+    /// historical states. One read transaction pins the page.
+    pub async fn windows_provider_selections(&self,after:Option<&SessionId>,limit:u32,now:u64)->Result<ProviderSelectionPage>{
+        if !(1..=16).contains(&limit){return Err(StoreError::InvalidCatalogPage);}
+        let local=Local::open(self).await?;
+        let mut tx=self.pool.begin().await?;
+        let ids:Vec<String>=sqlx::query_scalar("SELECT DISTINCT session_id FROM provider_selection_revision WHERE owner_id=?1 AND session_id>?2 ORDER BY session_id LIMIT ?3")
+            .bind(local.id()).bind(after.map_or("",SessionId::as_str)).bind(i64::from(limit)+1).fetch_all(&mut *tx).await?;
+        let more=ids.len()>limit as usize;
+        let mut records=Vec::new();
+        for id in ids.into_iter().take(limit as usize){
+            let id=SessionId::parse(&id).map_err(|_|StoreError::Integrity)?;
+            records.push(read(&mut tx,local.id(),&id,now).await?.ok_or(StoreError::Integrity)?);
+        }
+        let next=if more{Some(records.last().ok_or(StoreError::Integrity)?.session.clone())}else{None};
+        local.commit(tx).await?;
+        Ok(ProviderSelectionPage{records,next})
+    }
+}

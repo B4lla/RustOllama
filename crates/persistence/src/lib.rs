@@ -36,7 +36,7 @@ mod windows_catalog;
 #[cfg(all(windows, feature = "credential-windows"))]
 mod windows_provider_selection;
 #[cfg(all(windows, feature = "credential-windows"))]
-pub use windows_provider_selection::{ProviderSelection,SelectionState};
+pub use windows_provider_selection::{ProviderSelection,ProviderSelectionPage,SelectionState};
 mod cursors;
 mod delegation_admission;
 mod delegation_context;
@@ -249,7 +249,7 @@ pub use storage::{
     review_versioned_fixture_bundle, review_versioned_fixture_file, seal_reviewed_fixture_file,
     seal_versioned_fixture_file,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows,feature="credential-windows")))]
 pub use storage::{OfflineProviderSession, OfflineRequest, OfflineSnapshot, review_existing};
 pub use structured_history::{
     MAX_STRUCTURED_ARCHIVE_BYTES, StructuredArchive, StructuredArchiveKey,

@@ -446,3 +446,63 @@ impl WindowsProductCredentials{
         Ok(result)
     }
 }
+
+/// Reuse the product credential wire catalogue of #31/#32. This is a
+/// trusted in-process handler; a future Windows transport must authenticate
+/// the peer before invoking it. No provider runtime status is fabricated.
+impl WindowsProductCredentials{
+    pub async fn credential_catalogue(&mut self,request:ai_ipc::product_credentials::Request)->ai_ipc::product_credentials::Reply{
+        use ai_ipc::product_credentials as wire;
+        let unavailable=||wire::Reply{version:wire::VERSION,sequence:request.sequence,state:wire::State::Unavailable as i32,..Default::default()};
+        let Ok(op)=wire::validate_request(&request)else{return unavailable();};
+        let result=async{
+            self.check()?;
+            let state=if self.recovery_required(){wire::State::Recovery}else{wire::State::Suspended};
+            let mut reply=wire::Reply{version:wire::VERSION,sequence:request.sequence,state:state as i32,..Default::default()};
+            let account_key=||ProviderAccountKey{id:request.after_id.clone(),epoch:request.after_epoch};
+            let account=|a:ProviderAccountSummary|wire::Account{id:a.key.id,epoch:a.key.epoch,
+                provider:a.provider.as_str().into(),billing:match a.billing{
+                    ai_persistence::BillingKind::Subscription=>"subscription",ai_persistence::BillingKind::Api=>"api",ai_persistence::BillingKind::Local=>"local"
+                }.into(),bound_ms:a.bound_ms,revoked_ms:a.revoked_ms};
+            match op{
+                wire::Operation::Status=>{},
+                wire::Operation::Accounts=>{
+                    self.metadata_ready().await?;
+                    let after=(!request.after_id.is_empty()).then(account_key);
+                    let page=self.instance.windows_provider_accounts(after.as_ref(),wire::PAGE_LIMIT).await.map_err(Error::Store)?;
+                    reply.more=page.next.is_some();reply.accounts=page.records.into_iter().map(account).collect();
+                }
+                wire::Operation::CurrentAccounts=>{
+                    let after=(!request.after_id.is_empty()).then_some(request.after_id.as_str());
+                    let page=self.canonical_accounts(after,wire::PAGE_LIMIT).await?;
+                    reply.more=page.next.is_some();reply.accounts=page.records.into_iter().map(account).collect();
+                }
+                wire::Operation::Account=>{
+                    self.metadata_ready().await?;
+                    if let Some(row)=self.instance.windows_provider_account(&account_key()).await.map_err(Error::Store)?{reply.accounts.push(account(row));}
+                }
+                wire::Operation::ClaudeProfiles=>{
+                    if state!=wire::State::Suspended{return Err(Error::Denied);}
+                    let inventory=self.inventory().await?;
+                    if inventory.dispatch_held!=Some(false){return Err(Error::Denied);}
+                    let mut rows:Vec<_>=inventory.profiles.into_iter().filter(|p|p.account.as_str()>request.after_id.as_str()).collect();
+                    rows.sort_by(|a,b|a.account.cmp(&b.account));
+                    if rows.windows(2).any(|p|p[0].account==p[1].account){return Err(Error::Denied);}
+                    reply.more=rows.len()>wire::PAGE_LIMIT as usize;
+                    reply.claude_profiles=rows.into_iter().take(wire::PAGE_LIMIT as usize)
+                        .map(|r|wire::ClaudeProfile{profile_id:r.account,paths_available:r.paths_available,private_paths_ready:r.paths_available}).collect();
+                }
+                _=>return Err(Error::Denied),
+            }
+            self.check()?;
+            wire::validate_reply(&request,&reply).map_err(|_|Error::Denied)?;
+            Ok::<_,Error>(reply)
+        }.await;
+        result.unwrap_or_else(|_|unavailable())
+    }
+    pub async fn selection_page(&self,after:Option<&SessionId>,limit:u32)->Result<ai_persistence::ProviderSelectionPage,Error>{
+        self.metadata_ready().await?;
+        let now=SystemClock.now_ms().map_err(Error::Host)?;
+        self.instance.windows_provider_selections(after,limit,now).await.map_err(Error::Store)
+    }
+}

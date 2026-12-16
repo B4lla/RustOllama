@@ -2149,9 +2149,9 @@ mod seal_tests {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux",all(windows,feature="credential-windows")))]
 mod offline_review;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux",all(windows,feature="credential-windows")))]
 pub use offline_review::{
     OfflineProviderSession, OfflineRequest, OfflineSnapshot, review_existing,
 };

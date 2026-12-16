@@ -343,11 +343,16 @@ impl Instance {
         uid: u32,
         k: &ProviderAccountKey,
     ) -> Result<Option<ProviderAccountSummary>> {
+        self.provider_account_for(NativeOwner::Linux(uid),k).await
+    }
+    async fn provider_account_for(&self,access:NativeOwner<'_>,
+        k: &ProviderAccountKey,
+    )->Result<Option<ProviderAccountSummary>>{
         if !valid_key(k) {
             return Err(StoreError::ProviderTransition);
         }
         let mut tx = self.pool.begin().await?;
-        let owner = owner(&mut tx, uid, &PreferenceScope::Global).await?;
+        let owner = native_owner(&mut tx, access).await?;
         let row:Option<(String,String,i64,Option<i64>)>=sqlx::query_as("SELECT provider,billing_kind,bound_ms,revoked_ms FROM provider_account_epoch WHERE owner_id=? AND account_id=? AND epoch=?")
             .bind(&owner).bind(&k.id).bind(int(k.epoch)?).fetch_optional(&mut *tx).await?;
         let record = row
@@ -392,11 +397,17 @@ impl Instance {
         after: Option<&ProviderAccountKey>,
         limit: u32,
     ) -> Result<ProviderAccountPage> {
+        self.list_provider_accounts_for(NativeOwner::Linux(uid),after,limit).await
+    }
+    async fn list_provider_accounts_for(&self,access:NativeOwner<'_>,
+        after: Option<&ProviderAccountKey>,
+        limit: u32,
+    )->Result<ProviderAccountPage>{
         if !(1..=64).contains(&limit) || after.is_some_and(|k| !valid_key(k)) {
             return Err(StoreError::ProviderTransition);
         }
         let mut tx = self.pool.begin().await?;
-        let owner = owner(&mut tx, uid, &PreferenceScope::Global).await?;
+        let owner = native_owner(&mut tx, access).await?;
         let rows:Vec<(String,i64,String,String,i64,Option<i64>)>=sqlx::query_as("SELECT account_id,epoch,provider,billing_kind,bound_ms,revoked_ms FROM provider_account_epoch WHERE owner_id=?1 AND (account_id>?2 OR (account_id=?2 AND epoch>?3)) ORDER BY account_id,epoch LIMIT ?4")
             .bind(&owner).bind(after.map_or("",|k|k.id.as_str())).bind(int(after.map_or(0,|k|k.epoch))?).bind(i64::from(limit)+1).fetch_all(&mut *tx).await?;
         let mut records = Vec::new();
@@ -941,5 +952,25 @@ impl Instance {
         let page=self.list_current_provider_accounts_for(NativeOwner::Windows(&p),Some(ProviderKind::Claude),after,limit).await?;
         verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
         Ok(page)
+    }
+}
+
+#[cfg(all(windows,feature="credential-windows"))]
+impl Instance {
+    pub async fn windows_provider_account(&self,key:&ProviderAccountKey)->Result<Option<ProviderAccountSummary>>{
+        use ai_provider_gateway::claude::manual::native::catalog::windows::{principal::Principal,verify_product_store};
+        let p=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        let result=self.provider_account_for(NativeOwner::Windows(&p),key).await?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        Ok(result)
+    }
+    pub async fn windows_provider_accounts(&self,after:Option<&ProviderAccountKey>,limit:u32)->Result<ProviderAccountPage>{
+        use ai_provider_gateway::claude::manual::native::catalog::windows::{principal::Principal,verify_product_store};
+        let p=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        let result=self.list_provider_accounts_for(NativeOwner::Windows(&p),after,limit).await?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        Ok(result)
     }
 }

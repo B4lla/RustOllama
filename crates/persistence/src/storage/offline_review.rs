@@ -1,7 +1,7 @@
-//! Explicit offline review of a trusted private Linux instance.
+//! Explicit offline review of a trusted private instance.
 //! No IPC, migrations or logical writes. SQLite may manage WAL/SHM sidecars.
 use super::{
-    DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_version, validate_db_files,
+    DATABASE, SCHEMA, connect, lease_with_create, schema_version, validate_db_files,
     verify_schema,
 };
 use crate::{
@@ -12,6 +12,8 @@ use crate::{
 };
 use ai_domain::{ConversationId, SessionId, WorkspaceId};
 use std::path::Path;
+#[cfg(target_os="linux")]
+use super::local_uid;
 #[derive(Clone)]
 pub enum OfflineRequest {
     Chat { chat: ConversationId, after: u64 },
@@ -53,9 +55,12 @@ pub enum OfflineSnapshot {
         more_sessions: bool,
         observed_ms: u64,
     },
+    #[cfg(all(windows,feature="credential-windows"))]
+    WindowsProviders{accounts:ProviderAccountPage,selections:crate::ProviderSelectionPage,observed_ms:u64},
 }
 /// Kernel UID, existing exclusive cooperative lease, no caller-supplied UID
 /// or writable Instance returned. This is not app authentication.
+#[cfg(target_os="linux")]
 pub async fn review_existing(dir: &Path, request: OfflineRequest) -> Result<OfflineSnapshot> {
     if !dir.is_absolute() {
         return Err(StoreError::UnsafePath);
@@ -122,7 +127,36 @@ pub async fn review_existing(dir: &Path, request: OfflineRequest) -> Result<Offl
     db.close().await;
     result
 }
-#[cfg(test)]
+/// Read-only Windows metadata path; exclusive existing product lease.
+#[cfg(all(windows,feature="credential-windows"))]
+pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSnapshot>{
+    use ai_provider_gateway::claude::manual::native::catalog::windows::{foreground,principal::Principal,verify_product_store};
+    if !matches!(request,OfflineRequest::Providers)||!dir.is_absolute(){return Err(StoreError::UnsafePath);}
+    foreground::check_product_store(dir).map_err(|_|StoreError::UnsafePath)?;
+    let dir=std::fs::canonicalize(dir)?;
+    let principal=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
+    verify_product_store(&principal,&dir).map_err(|_|StoreError::UnsafePath)?;
+    let lease=lease_with_create(&dir,false)?;
+    if !validate_db_files(&dir)?{return Err(StoreError::MissingDatabase);}
+    verify_product_store(&principal,&dir).map_err(|_|StoreError::UnsafePath)?;
+    let pool=connect(&dir.join(DATABASE),true).await?;
+    let db=Instance{pool,_lease:lease,directory:dir.clone()};
+    let result=async{
+        let version=schema_version(&db.pool).await?;
+        if version!=SCHEMA{return Err(StoreError::UnsupportedSchema(version));}
+        verify_schema(&db.pool).await?;
+        if db.windows_owner_id().await?.as_ref()!=Some(principal.owner()){return Err(StoreError::OwnerBinding);}
+        let observed_ms=u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_|StoreError::Integrity)?.as_millis()).map_err(|_|StoreError::IntegerRange)?;
+        let accounts=db.list_windows_native_accounts(None,16).await?;
+        let selections=db.windows_provider_selections(None,16,observed_ms).await?;
+        verify_product_store(&principal,&dir).map_err(|_|StoreError::UnsafePath)?;
+        Ok(OfflineSnapshot::WindowsProviders{accounts,selections,observed_ms})
+    }.await;
+    db.close().await;
+    result
+}
+#[cfg(all(test,target_os="linux"))]
 mod tests {
     use super::*;
     use crate::{MessageRole, Setting, Theme};
