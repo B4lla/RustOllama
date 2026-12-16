@@ -18,7 +18,7 @@ fn drive_letter(path:&Path)->Result<u8,Error>{
         _=>Err(Error::Path),
     }
 }
-fn volume_identity(root:&Path)->Result<(u8,u32),Error>{
+pub(super) fn volume_identity(root:&Path)->Result<(u8,u32),Error>{
     canonical(root,false)?;
     let letter=drive_letter(root)?;
     let plain=format!("{}:\\",char::from(letter));
@@ -59,7 +59,7 @@ impl VolumeBarrier{
     }
 }
 
-fn prompt_exact(message:&str,expected:&str)->Result<(),Error>{
+pub(super) fn prompt_exact(message:&str,expected:&str)->Result<(),Error>{
     println!("{message}: {expected}");
     io::stdout().flush().map_err(|_|Error::Io)?;
     let mut line=String::new();
@@ -155,7 +155,7 @@ pub fn resume_provisioning(root: &Path) -> Result<(),Error> {
     Ok(())
 }
 
-fn profile_directory_name(account:&AccountId,nonce:[u8;32])->Result<String,Error>{
+fn profile_directory_name(account:&crate::AccountId,nonce:[u8;32])->Result<String,Error>{
     if nonce==[0;32]{return Err(Error::Uncertain);}
     let mut digest=Sha256::new();
     digest.update(b"rustollama-claude-windows-profile-v2\0");

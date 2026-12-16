@@ -61,3 +61,6 @@ pub fn review_fixed_recovery(root: &std::path::Path) -> Result<super::ExternalRe
 
 #[cfg(feature = "claude-windows-installation-lab")]
 pub mod installation;
+
+#[cfg(feature = "claude-windows-tracked-external-lab")]
+pub mod foreground;
