@@ -104,3 +104,10 @@ impl Config{
         Ok(result)
     }
 }
+
+impl Config{
+    pub(crate) fn installed_daemon(&self)->Result<ai_provider_gateway::claude::manual::native::catalog::windows::desktop::InstalledDaemon,crate::catalog_capture::Failure>{
+        ai_provider_gateway::claude::manual::native::catalog::windows::desktop::InstalledDaemon::open(&self.daemon,self.digest)
+            .map_err(|_|crate::catalog_capture::Failure::UnsafeFile)
+    }
+}

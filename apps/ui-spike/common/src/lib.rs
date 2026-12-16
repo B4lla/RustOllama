@@ -18,6 +18,8 @@ mod model_inventory;
 mod service_review;
 #[cfg(all(windows,feature="windows-product-ipc"))]
 pub mod windows_provider_catalogue;
+#[cfg(all(windows,feature="windows-product-ipc"))]
+mod windows_native_auth;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 mod provider_auth_view;
 #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
@@ -1294,7 +1296,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--offline-db <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux/Windows offline-db feature; Windows Providers only)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]] [--provider-auth-dir <absolute-instance-directory> | --product-credentials-dir <absolute-instance-directory>] (Linux diagnostic-ipc; incompatible with offline-db) [--windows-product-catalogue <instance> <installed-daemon> <trusted-sha256> <installation-id> --confirm-independent-backup-boundary-v1] (Windows windows-product-ipc; incompatible with offline-db)"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--offline-db <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux/Windows offline-db feature; Windows Providers only)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]] [--provider-auth-dir <absolute-instance-directory> | --product-credentials-dir <absolute-instance-directory>] (Linux diagnostic-ipc; incompatible with offline-db) [--windows-claude-auth <absolute-claude.exe>] [--windows-product-catalogue <instance> <installed-daemon> <trusted-sha256> <installation-id> --confirm-independent-backup-boundary-v1] (Windows windows-product-ipc; incompatible with offline-db)"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1320,6 +1322,10 @@ pub fn model_from_args() -> io::Result<Model> {
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(windows,feature="windows-product-ipc"))]
     let (args, windows_catalogue)=windows_provider_catalogue::split_args(args)?;
+    #[cfg(all(windows,feature="windows-product-ipc"))]
+    let (args, windows_auth)=windows_native_auth::split_args(args)?;
+    #[cfg(all(windows,feature="windows-product-ipc"))]
+    if windows_auth.is_some()&&windows_catalogue.is_none(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"Windows native auth requires an installed product catalogue launcher"));}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args, product_credentials_dir) = product_credentials_view::split_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
@@ -1366,7 +1372,10 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     if let Some(dir)=product_credentials_dir{model.service_review.configure_credentials(dir);}
     #[cfg(all(windows,feature="windows-product-ipc"))]
-    if let Some(config)=windows_catalogue{model.service_review.configure_windows_catalogue(config);}
+    if let Some(config)=windows_catalogue{
+        if let Some(exe)=windows_auth{model.service_review.configure_windows_auth(config.clone(),exe);}
+        model.service_review.configure_windows_catalogue(config);
+    }
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     if let Some(config)=browser_review{model.service_review.configure_browser(config);}
     #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]

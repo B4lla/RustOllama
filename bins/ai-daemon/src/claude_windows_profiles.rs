@@ -151,6 +151,9 @@ pub(super) async fn run(args:&[OsString])->Result<Option<u8>,Box<dyn std::error:
         }
         Operation::Run{account,exe,workspace,mode,token,report_exit}=>{
             if !local_console(){return Err(error("local interactive console required").into());}
+            foreground::check_product_store(&root).map_err(error)?;
+            let _instance=Instance::lock_existing_offline(&root)?;
+            foreground::check_product_store(&root).map_err(error)?;
             let catalog=LocalCatalog::inspect(&root,&exe).map_err(error)?;
             let review=catalog.preview_scoped(account,workspace.as_deref(),mode).map_err(error)?;
             if token!=review.token(){return Err(error("review changed; preview again").into());}
@@ -169,6 +172,9 @@ pub(super) async fn run(args:&[OsString])->Result<Option<u8>,Box<dyn std::error:
             println!("external_fence=true process_tree_release=unverified review_token={}",review.token);0
         }
         Operation::FenceRecover(token)=>{
+            foreground::check_product_store(&root).map_err(error)?;
+            let _instance=Instance::lock_existing_offline(&root)?;
+            foreground::check_product_store(&root).map_err(error)?;
             foreground::recover_after_restart(&root,&token).map_err(error)?;
             println!("fixed_fence_recovered=true state=idle");0
         }

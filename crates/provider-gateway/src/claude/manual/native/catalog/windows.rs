@@ -93,3 +93,6 @@ mod secure_pipe;
 mod pipe_peer;
 #[cfg(feature="windows-product-ipc")]
 pub mod product_pipe;
+
+#[cfg(feature="claude-windows-tracked-external-lab")]
+pub mod controller;

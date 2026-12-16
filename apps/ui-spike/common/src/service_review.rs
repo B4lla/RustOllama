@@ -214,7 +214,7 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ProviderPrevious,ProviderNext,AuthPropose(u8),AuthWithdraw(u8),CredentialsNextPage,CredentialsInspect}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ProviderPrevious,ProviderNext,AuthPropose(u8),AuthWithdraw(u8),CredentialsNextPage,CredentialsInspect,NativeAuth(u8)}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -228,6 +228,8 @@ pub(crate) struct View{
     credentials:Option<PathBuf>,
     #[cfg(all(windows,feature="windows-product-ipc"))]
     windows_catalogue:Option<crate::windows_provider_catalogue::Config>,
+    #[cfg(all(windows,feature="windows-product-ipc"))]
+    native_auth:Option<crate::windows_native_auth::View>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,provider_selected:Option<usize>,
 }
@@ -246,6 +248,20 @@ impl View{
     pub(crate) fn configure_credentials(&mut self,dir:PathBuf){self.credentials=Some(dir);}
     #[cfg(all(windows,feature="windows-product-ipc"))]
     pub(crate) fn configure_windows_catalogue(&mut self,config:crate::windows_provider_catalogue::Config){self.windows_catalogue=Some(config);}
+    #[cfg(all(windows,feature="windows-product-ipc"))]
+    pub(crate) fn configure_windows_auth(&mut self,config:crate::windows_provider_catalogue::Config,exe:PathBuf){self.native_auth=Some(crate::windows_native_auth::View::new(config,exe));}
+    fn native_blocks_catalogue(&self,p:Panel)->bool{
+        #[cfg(all(windows,feature="windows-product-ipc"))]
+        {p==Panel::Providers&&self.native_auth.as_ref().is_some_and(|v|v.blocks_catalogue())}
+        #[cfg(not(all(windows,feature="windows-product-ipc")))]
+        {let _=p;false}
+    }
+    fn native_enabled(&self,p:Panel,step:u8)->bool{
+        #[cfg(all(windows,feature="windows-product-ipc"))]
+        {p==Panel::Providers&&self.pending.is_none()&&self.native_auth.as_ref().is_some_and(|v|v.enabled(step))}
+        #[cfg(not(all(windows,feature="windows-product-ipc")))]
+        {let _=(p,step);false}
+    }
     fn credentials_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         {p==Panel::Providers&&self.credentials.is_some()}
@@ -312,6 +328,8 @@ impl View{
     fn advance(&mut self)->bool{if let Some(n)=self.revision.checked_add(1){self.revision=n;true}else{false}}
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
         if from==to||!self.visible(from){return;}
+        #[cfg(all(windows,feature="windows-product-ipc"))]
+        if from==Panel::Providers{if let Some(v)=&mut self.native_auth{v.leave();}}
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
         self.result=None;self.provider_selected=None;let _=self.advance();
     }
@@ -327,12 +345,13 @@ impl View{
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
         match c{
-            Command::Read=>self.pending.is_none(),
+            Command::Read=>self.pending.is_none()&&!self.native_blocks_catalogue(p),
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
             Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m))) if self.installed(&m.connector)!=Some(m)),
-            Command::CredentialsNextPage=>self.credentials_next(p),
-            Command::CredentialsInspect=>self.credentials_inspect(p),
+            Command::CredentialsNextPage=>!self.native_blocks_catalogue(p)&&self.credentials_next(p),
+            Command::CredentialsInspect=>!self.native_blocks_catalogue(p)&&self.credentials_inspect(p),
+            Command::NativeAuth(step)=>self.native_enabled(p,step),
             Command::AuthPropose(step)=>self.auth_command(p,step,false),
             Command::AuthWithdraw(step)=>self.auth_command(p,step,true),
             Command::ProviderPrevious=>p==Panel::Providers&&self.pending.is_none()&&self.provider_selected.is_some_and(|i|i>0&&i<self.provider_count()),
@@ -362,6 +381,10 @@ impl View{
         if self.credentials_panel(p){
             controls.push(("credential-next-page",Text::Next,Command::CredentialsNextPage,false));
             controls.push(("credential-exact-account",Text::CredentialsInspect,Command::CredentialsInspect,false));
+        }
+        #[cfg(all(windows,feature="windows-product-ipc"))]
+        if p==Panel::Providers&&self.native_auth.is_some(){
+            controls.extend(crate::windows_native_auth::CONTROLS.into_iter().map(|(id,label,step)|(id,label,Command::NativeAuth(step),false)));
         }
         if p==Panel::Providers&&self.provider_count()>0{
             controls.extend([
@@ -517,6 +540,12 @@ impl View{
             Command::Read=>self.read(p),Command::Poll=>self.poll(p),
             Command::CredentialsNextPage=>self.credentials_page(),
             Command::CredentialsInspect=>self.credentials_exact(p),
+            Command::NativeAuth(step)=>{
+                #[cfg(all(windows,feature="windows-product-ipc"))]
+                {if self.native_auth.as_mut().is_some_and(|v|v.apply(step).is_ok()){None}else{Some(Notice::Failed)}}
+                #[cfg(not(all(windows,feature="windows-product-ipc")))]
+                {let _=step;Some(Notice::Failed)}
+            },
             Command::AuthPropose(step)=>self.auth_action(step,false),Command::AuthWithdraw(step)=>self.auth_action(step,true),
             Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.provider_selected=None;None},
             Command::ProviderPrevious=>{self.provider_selected=self.provider_selected.and_then(|i|i.checked_sub(1));None},
@@ -558,6 +587,8 @@ impl View{
             rows.push(tr(l,"Local metadata only; zero effective tools, no endpoints, execution, connection or persistence.",
                 "Solo metadatos locales; cero herramientas efectivas, sin endpoints, ejecución, conexión ni persistencia.").into());
         }
+        #[cfg(all(windows,feature="windows-product-ipc"))]
+        if p==Panel::Providers{if let Some(v)=&self.native_auth{rows.extend(v.lines(l));}}
         if self.auth_panel(p){rows.push(tr(l,"Cancelling a local read does not withdraw a submitted intent. Refresh status to withdraw explicitly.","Cancelar una lectura local no retira una solicitud enviada. Actualiza el estado para retirarla explícitamente.").into());}
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
