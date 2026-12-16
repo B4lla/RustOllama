@@ -67,3 +67,14 @@ pub mod foreground;
 
 #[cfg(feature = "claude-windows-tracked-external-lab")]
 pub mod desktop;
+
+/// Verify the complete product/native store for the exact retained live SID.
+/// F01 owns its writer lease independently; this is only an ACL gate.
+#[cfg(feature = "claude-windows-acl-lab")]
+pub fn verify_product_store(principal: &principal::Principal, root: &std::path::Path) -> Result<(), Error> {
+    let checked = canonical(root, false)?;
+    if checked != root { return Err(Error::Path); }
+    principal.recheck()?;
+    acl::check_store(principal, &checked)?;
+    principal.recheck()
+}

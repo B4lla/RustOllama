@@ -11,6 +11,7 @@ tool-scope = ["dep:ai-tool-broker"]
 credential-mcp-oauth = ["tool-scope", "ai-tool-broker/mcp-broker-custody"]
 credential-host = ["dep:ai-provider-gateway"]
 credential-linux = ["credential-host", "ai-provider-gateway/linux-credential-store"]
+credential-windows = ["credential-host", "ai-provider-gateway/windows-credential-store", "ai-provider-gateway/claude-windows-acl-lab"]
 f24-experiments = ["dep:ai-performance"]
 
 [dependencies]
@@ -30,6 +31,9 @@ zeroize.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 ai-provider-gateway = { path = "../provider-gateway", optional = true }
 tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(windows)'.dependencies]
+ai-provider-gateway = { path = "../provider-gateway", optional = true }
 
 [dev-dependencies]
 tokio.workspace = true

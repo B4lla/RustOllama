@@ -73,3 +73,6 @@ pub mod connector_dispatch_backend;
 
 #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
 pub mod claude_windows_desktop;
+
+#[cfg(all(windows, feature = "windows-product-credentials"))]
+pub mod windows_product_credentials;

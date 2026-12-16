@@ -443,8 +443,7 @@ pub fn prepare_recovery(root:&Path)->Result<super::desktop::RecoveryRequest,Erro
 pub fn check_product_store(root:&Path)->Result<(),Error>{
     let principal=Principal::current()?;
     let root=canonical(root,false)?;
-    acl::check_store(&principal,&root)?;
-    principal.recheck()
+    super::verify_product_store(&principal,&root)
 }
 /// First-time normal-user provisioning. Exclusive new directory only.
 pub fn create_store(parent:&Path,name:&str)->Result<PathBuf,Error>{
@@ -463,4 +462,59 @@ pub fn create_store(parent:&Path,name:&str)->Result<PathBuf,Error>{
     acl::check_store(&principal,&root)?;
     principal.recheck()?;
     Ok(root)
+}
+
+/// F01 registration preflight. Keeps the same native journal, verified
+/// executable, SID and existing Authority pin; never exposes a dispatcher.
+pub struct NativeAccountReview<A: crate::claude::manual::authorization::Authority> {
+    selection: catalog::Selection<A>,
+    principal: Principal,
+    root: PathBuf,
+    installation: Installation,
+    idle_stamp: [u8;32],
+}
+impl<A: crate::claude::manual::authorization::Authority> NativeAccountReview<A> {
+    /// This is identity evidence for a future canonical write, not a grant.
+    /// No diagnostic/CLI report is sufficient to construct the review.
+    pub fn revalidate(&mut self, clock: impl FnMut() -> Result<u64, Error>) -> Result<[u8;32], Error> {
+        self.principal.recheck()?;
+        acl::check_native_store(&self.principal,&self.root)?;
+        self.installation.recheck()?;
+        self.selection.revalidate(clock)?;
+        if fixed_fence::idle_stamp(&self.root)? != Some(self.idle_stamp) {
+            return Err(Error::Uncertain);
+        }
+        let proof=self.selection.observation_pin().native_account_proof()?;
+        acl::check_native_store(&self.principal,&self.root)?;
+        self.principal.recheck()?;
+        Ok(proof)
+    }
+}
+/// Reuse canonical native account observation/selection validation, not
+/// the redacted status projection. Source must be independently trusted.
+pub fn review_native_account<A: crate::claude::manual::authorization::Authority>(
+    root:&Path, key:&AccountKey, scope:&crate::Scope, authority:A,
+    mut clock:impl FnMut()->Result<u64,Error>,
+)->Result<NativeAccountReview<A>,Error>{
+    let (root,principal,journal)=journal(root)?;
+    if &key.owner!=principal.owner() || scope.owner!=key.owner || key.provider.as_str()!="claude" {
+        return Err(Error::Identity);
+    }
+    let idle_stamp=fixed_fence::idle_stamp(&root)?.ok_or(Error::Missing)?;
+    let mut c=Catalog::open(journal,principal.owner().clone())?;
+    c.profiles.require_windows_private(principal.owner().clone());
+    let retired=c.retired_homes.clone();
+    let selection=c.select(key,scope,authority,&mut clock)?;
+    let pin=selection.observation_pin();
+    let target=&pin.verified().target;
+    let exe=canonical(target.executable(),true)?;
+    let workspace=canonical(target.workspace(),false)?;
+    if within(&exe,&root)||overlap(&workspace,&root)||
+        retired.iter().any(|home|within(&exe,home)||overlap(&workspace,home)){
+        return Err(Error::Path);
+    }
+    let installation=Installation::verify(&exe)?;
+    let mut result=NativeAccountReview{selection,principal,root,installation,idle_stamp};
+    result.revalidate(&mut clock)?;
+    Ok(result)
 }

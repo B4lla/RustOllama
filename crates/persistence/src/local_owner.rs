@@ -15,6 +15,13 @@ impl Instance {
     /// This is not a grant to any arbitrary caller of a future IPC operation.
     pub async fn bind_local_owner(&self, uid: u32, owner: &OwnerId) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        // Never attach a Linux binding to an already initialized,
+        // previously unbound OS credential authority. In particular a
+        // Windows SID-owned F18 database must not be adopted via a UID.
+        let incompatible: i64 = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM local_owner) AND (EXISTS(SELECT 1 FROM credential_authority) OR EXISTS(SELECT 1 FROM credential_registry))"
+        ).fetch_one(&mut *tx).await?;
+        if incompatible != 0 { return Err(StoreError::OwnerBinding); }
         sqlx::query(include_str!("../queries/bind_local_owner.sql"))
             .bind(i64::from(uid))
             .bind(owner.as_str())

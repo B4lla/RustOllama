@@ -29,6 +29,8 @@ mod context_toolset;
 mod credential_broker;
 #[cfg(all(target_os = "linux", feature = "credential-host"))]
 mod credential_host;
+#[cfg(all(windows, feature = "credential-windows"))]
+mod credential_host_windows;
 mod cursors;
 mod delegation_admission;
 mod delegation_context;
