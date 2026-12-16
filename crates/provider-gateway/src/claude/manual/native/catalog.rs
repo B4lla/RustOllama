@@ -27,6 +27,8 @@ use std::{
 const NAME: &str = "claude-profiles-v1.json";
 const STAGING: &str = "claude-profiles-v1.pending";
 const EXTERNAL: &str = "claude-external-run-v1.pending";
+#[cfg(windows)]
+mod fixed_fence;
 const MAX_BYTES: usize = 1024 * 1024;
 // Defensive metadata bound, not a product quota. No implicit eviction.
 const MAX_RETIRED: usize = 256;
@@ -207,12 +209,17 @@ fn read_catalog(root: &Path) -> Result<Option<Vec<u8>>, Error> {
 fn fingerprint(raw: &[u8]) -> [u8; 32] {
     Sha256::digest(raw).into()
 }
+/// All catalogue consumers share the native journal reservation. On Windows,
+/// also respect the fixed external-session record used by the #24 controller.
 fn available(journal: &Journal) -> Result<(), Error> {
     match journal.pending() {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(Error::Busy),
-        Err(_) => Err(Error::Uncertain),
+        Ok(false) => {},
+        Ok(true) => return Err(Error::Busy),
+        Err(_) => return Err(Error::Uncertain),
     }
+    #[cfg(windows)]
+    fixed_fence::check_idle(journal.root())?;
+    Ok(())
 }
 fn decode_catalog(root: &Path, owner: &OwnerId, raw: Option<&[u8]>) -> Result<Decoded, Error> {
     let mut profiles = Profiles::new();
@@ -334,6 +341,8 @@ impl StagingRecovery {
         if review_discard(&self.journal, &self.owner)? != self.review {
             return Err(Error::Uncertain);
         }
+        #[cfg(windows)]
+        fixed_fence::check_idle(root)?;
         fs::remove_file(root.join(STAGING)).map_err(|_| Error::Uncertain)?;
         self.journal.sync_parent().map_err(|_| Error::Uncertain)?;
         self.journal.check_root().map_err(|_| Error::Uncertain)?;
@@ -749,6 +758,8 @@ impl Catalog {
                 return Err(Error::Uncertain);
             }
             self.journal.check_root().map_err(|_| Error::Uncertain)?;
+            #[cfg(windows)]
+            fixed_fence::check_idle(root)?;
             fs::rename(&staged, &path).map_err(|_| Error::Io)?;
             self.journal.sync_parent().map_err(|_| Error::Uncertain)?;
             self.journal.check_root().map_err(|_| Error::Uncertain)?;
@@ -885,6 +896,8 @@ impl<A: Authority> Selection<A> {
         session: ai_domain::SessionId,
         epoch: EpochId,
     ) -> Result<(), Error> {
+        #[cfg(windows)]
+        fixed_fence::check_idle(self.journal.root())?;
         let account = self.account().clone();
         let scope = self.scope().clone();
         self.journal
@@ -936,6 +949,11 @@ impl<A: Authority> Selection<A> {
         observer: Box<dyn config_review::Observer>,
         epoch: EpochId,
     ) -> Result<NativeDispatcher<P, A>, dispatch::Error> {
+        #[cfg(windows)]
+        fixed_fence::check_idle(self.journal.root()).map_err(|error| match error {
+            Error::Busy => dispatch::Error::Busy,
+            _ => dispatch::Error::Evidence,
+        })?;
         let now = platform.now_ms();
         if now < self.now {
             return Err(dispatch::Error::Account(authorization::Error::Clock));
