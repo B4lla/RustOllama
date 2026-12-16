@@ -1074,6 +1074,34 @@ fn pipeline_initial_incremental_noop_and_restart() {
     ));
     assert_eq!((report.transferred_blobs, report.transferred_bytes), (1, 3));
     assert_eq!(m.head(), Some(first.revision()));
+    // A different node incarnation may hold the exact same logical revision.
+    // Its journal must not satisfy this mirror's no-op or recovery checks.
+    let other_storage = dir();
+    let other_control = dir();
+    let other_node = Node { id: node.id, epoch: [8; 32] };
+    let mut other_m = ok(Mirror::new(scope(), other_node.clone(), 0));
+    let mut other_store = ok(Store::open(other_storage.path(), scope(), other_node.clone(), 64, true));
+    let mut other_journal = ok(Journal::open(other_control.path(), scope(), other_node));
+    ok(pipeline::publish_capture(
+        &mut other_m, &mut other_store, &mut other_journal, &first,
+        staging.path(), 1, 100, [26; 32], true,
+    ));
+    let unchanged = ok(source.capture(Some(first.revision()), [27; 32], true));
+    assert!(matches!(
+        pipeline::publish_capture(
+            &mut m, &mut store, &mut other_journal, &unchanged,
+            staging.path(), 1, 100, [28; 32], true,
+        ),
+        Err(pipeline::PipelineError::Journal(ai_workspace::sync::journal::JournalError::Protocol(Error::Scope)))
+    ));
+    let mut fresh = ok(Mirror::new(scope(), node.clone(), 0));
+    assert!(matches!(
+        pipeline::recover(&mut fresh, &store, &other_journal, 1, first.revision().hash(), true),
+        Err(pipeline::PipelineError::Journal(ai_workspace::sync::journal::JournalError::Protocol(Error::Scope)))
+    ));
+    assert!(fresh.head().is_none());
+    assert_eq!(m.head(), Some(first.revision()));
+    assert!(m.uncertain_stage().is_none());
     ok(fs::write(local.path().join("a"), b"new"));
     let second = ok(source.capture(Some(first.revision()), [22; 32], true));
     let report = ok(pipeline::publish_capture(

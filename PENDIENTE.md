@@ -6,6 +6,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0
 
 ## Desarrollo
 
+- [x] R6.1/R6.2a: inventario de #14 contra #30, recuperación de cuatro ADR/evidencias históricas y enlace del binding exacto de Journal/Store al pipeline existente. Regresión escrita, no ejecutada. [Reconciliación global](docs/integration/reconciliacion-global.md).
+- [ ] R6.2b–R6.8: revisar divergencias de snapshots, runner, resultados, autoridad F01/F18 y conectar scheduler/CAS, RPC/mTLS y UI; validación física diferida. No equivale al cierre de F19.
+
 - [x] PR-04: API de escritor live con muestra guardada y suelo combinado transaccional, sellado ante fallo y uso del suelo compartido para claim/finish/expiración de checks; integración de productores y scheduler externo todavía pendiente.
 - [x] **PR-04, desarrollo:** gate de recuperación y admisión para el daemon, IPC de diagnóstico, supervisor y ejecución manual. Conserva la selección y claim atómicos de PR-02. Ver [ADR](docs/adr/054-maintenance-clock-guard.md).
 - [x] F07 incremento local: agrupar configuración del runtime y límites; invalidar paginación ante cambios de recibo/capacidad sin nueva revisión. Ver `d0b4f7c`, `7197e02` y evidencia F07.

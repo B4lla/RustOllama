@@ -112,6 +112,8 @@ pub fn publish_ticket(
     }
     coordinator.advance(now)?;
     mirror.advance(now)?;
+    journal.check_binding(mirror)?;
+    store.check_binding(mirror)?;
     let base = mirror.head().cloned();
     let capture = coordinator.capture(
         ticket,
@@ -235,6 +237,8 @@ fn publish_revision<'a>(
     if mirror.revoked || mirror.pending.is_some() {
         return Err(Error::State.into());
     }
+    journal.check_binding(mirror)?;
+    store.check_binding(mirror)?;
     let prior = mirror.head().map(Revision::hash);
     let observed = journal.read()?.map(|o| o.revision().hash());
     if observed != prior {
@@ -336,6 +340,8 @@ pub fn reconcile(
     if mirror.uncertain_stage() != Some(stage) {
         return Err(Error::Stale.into());
     }
+    journal.check_binding(mirror)?;
+    store.check_binding(mirror)?;
     let pending = mirror.pending.as_ref().ok_or(Error::State)?;
     let observed = journal.read()?;
     let head = observed.as_ref().map(|o| o.revision().hash());
@@ -381,6 +387,8 @@ pub fn recover(
     if !authority_reconciled {
         return Err(Error::Evidence.into());
     }
+    journal.check_binding(mirror)?;
+    store.check_binding(mirror)?;
     let observed = journal.read()?.ok_or(Error::State)?;
     if observed.revision().hash() != expected {
         return Err(Error::Stale.into());

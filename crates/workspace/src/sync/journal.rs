@@ -188,6 +188,14 @@ impl Journal {
         journal.read()?;
         Ok(journal)
     }
+    /// Verify the authority binding before reading or publishing a head.
+    pub(super) fn check_binding(&self, mirror: &Mirror) -> Result<()> {
+        if self.scope != mirror.scope || self.node != mirror.node {
+            return Err(Error::Scope.into());
+        }
+        Ok(())
+    }
+
     fn path(&self) -> PathBuf {
         self.root.join("head.record")
     }
@@ -230,6 +238,7 @@ impl Journal {
             return Err(JournalError::Unsupported);
         }
         mirror.advance(now)?;
+        self.check_binding(mirror)?;
         if self.scope != stage.scope || self.node != stage.node {
             return Err(Error::Scope.into());
         }
@@ -306,9 +315,7 @@ impl Journal {
         {
             return Err(Error::State.into());
         }
-        if mirror.scope != self.scope || mirror.node != self.node {
-            return Err(Error::Scope.into());
-        }
+        self.check_binding(mirror)?;
         let observed = self.read()?.ok_or(Error::State)?;
         if observed.revision.hash() != expected {
             return Err(Error::Stale.into());

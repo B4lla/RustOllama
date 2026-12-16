@@ -186,6 +186,14 @@ impl Store {
         Ok(store)
     }
 
+    /// Check the exact scope and node incarnation before staging any I/O.
+    pub(super) fn check_binding(&self, mirror: &Mirror) -> Result<()> {
+        if self.scope != mirror.scope || self.node != mirror.node {
+            return Err(Error::Scope.into());
+        }
+        Ok(())
+    }
+
     /// Count all committed objects, including retained historical data.
     /// Unknown names, links and oversize objects stop the adapter.
     pub fn usage(&self) -> Result<(usize, u64)> {
@@ -314,9 +322,7 @@ impl Store {
         revision: Hash,
     ) -> Result<Source<'a>> {
         mirror.advance(now)?;
-        if self.scope != mirror.scope || self.node != mirror.node {
-            return Err(Error::Scope.into());
-        }
+        self.check_binding(mirror)?;
         let head = mirror.head().ok_or(Error::State)?;
         if head.hash() != revision {
             return Err(Error::Stale.into());
