@@ -31,3 +31,30 @@ pub fn inspect_private_profiles(root: &std::path::Path) -> Result<Vec<super::Pro
     catalog.ready()?;
     Ok(rows)
 }
+
+#[cfg(feature = "claude-windows-maintenance-lab")]
+pub mod maintenance;
+
+/// Review a retained native fixed record without opening an idle catalogue.
+/// The result is a correlation token, not authority to clear the fence.
+#[cfg(feature = "claude-windows-acl-lab")]
+pub fn review_fixed_recovery(root: &std::path::Path) -> Result<super::ExternalReview, Error> {
+    let principal = principal::Principal::current()?;
+    let root = canonical(root, false)?;
+    acl::check_native_store(&principal, &root)?;
+    let journal = super::Journal::open_existing(&root).map_err(|e| match e {
+        super::journal::Error::Busy => Error::Busy,
+        _ => Error::Uncertain,
+    })?;
+    if super::checked_file(&root, &root.join(super::EXTERNAL))? ||
+        super::fixed_fence::pending_bytes(&root)?.is_none() {
+        return Err(Error::Uncertain);
+    }
+    let review = super::external_review(&journal, principal.owner())?;
+    acl::check_native_store(&principal, &root)?;
+    principal.recheck()?;
+    if super::external_review(&journal, principal.owner())? != review {
+        return Err(Error::Uncertain);
+    }
+    Ok(review)
+}

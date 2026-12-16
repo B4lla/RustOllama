@@ -213,12 +213,15 @@ fn fingerprint(raw: &[u8]) -> [u8; 32] {
 }
 /// All catalogue consumers share the native journal reservation. On Windows,
 /// also respect the fixed external-session record used by the #24 controller.
-fn available(journal: &Journal) -> Result<(), Error> {
+fn reservation_available(journal: &Journal) -> Result<(), Error> {
     match journal.pending() {
-        Ok(false) => {},
-        Ok(true) => return Err(Error::Busy),
-        Err(_) => return Err(Error::Uncertain),
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Error::Busy),
+        Err(_) => Err(Error::Uncertain),
     }
+}
+fn available(journal: &Journal) -> Result<(), Error> {
+    reservation_available(journal)?;
     #[cfg(windows)]
     fixed_fence::check_idle(journal.root())?;
     Ok(())
@@ -358,12 +361,12 @@ impl StagingRecovery {
 }
 
 /// External foreground fence review; no native release proof is created.
-#[cfg(target_os="linux")]
+#[cfg(any(target_os="linux",windows))]
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ExternalReview{pub token:String}
-#[cfg(target_os="linux")]
+#[cfg(any(target_os="linux",windows))]
 fn external_review(journal:&Journal,owner:&OwnerId)->Result<ExternalReview,Error>{
-    available(journal)?;
+    reservation_available(journal)?;
     let root=journal.root();
     root_check(root)?;
     if checked_file(root,&root.join(STAGING))?{return Err(Error::Uncertain);}
@@ -371,10 +374,20 @@ fn external_review(journal:&Journal,owner:&OwnerId)->Result<ExternalReview,Error
     decode_catalog(root,owner,committed.as_deref())?;
     // Even a partially written marker remains a fence. The token binds
     // exact current bytes, including an empty marker after interrupted IO.
-    let marker=read_bounded(root,&root.join(EXTERNAL))?.ok_or(Error::Missing)?;
+    let legacy=read_bounded(root,&root.join(EXTERNAL))?;
+    #[cfg(windows)]
+    let (marker,stable)=match (legacy,fixed_fence::pending_bytes(root)?){
+        (Some(_),Some(_))=>return Err(Error::Uncertain),
+        (Some(raw),None)=>(raw,false),
+        (None,Some(raw))=>(raw,true),
+        (None,None)=>return Err(Error::Missing),
+    };
+    #[cfg(not(windows))]
+    let (marker,stable)=(legacy.ok_or(Error::Missing)?,false);
     journal.check_root().map_err(|_|Error::Uncertain)?;
     let mut hash=Sha256::new();
     hash.update(b"rustollama-claude-external-review-v1");
+    if stable{hash.update(b"fixed-state-v2");}
     hash.update((owner.as_str().len() as u64).to_le_bytes());hash.update(owner.as_str());
     if let Some(raw)=committed{hash.update([1]);hash.update(fingerprint(&raw));}else{hash.update([0]);}
     hash.update(fingerprint(&marker));
