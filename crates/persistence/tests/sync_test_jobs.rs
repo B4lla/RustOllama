@@ -2614,3 +2614,44 @@ async fn expired_workspace_grant_never_releases_pending_or_reuses_nonce() -> Tes
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn remote_agent_snapshot_requires_exact_live_f01_fences() -> TestResult {
+    let (_dir, mut db, w, _) = fixture().await?;
+    let k = db.record_node_epoch(UID, "node", 0, H, "review", 102, 300).await?;
+    let inventory = InventoryDraft {
+        boot_id: "boot".into(), hash: H,
+        domains: vec![MemoryDomain { id: "ram".into(), kind: MemoryDomainKind::Shared,
+            installed: Some(100), available: Some(90), reservable: Some(80),
+            observation: CapacityObservation::Measured }],
+        devices: vec![NodeDevice { id: "cpu".into(), domain: Some("ram".into()), kind: NodeDeviceKind::Cpu, capability_hash: H }],
+    };
+    db.append_node_inventory(UID, &k, 0, &inventory, 103).await?;
+    let s = snapshot(&w, &k);
+    let t = transfer();
+    let resource = ResourceReservation { id: "agent-lease".into(), node: k.clone(), inventory: 1,
+        domain: "ram".into(), work_ref: s.work_ref.clone(), kind: ResourceKind::Agent,
+        bytes: 20, acquired_ms: 105, expires_ms: 140 };
+    let head = db.current_workspace_snapshot(UID, &PreferenceScope::Workspace(w.clone())).await?.ok_or(StoreError::Integrity)?;
+    db.record_snapshot_lease(UID, &s).await?;
+    db.record_resource_reservation(UID, &resource).await?;
+    assert!(db.check_remote_agent_snapshot(UID, &head, &s, &t, &resource, 106).await.is_err());
+    db.record_transfer_receipt(UID, &s, &t, 107).await?;
+    db.check_remote_agent_snapshot(UID, &head, &s, &t, &resource, 107).await?;
+    let mut wrong = resource.clone();
+    wrong.bytes += 1;
+    assert!(db.check_remote_agent_snapshot(UID, &head, &s, &t, &wrong, 108).await.is_err());
+    let mut wrong_receipt = t.clone();
+    wrong_receipt.evidence_hash = [9;32];
+    assert!(db.check_remote_agent_snapshot(UID, &head, &s, &wrong_receipt, &resource, 108).await.is_err());
+    assert!(db.check_remote_agent_snapshot(UID+1, &head, &s, &t, &resource, 108).await.is_err());
+    assert!(db.check_remote_agent_snapshot(UID, &head, &s, &t, &resource, 140).await.is_err());
+    db.revoke_node_epoch(UID, &k, 110).await?;
+    assert!(db.check_remote_agent_snapshot(UID, &head, &s, &t, &resource, 110).await.is_err());
+    assert_eq!(db.list_snapshot_leases(UID, &w, None, 10).await?.records[0].released_ms, None);
+    assert_eq!(db.list_resource_reservations(UID, "node", None, 10).await?.records[0].released_ms, None);
+    db.record_snapshot_release(UID, &s, [10;32], 111).await?;
+    db.record_resource_release(UID, &resource, [11;32], 111).await?;
+    db.close().await;
+    Ok(())
+}

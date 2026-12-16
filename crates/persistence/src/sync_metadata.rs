@@ -2,7 +2,7 @@
 //! Never resolves paths, transfers bytes, grants access or applies a patch.
 use crate::cas_metadata::{decode_hash, valid_hash, valid_id};
 use crate::scheduled_jobs::{int, owner, uint};
-use crate::{Instance, NodeKey, PreferenceScope, Result, ScheduleArtifact, StoreError};
+use crate::{Instance, NodeKey, PreferenceScope, ResourceKind, ResourceReservation, Result, ScheduleArtifact, StoreError, WorkspaceSnapshot};
 use ai_domain::{ProjectId, WorkspaceId};
 use sqlx::{Sqlite, Transaction};
 
@@ -336,6 +336,78 @@ impl Instance {
         tx.commit().await?;
         Ok(())
     }
+    /// Pre-dispatch logical fence for a remote agent. Read the canonical
+    /// head, verified transfer, live node and exact resource reservation in
+    /// one F01 transaction. No physical proof or permission to launch is
+    /// returned. The host must map the protocol identity independently and
+    /// recheck the authority before external effects; clocks are F01 time.
+    pub async fn check_remote_agent_snapshot(
+        &self,
+        uid: u32,
+        head: &WorkspaceSnapshot,
+        snapshot: &SnapshotDraft,
+        transfer: &TransferDraft,
+        reservation: &ResourceReservation,
+        now: u64,
+    ) -> Result<()> {
+        if !snapshot_ok(snapshot)
+            || snapshot.workspace.as_str() != head.workspace_id
+            || snapshot.revision != head.head.id
+            || snapshot.node != reservation.node
+            || snapshot.work_ref != reservation.work_ref
+            || reservation.kind != ResourceKind::Agent
+            || reservation.bytes == 0
+            || !valid_id(&reservation.id)
+            || !valid_id(&reservation.domain)
+            || reservation.inventory == 0
+            || snapshot.acquired_ms > now
+            || now >= snapshot.expires_ms
+            || reservation.acquired_ms > now
+            || now >= reservation.expires_ms
+            || transfer.status != TransferStatus::Verified
+            || transfer.manifest_hash != head.manifest_hash
+            || transfer.bytes_received != snapshot.bytes
+            || !valid_id(&transfer.id)
+            || !valid_hash(&transfer.evidence_hash)
+        {
+            return Err(StoreError::SyncTransition);
+        }
+        let mut tx = self.pool.begin().await?;
+        let scope = PreferenceScope::Workspace(snapshot.workspace.clone());
+        let owner_id = owner(&mut tx, uid, &scope).await?;
+        if crate::revision_metadata::current_workspace_snapshot_on(&mut tx, &owner_id, &scope)
+            .await?.as_ref() != Some(head)
+        {
+            return Err(StoreError::SyncTransition);
+        }
+        exact_snapshot(&mut tx, &owner_id, snapshot).await?;
+        let at = int(now)?;
+        let observed: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workspace_transfer_receipt t
+             JOIN workspace_snapshot_lease s USING(owner_id,snapshot_id)
+             JOIN node_identity_epoch n ON n.owner_id=s.owner_id AND n.node_id=s.node_id AND n.epoch=s.epoch
+             JOIN resource_lease r ON r.owner_id=s.owner_id AND r.node_id=s.node_id AND r.epoch=s.epoch AND r.work_ref=s.work_ref
+             WHERE t.owner_id=?1 AND t.snapshot_id=?2 AND t.receipt_id=?3
+             AND t.manifest_hash=?4 AND t.bytes_received=?5 AND t.evidence_hash=?6 AND t.status='verified'
+             AND t.recorded_ms<=?7 AND s.released_ms IS NULL AND s.acquired_ms<=?7 AND ?7<s.expires_ms
+             AND n.revoked_ms IS NULL AND n.paired_ms<=?7 AND ?7<n.expires_ms
+             AND r.lease_id=?8 AND r.inventory_no=?9 AND r.domain_id=?10 AND r.kind='agent'
+             AND r.bytes=?11 AND r.acquired_ms=?12 AND r.expires_ms=?13
+             AND r.released_ms IS NULL AND r.acquired_ms<=?7 AND ?7<r.expires_ms)"
+        )
+        .bind(&owner_id).bind(&snapshot.id).bind(&transfer.id)
+        .bind(transfer.manifest_hash.as_slice()).bind(int(transfer.bytes_received)?)
+        .bind(transfer.evidence_hash.as_slice()).bind(at)
+        .bind(&reservation.id).bind(int(reservation.inventory)?).bind(&reservation.domain)
+        .bind(int(reservation.bytes)?).bind(int(reservation.acquired_ms)?).bind(int(reservation.expires_ms)?)
+        .fetch_one(&mut *tx).await?;
+        if observed != 1 {
+            return Err(StoreError::SyncTransition);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Expiry or revoked node never implies release. Host must independently
     /// establish cessation; this API stores only the asserted evidence hash.
     pub async fn record_snapshot_release(
