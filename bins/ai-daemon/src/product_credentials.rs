@@ -1110,7 +1110,7 @@ fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed
 /// Explicit daemon entrypoint. Startup commands change startup journals.
 /// Serve retains the same lease and exposes only read-only metadata.
 /// Never accept credentials or provider secrets here.
-pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials registry-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-check <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  ai-daemon product-credentials current-accounts <dir> [<after-id>]\n  ai-daemon product-credentials codex-host-review <codex> <binary-sha> <gate> <gate-sha> <profile> <config-sha> <workspace> <cgroup>\n  ai-daemon product-credentials claude-external-preview <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <account> <executable> <workspace|-> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-external-run <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <account> <executable> <workspace|-> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-external-review <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials claude-external-release <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <review-token>\n  Claude external commands are local human-only, unmanaged official CLI use. No provider routing, prompt capture, account registration or automatic release.\n  ai-daemon product-credentials claude-diagnostic <dir> <profile-id> (read-only, explicitly published sample)\n  ai-daemon product-credentials claude-profiles <dir> [<after-profile-id>] (native metadata only)\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
+pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials registry-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-check <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-account-check <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <id> <epoch> (offline anchored inspection; no login)\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  ai-daemon product-credentials current-accounts <dir> [<after-id>]\n  ai-daemon product-credentials codex-host-review <codex> <binary-sha> <gate> <gate-sha> <profile> <config-sha> <workspace> <cgroup>\n  ai-daemon product-credentials claude-external-preview <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <account> <executable> <workspace|-> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-external-run <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <account> <executable> <workspace|-> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-external-review <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials claude-external-release <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <review-token>\n  Claude external commands are local human-only, unmanaged official CLI use. No provider routing, prompt capture, account registration or automatic release.\n  ai-daemon product-credentials claude-diagnostic <dir> <profile-id> (read-only, explicitly published sample)\n  ai-daemon product-credentials claude-profiles <dir> [<after-profile-id>] (native metadata only)\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupAction {
     Reopen,
@@ -1119,6 +1119,7 @@ enum StartupAction {
     RegistryInit,
     CodexJournalInit,
     CodexJournalCheck,
+    CodexAccountCheck,
 }
 fn installation_hex(raw: &str) -> Option<Hash> {
     if raw.len() != 64
@@ -1218,6 +1219,16 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     }else{None};
     #[cfg(feature="claude-native-linux-lab")]
     let args=if native_action.is_some(){&args[..7]}else{args};
+    let inspection = if args.get(1).is_some_and(|a| a == "codex-account-check") {
+        let [_, _, _, _, _, _, _, id, epoch] = args else { return Err(cli_error()); };
+        let id = id.to_str().ok_or_else(cli_error)?;
+        let epoch = epoch.to_str().ok_or_else(cli_error)?.parse::<u64>().map_err(|_| cli_error())?;
+        if ai_domain::JobId::parse(id).is_err() || epoch != 1 {
+            return Err(cli_error());
+        }
+        Some(ProviderAccountKey { id: id.into(), epoch })
+    } else { None };
+    let args = if inspection.is_some() { &args[..7] } else { args };
     let [_, action, dir, installation, witness, vault, confirmation] = args else {
         return Err(cli_error());
     };
@@ -1230,6 +1241,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
         Some("registry-init") => StartupAction::RegistryInit,
         Some("codex-journal-init") => StartupAction::CodexJournalInit,
         Some("codex-journal-check") => StartupAction::CodexJournalCheck,
+        Some("codex-account-check") => StartupAction::CodexAccountCheck,
         _ => return Err(cli_error()),
     };
     if confirmation != "--reviewed-boundary" {
@@ -1277,7 +1289,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     }
     let mut owner = match action {
         StartupAction::Reopen | StartupAction::Serve | StartupAction::RegistryInit
-        | StartupAction::CodexJournalInit | StartupAction::CodexJournalCheck => {
+        | StartupAction::CodexJournalInit | StartupAction::CodexJournalCheck | StartupAction::CodexAccountCheck => {
             ProductCredentials::reopen(&dir, installation, witness, vault, true).await
         }
         StartupAction::Provision => {
@@ -1329,6 +1341,24 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
         let suspended = owner.suspend().await.map_err(|_| cli_error());
         result.and(suspended)?;
         println!("codex_journal_published=true authentication_enabled=false");
+    }
+    if let Some(epoch) = inspection {
+        // Use the existing offline owner and anchor, never a second lease or
+        // a broker enablement to make the inspection appear more successful.
+        let result = async {
+            owner.require_external_idle().await?;
+            let mut journal = owner.open_codex_journal().await.map_err(|_| cli_error())?;
+            owner.inspect_codex_account_anchored(&mut journal, &epoch).await.map_err(|_| cli_error())
+        }.await;
+        let suspended = owner.suspend().await.map_err(|_| cli_error());
+        let view = match (result, suspended) {
+            (Ok(view), Ok(())) => view,
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+        };
+        println!("codex_account={} epoch={} profile_generation={} state={:?} observed_ms={} authorization=unverified",
+            view.account.escape_default(), view.epoch,
+            view.generation.map_or_else(|| "unknown".into(), |v| v.to_string()),
+            view.state, view.observed_ms);
     }
     if let Some(signals) = signals.as_mut() {
         serve_inventory(&mut owner, &dir, signals).await?;

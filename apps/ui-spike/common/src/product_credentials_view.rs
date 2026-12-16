@@ -14,7 +14,7 @@ pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Opti
     if !path.is_absolute(){return Err(invalid());}Ok((args,Some(path)))
 }
 pub(crate) fn first()->Request{
-    Request{version:wire::VERSION,sequence:1,operation:Operation::Accounts as i32,..Default::default()}
+    Request{version:wire::VERSION,sequence:1,operation:Operation::CurrentAccounts as i32,..Default::default()}
 }
 pub(crate) fn next(page:&Reply)->Option<Request>{
     if page.version!=wire::VERSION||page.sequence==0
@@ -25,7 +25,7 @@ pub(crate) fn next(page:&Reply)->Option<Request>{
     let origin=Request{sequence:page.sequence,..first()};
     wire::validate_reply(&origin,page).ok()?;
     let last=page.accounts.last()?;
-    let request=Request{after_id:last.id.clone(),after_epoch:last.epoch,..first()};
+    let request=Request{after_id:last.id.clone(),after_epoch:0,..first()};
     wire::validate_request(&request).ok()?;Some(request)
 }
 /// Derive an exact lookup only from a structurally valid captured page.
@@ -68,7 +68,7 @@ pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
         _=>tr(l,"Unavailable","No disponible"),
     };
     let mut rows=vec![format!("{}: {state}",tr(l,"Credential service","Servicio de credenciales")),
-        format!("{}: {}",tr(l,"Accounts on this page","Cuentas en esta página"),page.accounts.len())];
+        format!("{}: {}",tr(l,"Account IDs on this page","IDs de cuentas en esta página"),page.accounts.len())];
     for a in &page.accounts{
         let status=if a.revoked_ms.is_some(){tr(l,"Revoked","Revocada")}else{tr(l,"Registered; native login unverified","Registrada; login nativo sin verificar")};
         rows.push(format!("{} / {} · {} · {} · {status}",a.id,a.epoch,a.provider,a.billing));
@@ -90,21 +90,28 @@ mod tests{
     use super::*;
     #[test]fn exact_lookup_uses_selected_epoch_and_rejects_invalid_page(){
         let mut page=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,..Default::default()};
-        for i in 1..=2{page.accounts.push(wire::Account{id:"codex".into(),epoch:i,provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
+        for i in 1..=2{page.accounts.push(wire::Account{id:format!("codex-{i}"),epoch:i,provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
         let q=exact(&page,1).expect("exact account");
         assert_eq!(q.operation,Operation::Account as i32);
-        assert_eq!(q.after_id,"codex");assert_eq!(q.after_epoch,2);
+        assert_eq!(q.after_id,"codex-2");assert_eq!(q.after_epoch,2);
+        page.accounts[1].id="codex-1".into();
+        assert!(exact(&page,1).is_none());
+        page.accounts[1].id="codex-2".into();
         assert!(exact(&page,2).is_none());
         page.accounts.swap(0,1);assert!(exact(&page,0).is_none());
         page.accounts.clear();
         let rows=exact_lines(&page,"codex",2,Locale::En);
         assert!(rows.iter().any(|r|r.contains("no longer found")));
     }
-    #[test]fn next_page_uses_last_exact_epoch(){
+    #[test]fn next_page_uses_last_current_id(){
         let mut page=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,more:true,..Default::default()};
-        for i in 1..=wire::PAGE_LIMIT{page.accounts.push(wire::Account{id:"codex".into(),epoch:u64::from(i),provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
+        for i in 1..=wire::PAGE_LIMIT{page.accounts.push(wire::Account{id:format!("codex-{i:03}"),epoch:u64::from(i),provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
         let Some(q)=next(&page)else{panic!("missing next page");};
-        assert_eq!(q.after_id,"codex");assert_eq!(q.after_epoch,u64::from(wire::PAGE_LIMIT));
+        assert_eq!(q.after_id,format!("codex-{:03}",wire::PAGE_LIMIT));assert_eq!(q.after_epoch,0);
+        let old=page.accounts[1].id.clone();
+        page.accounts[1].id=page.accounts[0].id.clone();
+        assert!(next(&page).is_none());
+        page.accounts[1].id=old;
         page.accounts.swap(0,1);assert!(next(&page).is_none());
         page.accounts.swap(0,1);
         page.accounts[0].billing="unknown".into();assert!(next(&page).is_none());
