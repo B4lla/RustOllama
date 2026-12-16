@@ -40,17 +40,7 @@ impl Instance {
                 .bind(session.as_str())
                 .fetch_optional(&self.pool)
                 .await?;
-        row.map(|(owner, conversation, workspace, project)| {
-            Ok(BrowserSessionScope {
-                owner: OwnerId::parse(&owner).map_err(|_| StoreError::Integrity)?,
-                session: session.clone(),
-                conversation: ConversationId::parse(&conversation)
-                    .map_err(|_| StoreError::Integrity)?,
-                workspace: WorkspaceId::parse(&workspace).map_err(|_| StoreError::Integrity)?,
-                project: ProjectId::parse(&project).map_err(|_| StoreError::Integrity)?,
-            })
-        })
-        .transpose()
+        decode_scope(session,row)
     }
     pub async fn create_session(
         &mut self,
@@ -113,4 +103,19 @@ impl Instance {
             })
             .collect()
     }
+}
+
+/// Shared scope decoder for both OS-authenticated owner selectors.
+pub(super) fn decode_scope(session:&SessionId,row:Option<(String,String,String,String)>)->Result<Option<BrowserSessionScope>>{
+        row.map(|(owner, conversation, workspace, project)| {
+            Ok(BrowserSessionScope {
+                owner: OwnerId::parse(&owner).map_err(|_| StoreError::Integrity)?,
+                session: session.clone(),
+                conversation: ConversationId::parse(&conversation)
+                    .map_err(|_| StoreError::Integrity)?,
+                workspace: WorkspaceId::parse(&workspace).map_err(|_| StoreError::Integrity)?,
+                project: ProjectId::parse(&project).map_err(|_| StoreError::Integrity)?,
+            })
+        })
+        .transpose()
 }

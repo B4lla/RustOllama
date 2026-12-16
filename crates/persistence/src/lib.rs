@@ -31,6 +31,8 @@ mod credential_broker;
 mod credential_host;
 #[cfg(all(windows, feature = "credential-windows"))]
 mod credential_host_windows;
+#[cfg(all(windows, feature = "credential-windows"))]
+mod windows_catalog;
 mod cursors;
 mod delegation_admission;
 mod delegation_context;

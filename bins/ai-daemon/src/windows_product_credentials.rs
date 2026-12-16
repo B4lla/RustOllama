@@ -1,8 +1,8 @@
 //! Trusted local Windows host for the existing F18 credential service.
 //! Deliberately suspended: canonical identity metadata only, no provider dispatch,
 //! OS credential extraction, IPC authority or new keyring implementation.
-use ai_domain::OwnerId;
-use ai_persistence::{Instance,StoreError,ProviderAccountKey,ProviderAccountPage,ProviderAccountSummary};
+use ai_domain::{OwnerId,WorkspaceId,ProjectId,ConversationId,SessionId};
+use ai_persistence::{Instance,StoreError,ProviderAccountKey,ProviderAccountPage,ProviderAccountSummary,BrowserSessionScope,WorkspaceRecord,ProjectRecord,SessionSummary};
 use ai_provider_gateway::{
     AccountKey,Scope,
     claude::manual::{authorization::Authority,native::catalog::{self,windows::{
@@ -37,8 +37,8 @@ pub struct Inventory{
 }
 enum NativeOperation<'a>{
     Review,
-    Register{expected_epoch:u64},
-    Match(&'a ProviderAccountKey),
+    Register{expected_epoch:u64,session:&'a SessionId},
+    Match{epoch:&'a ProviderAccountKey,session:&'a SessionId},
 }
 enum NativeResult{
     Proof([u8;32]),
@@ -126,6 +126,68 @@ impl WindowsProductCredentials{
         self.check()?;
         Ok(page)
     }
+    async fn metadata_ready(&self)->Result<(),Error>{
+        self.check()?;
+        if self.instance.windows_owner_id().await.map_err(Error::Store)?.as_ref()!=Some(self.principal.owner()){
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    async fn mutation_ready(&mut self)->Result<(),Error>{
+        self.metadata_ready().await?;
+        let Started::Suspended(broker)=&mut self.state else{return Err(Error::Denied);};
+        if broker.available()||broker.dispatch_held(){return Err(Error::Denied);}
+        broker.maintain_once(&SystemClock,0).await.map_err(Error::Host)?;
+        if broker.available()||broker.dispatch_held(){return Err(Error::Denied);}
+        self.check()
+    }
+    pub async fn create_workspace(&mut self,id:&WorkspaceId)->Result<(),Error>{
+        self.mutation_ready().await?;
+        self.instance.windows_create_workspace(id).await.map_err(Error::Store)
+    }
+    pub async fn create_project(&mut self,id:&ProjectId,workspace:&WorkspaceId)->Result<(),Error>{
+        self.mutation_ready().await?;
+        self.instance.windows_create_project(id,workspace).await.map_err(Error::Store)
+    }
+    pub async fn rename_project(&mut self,id:&ProjectId,name:&str)->Result<(),Error>{
+        self.mutation_ready().await?;
+        self.instance.windows_rename_project(id,name).await.map_err(Error::Store)
+    }
+    pub async fn create_project_session(&mut self,project:&ProjectId,chat:&ConversationId,session:&SessionId)->Result<BrowserSessionScope,Error>{
+        self.mutation_ready().await?;
+        let now=SystemClock.now_ms().map_err(Error::Host)?;
+        self.instance.windows_create_project_session(project,chat,session,now).await.map_err(Error::Store)
+    }
+    pub async fn create_session(&mut self,chat:&ConversationId,session:&SessionId)->Result<BrowserSessionScope,Error>{
+        self.mutation_ready().await?;
+        let now=SystemClock.now_ms().map_err(Error::Host)?;
+        self.instance.windows_create_session(chat,session,now).await.map_err(Error::Store)
+    }
+    pub async fn close_session(&mut self,session:&SessionId)->Result<(),Error>{
+        self.mutation_ready().await?;
+        // This is a logical session only, with no managed runtime yet.
+        let now=SystemClock.now_ms().map_err(Error::Host)?;
+        self.instance.windows_close_session(session,now).await.map_err(Error::Store)
+    }
+    pub async fn list_workspaces(&self,after:Option<&WorkspaceId>,limit:u32)->Result<Vec<WorkspaceRecord>,Error>{
+        self.metadata_ready().await?;
+        self.instance.windows_list_workspaces(after,limit).await.map_err(Error::Store)
+    }
+    pub async fn list_projects(&self,workspace:&WorkspaceId,after:Option<&ProjectId>,limit:u32)->Result<Vec<ProjectRecord>,Error>{
+        self.metadata_ready().await?;
+        self.instance.windows_list_projects(workspace,after,limit).await.map_err(Error::Store)
+    }
+    pub async fn list_sessions(&self,after:Option<&SessionId>,limit:u32)->Result<Vec<SessionSummary>,Error>{
+        self.metadata_ready().await?;
+        self.instance.windows_list_sessions(after,limit).await.map_err(Error::Store)
+    }
+    /// Resolve scope from product metadata, not client claims.
+    pub async fn session_scope(&self,session:&SessionId)->Result<Scope,Error>{
+        self.metadata_ready().await?;
+        let row=self.instance.windows_session_scope(session).await.map_err(Error::Store)?.ok_or(Error::Denied)?;
+        if &row.owner!=self.principal.owner(){return Err(Error::Denied);}
+        Ok(Scope{owner:row.owner,workspace:row.workspace,project:Some(row.project),conversation:row.conversation})
+    }
     /// Merge exact native profiles and anchored F18 deny-list. During
     /// recovery expose unknown broker state, never infer an active account.
     pub async fn inventory(&mut self)->Result<Inventory,Error>{
@@ -201,22 +263,24 @@ impl WindowsProductCredentials{
     /// existing canonical epoch transaction. No authorization to dispatch.
     /// The caller must be trusted and explicitly confirm this exact account.
     pub async fn register_native<A:Authority>(
-        &mut self,key:&AccountKey,scope:&Scope,authority:A,expected_epoch:u64,
+        &mut self,key:&AccountKey,session:&SessionId,authority:A,expected_epoch:u64,
         native_clock:impl FnMut()->Result<u64,catalog::Error>,confirmed:bool,
     )->Result<ProviderAccountKey,Error>{
         if !confirmed{return Err(Error::Denied);}
-        match self.native_operation(key,scope,authority,native_clock,NativeOperation::Register{expected_epoch}).await?{
+        let scope=self.session_scope(session).await?;
+        match self.native_operation(key,&scope,authority,native_clock,NativeOperation::Register{expected_epoch,session}).await?{
             NativeResult::Registered(epoch)=>Ok(epoch),_=>Err(Error::Denied),
         }
     }
     /// Reconcile exact persisted identity against fresh native and broker
     /// observations; no capability, session lease or login grant is returned.
     pub async fn review_registered<A:Authority>(
-        &mut self,key:&AccountKey,scope:&Scope,epoch:&ProviderAccountKey,authority:A,
+        &mut self,key:&AccountKey,session:&SessionId,epoch:&ProviderAccountKey,authority:A,
         native_clock:impl FnMut()->Result<u64,catalog::Error>,
     )->Result<ProviderAccountSummary,Error>{
         if epoch.id!=key.account.as_str(){return Err(Error::Denied);}
-        match self.native_operation(key,scope,authority,native_clock,NativeOperation::Match(epoch)).await?{
+        let scope=self.session_scope(session).await?;
+        match self.native_operation(key,&scope,authority,native_clock,NativeOperation::Match{epoch,session}).await?{
             NativeResult::Matched(row)=>Ok(row),_=>Err(Error::Denied),
         }
     }
@@ -229,6 +293,8 @@ impl WindowsProductCredentials{
             self.instance.windows_owner_id().await.map_err(Error::Store)?.as_ref()!=Some(self.principal.owner()){
             return Err(Error::Denied);
         }
+        let session=match &operation{NativeOperation::Review=>None,NativeOperation::Register{session,..}|NativeOperation::Match{session,..}=>Some(*session)};
+        if let Some(session)=session{if self.session_scope(session).await?!=*scope{return Err(Error::Denied);}}
         if &key.owner!=self.principal.owner()||scope.owner!=key.owner||key.provider.as_str()!="claude"{return Err(Error::Denied);}
         let Started::Suspended(broker)=&mut self.state else{return Err(Error::Denied);};
         if broker.available()||broker.dispatch_held(){return Err(Error::Denied);}
@@ -249,7 +315,7 @@ impl WindowsProductCredentials{
         let mut persisted=false;
         let result=match operation{
             NativeOperation::Review=>NativeResult::Proof(proof),
-            NativeOperation::Register{expected_epoch}=>{
+            NativeOperation::Register{expected_epoch,..}=>{
                 let epoch=self.instance.record_windows_native_account(key.account.as_str(),expected_epoch,proof,after)
                     .await.map_err(|_|Error::ReconciliationRequired)?;
                 persisted=true;
@@ -259,7 +325,7 @@ impl WindowsProductCredentials{
                     expected_epoch.checked_add(1)!=Some(epoch.epoch){return Err(Error::ReconciliationRequired);}
                 NativeResult::Registered(epoch)
             }
-            NativeOperation::Match(epoch)=>{
+            NativeOperation::Match{epoch,..}=>{
                 let row=self.instance.match_windows_native_account(epoch,proof).await.map_err(Error::Store)?
                     .ok_or(Error::Denied)?;
                 // The canonical uniqueness and successor constraints make
@@ -277,6 +343,12 @@ impl WindowsProductCredentials{
             Ok::<(),Error>(())
         }.await;
         if let Err(e)=recheck{return Err(if persisted{Error::ReconciliationRequired}else{e});}
+        if let Some(session)=session{
+            match self.session_scope(session).await{
+                Ok(fresh) if fresh==*scope=>{},
+                _=>return Err(if persisted{Error::ReconciliationRequired}else{Error::Denied}),
+            }
+        }
         self.check().map_err(|e|if persisted{Error::ReconciliationRequired}else{e})?;
         Ok(result)
     }

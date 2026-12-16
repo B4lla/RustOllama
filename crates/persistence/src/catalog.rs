@@ -27,13 +27,13 @@ fn changed(n: u64) -> Result<()> {
     }
 }
 pub const MAX_PROJECT_NAME_BYTES: usize = 256;
-fn valid_display_name(name: &str) -> bool {
+pub(super) fn valid_display_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_PROJECT_NAME_BYTES
         && name.trim() == name
         && !name.chars().any(char::is_control)
 }
-fn page(limit: u32) -> Result<i64> {
+pub(super) fn page(limit: u32) -> Result<i64> {
     if !(1..=16).contains(&limit) {
         return Err(StoreError::InvalidCatalogPage);
     }
