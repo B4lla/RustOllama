@@ -5,7 +5,7 @@ use crate::{AccountId,claude::manual::native::catalog::{
     Error as CatalogError,windows::{self,foreground::{self,LocalCatalog}},
 }};
 pub use crate::claude::manual::native::catalog::windows::{
-    foreground::Mode,desktop::{ConsoleRequest,RecoveryRequest,ConsoleProcess,ConsoleState,InstalledDaemon,REVIEW_TTL},
+    foreground::Mode,desktop::{ConsoleRequest,RecoveryRequest,MaintenanceRequest,ProfileMaintenance,ConsoleProcess,ConsoleState,InstalledDaemon,REVIEW_TTL},
 };
 pub use crate::claude::manual::native::status::{Report,Login,Plan,MAX_REPORT_BYTES};
 use std::{path::{Path,PathBuf,Component,Prefix},os::windows::fs::MetadataExt,time::Instant};
@@ -119,6 +119,7 @@ pub enum ReviewView{
     Provider{account:String,executable:PathBuf,workspace:Option<PathBuf>,
         working_directory:PathBuf,mode:Mode,args:Vec<String>,executable_sha256:[u8;32]},
     Recovery{store:PathBuf,token:String},
+    Maintenance{store:PathBuf,account:String,kind:ProfileMaintenance},
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct UiSnapshot{
@@ -142,9 +143,9 @@ impl UiSnapshot{
     pub fn can_request_recovery(&self)->bool{self.inactive()}
 }
 struct Pending{generation:u64,request:Request}
-enum Request{Provider(ConsoleRequest),Recovery(RecoveryRequest)}
+enum Request{Provider(ConsoleRequest),Recovery(RecoveryRequest),Maintenance(MaintenanceRequest)}
 impl Request{
-    fn expired(&self)->bool{match self{Self::Provider(r)=>r.expired(),Self::Recovery(r)=>r.expired()}}
+    fn expired(&self)->bool{match self{Self::Provider(r)=>r.expired(),Self::Recovery(r)=>r.expired(),Self::Maintenance(r)=>r.expired()}}
 }
 struct Active{generation:u64,process:ConsoleProcess,catalog_stamp:Option<[u8;32]>}
 struct Diagnostic{generation:u64,report:Report,until:Instant,catalog_stamp:[u8;32]}
@@ -200,12 +201,16 @@ impl Controller{
     pub fn ui_snapshot(&self)->UiSnapshot{
         let snapshot=self.snapshot();
         let review=match snapshot.activity{
-            Activity::ReviewReady=>self.review(snapshot.generation).map(|r|ReviewView::Provider{
-                account:r.account().to_owned(),executable:r.executable().to_owned(),
-                workspace:r.workspace().map(Path::to_owned),working_directory:r.working_directory().to_owned(),
-                mode:r.mode(),args:r.args().iter().map(|arg|(*arg).to_owned()).collect(),
-                executable_sha256:r.executable_sha256(),
-            }),
+            Activity::ReviewReady=>{
+                if let Some(r)=self.maintenance_review(snapshot.generation){
+                    Some(ReviewView::Maintenance{store:r.store().to_owned(),account:r.account().to_owned(),kind:r.kind()})
+                }else{self.review(snapshot.generation).map(|r|ReviewView::Provider{
+                    account:r.account().to_owned(),executable:r.executable().to_owned(),
+                    workspace:r.workspace().map(Path::to_owned),working_directory:r.working_directory().to_owned(),
+                    mode:r.mode(),args:r.args().iter().map(|arg|(*arg).to_owned()).collect(),
+                    executable_sha256:r.executable_sha256(),
+                })}
+            },
             Activity::RecoveryReady=>self.recovery_review(snapshot.generation).map(|r|ReviewView::Recovery{
                 store:r.store().to_owned(),token:r.token().to_owned(),
             }),
@@ -294,6 +299,24 @@ impl Controller{
         self.pending.as_ref().filter(|p|p.generation==generation&&generation==self.generation&&!p.request.expired())
             .and_then(|p|match &p.request{Request::Recovery(r)=>Some(r),_=>None})
     }
+    pub async fn prepare_maintenance(&mut self,generation:u64,account:AccountId,kind:ProfileMaintenance)->Result<(),Error>{
+        self.expect_generation(generation)?;
+        if self.active.is_some(){return Err(Error::Busy);}
+        self.advance()?;
+        self.inventory=None;
+        let inventory=self.panel.inventory().await?;
+        if !inventory.fixed_fence_ready{return Err(Error::MissingFence);}
+        let exists=inventory.profiles.iter().any(|r|r.account==account.as_str());
+        if exists!=(kind==ProfileMaintenance::Forget){return Err(Error::Selection);}
+        let request=MaintenanceRequest::new(&self.panel.root,account,kind)?;
+        self.inventory=Some(inventory);
+        self.pending=Some(Pending{generation:self.generation,request:Request::Maintenance(request)});
+        Ok(())
+    }
+    pub fn maintenance_review(&self,generation:u64)->Option<&MaintenanceRequest>{
+        self.pending.as_ref().filter(|p|p.generation==generation&&generation==self.generation&&!p.request.expired())
+            .and_then(|p|match &p.request{Request::Maintenance(r)=>Some(r),_=>None})
+    }
     pub fn cancel_review(&mut self,generation:u64)->Result<(),Error>{
         self.expect_generation(generation)?;
         if self.active.is_some(){return Err(Error::Busy);}
@@ -302,6 +325,11 @@ impl Controller{
     /// Consumes the reviewed request once. An error is never retried.
     /// The caller must pass the trusted deployment's pinned daemon.
     pub fn launch(&mut self,generation:u64,daemon:&InstalledDaemon)->Result<(),Error>{
+        self.launch_with_installation(generation,daemon,None)
+    }
+    /// Only the trusted product desktop supplies the installation identity.
+    /// The non-product caller cannot launch a maintenance request.
+    pub fn launch_with_installation(&mut self,generation:u64,daemon:&InstalledDaemon,installation:Option<[u8;32]>)->Result<(),Error>{
         self.expect_generation(generation)?;
         if self.active.is_some(){return Err(Error::Busy);}
         // A recovery request must not depend on a successful profile
@@ -325,6 +353,7 @@ impl Controller{
                 (request.open_console(daemon)?,stamp)
             }
             Request::Recovery(request)=>(request.open_console(daemon)?,None),
+            Request::Maintenance(request)=>(request.open_console(daemon,installation.ok_or(Error::Selection)?)?,None),
         };
         self.active=Some(Active{generation:self.generation,process,catalog_stamp});
         Ok(())

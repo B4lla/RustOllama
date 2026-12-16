@@ -3,7 +3,7 @@
 use ai_daemon::windows_product_credentials::WindowsProductCredentials;
 use ai_provider_gateway::{AccountId,claude::manual::native::catalog::windows::{principal::Principal,canonical_product_store}};
 use std::{ffi::OsString,io::{self,BufRead,IsTerminal,Read,Write},path::Path};
-pub(super) const HELP:&str="\nWindows product credentials (existing private store, independent backup boundary):\n  lab-win-product-provision <dir> <installation-id> --confirm-independent-backup-boundary-v1\n  lab-win-product-bind-owner <dir> <installation-id> --confirm-independent-backup-boundary-v1\n  lab-win-product-forget-profile <dir> <installation-id> <never-registered-profile-id> --confirm-independent-backup-boundary-v1\n";
+pub(super) const HELP:&str="\nWindows product credentials (existing private store, independent backup boundary):\n  lab-win-product-provision <dir> <installation-id> --confirm-independent-backup-boundary-v1\n  lab-win-product-bind-owner <dir> <installation-id> --confirm-independent-backup-boundary-v1\n  lab-win-product-create-profile <dir> <installation-id> <new-profile-id> --confirm-independent-backup-boundary-v1\n  lab-win-product-forget-profile <dir> <installation-id> <never-registered-profile-id> --confirm-independent-backup-boundary-v1\n";
 fn denied()->io::Error{io::Error::other("Windows product maintenance refused")}
 fn installation(s:&OsString)->io::Result<[u8;32]>{
     let s=s.to_str().filter(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))).ok_or_else(denied)?;
@@ -12,10 +12,10 @@ fn installation(s:&OsString)->io::Result<[u8;32]>{
 }
 pub(super) async fn run(args:&[OsString])->io::Result<bool>{
     let Some(command)=args.first().and_then(|s|s.to_str())else{return Ok(false);};
-    if !matches!(command,"lab-win-product-provision"|"lab-win-product-bind-owner"|"lab-win-product-forget-profile"){return Ok(false);}
+    if !matches!(command,"lab-win-product-provision"|"lab-win-product-bind-owner"|"lab-win-product-create-profile"|"lab-win-product-forget-profile"){return Ok(false);}
     let [_,root,install,tail @ ..]=args else{return Err(denied());};
     let account=match(command,tail){
-        ("lab-win-product-forget-profile",[id,flag]) if flag=="--confirm-independent-backup-boundary-v1"=>Some(AccountId::parse(id.to_str().ok_or_else(denied)?).map_err(|_|denied())?),
+        ("lab-win-product-forget-profile"|"lab-win-product-create-profile",[id,flag]) if flag=="--confirm-independent-backup-boundary-v1"=>Some(AccountId::parse(id.to_str().ok_or_else(denied)?).map_err(|_|denied())?),
         ("lab-win-product-provision"|"lab-win-product-bind-owner",[flag]) if flag=="--confirm-independent-backup-boundary-v1"=>None,
         _=>return Err(denied()),
     };
@@ -26,6 +26,7 @@ pub(super) async fn run(args:&[OsString])->io::Result<bool>{
     let confirmation=match command{
         "lab-win-product-provision"=>"PROVISION BROKER",
         "lab-win-product-bind-owner"=>"BIND OWNER",
+        "lab-win-product-create-profile"=>"CREATE UNREGISTERED PROFILE",
         _=>"FORGET UNREGISTERED PROFILE",
     };
     println!("Owner: {}\nStore: {:?}\nInstallation: {}\nOperation: {}\nIndependent installation anchor must be outside application backups. No provider authorization.",
@@ -44,6 +45,9 @@ pub(super) async fn run(args:&[OsString])->io::Result<bool>{
         if command=="lab-win-product-bind-owner"{
             host.bind_canonical_owner(true).await.map_err(|_|denied())?;
             println!("canonical_owner_bound=true dispatch_enabled=false");
+        }else if command=="lab-win-product-create-profile"{
+            host.create_unregistered_profile(account.ok_or_else(denied)?,true).await.map_err(|_|denied())?;
+            println!("native_profile_created=true canonical_registration=false dispatch_enabled=false");
         }else{
             host.forget_unregistered_profile(account.ok_or_else(denied)?,true).await.map_err(|_|denied())?;
             println!("native_profile_forgotten=true files_retained=true provider_logout_unverified=true");

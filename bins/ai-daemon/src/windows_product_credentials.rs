@@ -294,22 +294,8 @@ impl WindowsProductCredentials{
         let now=SystemClock.now_ms().map_err(Error::Host)?;
         if row.provider!=ai_persistence::ProviderKind::Claude||row.billing!=ai_persistence::BillingKind::Subscription||
             row.revoked_ms.is_some()||row.bound_ms>now{return Err(Error::Denied);}
-        let current=self.instance.list_windows_native_accounts(None,64).await.map_err(Error::Store)?;
-        // The exact epoch lookup is not enough: prove this is the latest
-        // epoch via bounded keyset pagination, without choosing alternatives.
-        let mut page=current;
-        let mut pages=0;
-        loop{
-            if let Some(record)=page.records.iter().find(|r|r.key.id==epoch.id){
-                if record.key!=*epoch||record.revoked_ms.is_some(){return Err(Error::Denied);}
-                break;
-            }
-            if page.records.last().is_some_and(|r|r.key.id.as_str()>epoch.id.as_str()){return Err(Error::Denied);}
-            let next=page.next.ok_or(Error::Denied)?;
-            pages+=1;if pages>=64{return Err(Error::Denied);}
-            page=self.instance.list_windows_native_accounts(Some(&next.id),64).await.map_err(Error::Store)?;
-            if page.records.first().is_none_or(|r|r.key.id.as_str()<=next.id.as_str()){return Err(Error::Denied);}
-        }
+        let current=self.instance.windows_latest_account(&epoch.id).await.map_err(Error::Store)?.ok_or(Error::Denied)?;
+        if current.key!=*epoch||current.revoked_ms.is_some(){return Err(Error::Denied);}
         let selection=self.instance.windows_provider_selection(session,now).await.map_err(Error::Store)?;
         if selection.as_ref().map_or(0,|s|s.revision)!=expected_revision||
             selection.as_ref().is_some_and(|s|matches!(s.state,SelectionState::SessionUnavailable|SelectionState::ProviderBound|SelectionState::NotYetObserved)||s.account.as_ref()==Some(epoch)){
@@ -324,6 +310,23 @@ impl WindowsProductCredentials{
         self.check()?;
         Ok(scope)
     }
+    /// Create only a fresh local profile ID, under the retained suspended
+    /// broker and existing product/native leases. No registration or login.
+    pub async fn create_unregistered_profile(&mut self,id:ai_provider_gateway::AccountId,confirmed:bool)->Result<(),Error>{
+        if !confirmed{return Err(Error::Denied);}
+        self.mutation_ready().await?;
+        if self.instance.windows_latest_account(id.as_str()).await.map_err(Error::Store)?.is_some(){return Err(Error::Denied);}
+        let inventory=self.inventory().await?;
+        if !inventory.fixed_fence_ready||inventory.dispatch_held!=Some(false)||
+            inventory.profiles.iter().any(|r|r.account==id.as_str()){return Err(Error::Denied);}
+        let key=AccountKey{owner:self.principal.owner().clone(),provider:ai_provider_gateway::ProviderId::parse("claude").map_err(|_|Error::Denied)?,account:id.clone()};
+        let Started::Suspended(broker)=&mut self.state else{return Err(Error::Denied);};
+        let now=SystemClock.now_ms().map_err(Error::Host)?;
+        let observed=broker.account_inventory(now,&key,0).await.map_err(Error::Host)?;
+        if observed.account!=key||observed.revoked||observed.available||broker.dispatch_held(){return Err(Error::Denied);}
+        ai_provider_gateway::claude::manual::native::catalog::windows::maintenance::create_private_profile(self.instance.instance_directory(),id)?;
+        self.check().map_err(|_|Error::ReconciliationRequired)
+    }
     /// Forget a never-registered native profile only. Retain its home,
     /// credentials and retired path; no deletion, logout or canonical
     /// revocation is inferred. Registered history requires a separate
@@ -331,6 +334,7 @@ impl WindowsProductCredentials{
     pub async fn forget_unregistered_profile(&mut self,id:ai_provider_gateway::AccountId,confirmed:bool)->Result<(),Error>{
         if !confirmed{return Err(Error::Denied);}
         self.mutation_ready().await?;
+        if self.instance.windows_latest_account(id.as_str()).await.map_err(Error::Store)?.is_some(){return Err(Error::Denied);}
         let inventory=self.inventory().await?;
         if !inventory.fixed_fence_ready||inventory.dispatch_held!=Some(false)||
             !inventory.profiles.iter().any(|r|r.account==id.as_str()&&r.canonical_epoch.is_none()&&r.broker_revoked==Some(false)){

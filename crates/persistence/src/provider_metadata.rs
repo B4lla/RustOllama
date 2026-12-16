@@ -974,3 +974,25 @@ impl Instance {
         Ok(result)
     }
 }
+
+#[cfg(all(windows,feature="credential-windows"))]
+impl Instance {
+    /// Exact latest account lookup, including revoked history. No cursor
+    /// enumeration or inference of absence from a truncated page.
+    pub async fn windows_latest_account(&self,id:&str)->Result<Option<ProviderAccountSummary>>{
+        use ai_provider_gateway::claude::manual::native::catalog::windows::{principal::Principal,verify_product_store};
+        if !valid_id(id){return Err(StoreError::ProviderTransition);}
+        let p=Principal::current().map_err(|_|StoreError::OwnerBinding)?;
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        let mut tx=self.pool.begin().await?;
+        let owner=native_owner(&mut tx,NativeOwner::Windows(&p)).await?;
+        let epoch:Option<i64>=sqlx::query_scalar("SELECT max(epoch) FROM provider_account_epoch WHERE owner_id=? AND account_id=?")
+            .bind(&owner).bind(id).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        let result=if let Some(epoch)=epoch{
+            Some(self.provider_account_for(NativeOwner::Windows(&p),&ProviderAccountKey{id:id.to_owned(),epoch:uint(epoch)?}).await?.ok_or(StoreError::Integrity)?)
+        }else{None};
+        verify_product_store(&p,self.instance_directory()).map_err(|_|StoreError::UnsafePath)?;
+        Ok(result)
+    }
+}

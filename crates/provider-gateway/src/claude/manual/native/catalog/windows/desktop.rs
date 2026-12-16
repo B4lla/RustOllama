@@ -164,7 +164,7 @@ impl RecoveryRequest{
         open_wrapper(daemon,&args,None,self.created,&principal)
     }
 }
-/// Common pinned wrapper launch; only the two closed request types can
+/// Common pinned wrapper launch; only closed reviewed request types can
 /// reach this helper. Recovery never decodes provider diagnostic codes.
 fn open_wrapper(daemon:&InstalledDaemon,args:&[&str],mode:Option<Mode>,created:Instant,principal:&Principal)
     ->Result<ConsoleProcess,Error>{
@@ -290,5 +290,34 @@ impl InstalledDaemon{
         // Never force-kill a child during credential anchor startup. The
         // child consumes one request, with a bounded listener lifetime.
         tokio::process::Command::from(cmd).kill_on_drop(false).spawn().map_err(|_|Error::Io)
+    }
+}
+
+/// Local maintenance review. The wrapper reopens the suspended product
+/// host and checks canonical history before any native mutation.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ProfileMaintenance{Create,Forget}
+pub struct MaintenanceRequest{
+    root:PathBuf,owner:OwnerId,account:crate::AccountId,kind:ProfileMaintenance,created:Instant,
+}
+impl MaintenanceRequest{
+    pub(super) fn new(root:&Path,account:crate::AccountId,kind:ProfileMaintenance)->Result<Self,Error>{
+        let principal=Principal::current()?;
+        let root=super::canonical_product_store(&principal,root)?;
+        Ok(Self{root,owner:principal.owner().clone(),account,kind,created:Instant::now()})
+    }
+    pub fn store(&self)->&Path{&self.root}
+    pub fn account(&self)->&str{self.account.as_str()}
+    pub fn kind(&self)->ProfileMaintenance{self.kind}
+    pub fn expired(&self)->bool{self.created.elapsed()>=REVIEW_TTL}
+    pub fn open_console(self,daemon:&InstalledDaemon,installation:[u8;32])->Result<ConsoleProcess,Error>{
+        if self.expired()||installation==[0;32]{return Err(Error::Uncertain);}
+        let principal=Principal::current()?;
+        if principal.owner()!=&self.owner||within(&daemon.path,&self.root){return Err(Error::Identity);}
+        super::verify_product_store(&principal,&self.root)?;
+        let install=installation.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let command=match self.kind{ProfileMaintenance::Create=>"lab-win-product-create-profile",ProfileMaintenance::Forget=>"lab-win-product-forget-profile"};
+        let args=[daemon.path.to_str().ok_or(Error::Path)?,command,self.root.to_str().ok_or(Error::Path)?,&install,self.account(),"--confirm-independent-backup-boundary-v1"];
+        open_wrapper(daemon,&args,None,self.created,&principal)
     }
 }

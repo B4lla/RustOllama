@@ -2,16 +2,18 @@
 //! worker owns every review and console handle; the UI receives metadata.
 use crate::{Locale,Text,catalog_capture::Failure,windows_provider_catalogue::Config};
 use ai_provider_gateway::{AccountId,claude::manual::native::catalog::windows::controller::{
-    Activity,Completion,Controller,Mode,Panel,ReviewView,Selection,UiSnapshot,
+    Activity,Completion,Controller,Mode,Panel,ReviewView,Selection,UiSnapshot,ProfileMaintenance,
 }};
 use std::{ffi::OsString,io,path::PathBuf,sync::mpsc::{self,SyncSender,Receiver,TryRecvError},time::{Instant,Duration}};
 
-pub(crate) const CONTROLS:[(&str,Text,u8);9]=[
+pub(crate) const CONTROLS:[(&str,Text,u8);12]=[
     ("win-auth-refresh",Text::NativeAuthRefresh,0),
     ("win-auth-prev",Text::Previous,1),("win-auth-next",Text::Next,2),
     ("win-auth-login",Text::NativeAuthLogin,3),("win-auth-logout",Text::NativeAuthLogout,4),
     ("win-auth-diagnostic",Text::NativeAuthDiagnostic,5),("win-auth-launch",Text::NativeAuthLaunch,6),
     ("win-auth-discard",Text::NativeAuthDiscard,7),("win-auth-poll",Text::NativeAuthPoll,8),
+    ("win-profile-create",Text::NativeProfileCreate,9),("win-profile-forget",Text::NativeProfileForget,10),
+    ("win-profile-recovery",Text::NativeProfileRecovery,11),
 ];
 pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<PathBuf>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--windows-claude-auth").then_some(i)).collect();
@@ -23,7 +25,7 @@ pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Opti
     if !path.is_absolute(){return Err(invalid());}
     Ok((args,Some(path)))
 }
-enum Operation{Refresh,Select(String),Prepare(Mode),Launch,Discard,Poll}
+enum Operation{Refresh,Select(String),Prepare(Mode),Maintenance(ProfileMaintenance,Option<String>),Recovery,Launch,Discard,Poll}
 struct Work{generation:Option<u64>,op:Operation,reply:SyncSender<Outcome>}
 struct Outcome{snapshot:Option<UiSnapshot>,completion:Option<Completion>,failed:bool}
 fn run(config:Config,exe:PathBuf,rx:Receiver<Work>){
@@ -47,9 +49,22 @@ fn run(config:Config,exe:PathBuf,rx:Receiver<Work>){
                         controller.select(current,Some(selection))
                     }
                     Operation::Prepare(mode)=>controller.prepare(current,mode).await,
+                    Operation::Recovery=>controller.prepare_recovery(current).await,
+                    Operation::Maintenance(kind,id)=>{
+                        let id=match(kind,id){
+                            (ProfileMaintenance::Create,None)=>{
+                                let mut nonce=[0u8;16];getrandom::fill(&mut nonce).map_err(|_|Error::Selection)?;
+                                if nonce==[0;16]{return Err(Error::Selection);}
+                                format!("claude-{}",nonce.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""))
+                            }
+                            (ProfileMaintenance::Forget,Some(id))=>id,
+                            _=>return Err(Error::Selection),
+                        };
+                        controller.prepare_maintenance(current,AccountId::parse(&id).map_err(|_|Error::Selection)?,kind).await
+                    },
                     Operation::Launch=>{
                         let daemon=config.installed_daemon().map_err(|_|Error::Path)?;
-                        controller.launch(current,&daemon)
+                        controller.launch_with_installation(current,&daemon,Some(config.installation()))
                     }
                     Operation::Discard=>controller.cancel_review(current),
                     Operation::Poll=>{completion=Some(controller.poll()?);Ok(())}
@@ -92,7 +107,10 @@ impl View{
             4=>s.is_some_and(|s|s.can_prepare(Mode::AuthLogout)),
             5=>s.is_some_and(|s|s.can_prepare(Mode::AuthDiagnostic)),
             6=>self.review_until.is_some_and(|t|Instant::now()<t)&&s.is_some_and(|s|s.can_launch()),
-            7=>s.is_some_and(|s|matches!(s.activity,Activity::ReviewReady)),
+            7=>s.is_some_and(|s|matches!(s.activity,Activity::ReviewReady|Activity::RecoveryReady)),
+            9=>s.is_some_and(|s|s.can_refresh()&&s.inventory.as_ref().is_some_and(|i|i.fixed_fence_ready)),
+            10=>s.is_some_and(|s|s.can_refresh()&&s.selection.is_some()&&s.inventory.as_ref().is_some_and(|i|i.fixed_fence_ready)),
+            11=>s.is_some_and(|s|s.can_request_recovery()),
             _=>false,
         }
     }
@@ -119,9 +137,11 @@ impl View{
             2=>Operation::Select(self.candidate(true).ok_or(Failure::Invalid)?),
             3=>Operation::Prepare(Mode::AuthLogin),4=>Operation::Prepare(Mode::AuthLogout),
             5=>Operation::Prepare(Mode::AuthDiagnostic),6=>Operation::Launch,7=>Operation::Discard,
-            8=>Operation::Poll,_=>return Err(Failure::Invalid),
+            8=>Operation::Poll,9=>Operation::Maintenance(ProfileMaintenance::Create,None),
+            10=>Operation::Maintenance(ProfileMaintenance::Forget,Some(self.selected_profile().ok_or(Failure::Invalid)?.to_owned())),
+            11=>Operation::Recovery,_=>return Err(Failure::Invalid),
         };
-        let prepared=matches!(&op,Operation::Prepare(_));
+        let prepared=matches!(&op,Operation::Prepare(_)|Operation::Maintenance(..)|Operation::Recovery);
         if self.worker.is_none(){
             let (tx,rx)=mpsc::sync_channel(1);
             let config=self.config.clone();let exe=self.exe.clone();
@@ -157,7 +177,15 @@ impl View{
                     rows.push(format!("SHA-256: {}",executable_sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")));
                     rows.push(tr("Review this exact operation, then open the console. Local confirmation is still required.","Revisa esta operación exacta y abre la consola. Sigue siendo necesaria la confirmación local."));
                 }
-            }else if matches!(s.activity,Activity::ReviewReady){rows.push(tr("Review expired or hidden; prepare again.","Revisión caducada u oculta; prepara otra."));}
+                if let Some(ReviewView::Maintenance{store,account,kind})=&s.review{
+                    rows.push(format!("{account} · {kind:?} · {store:?}"));
+                    rows.push(tr("Local maintenance; no provider login or credential deletion. The broker will refuse registered or revoked IDs. NTFS volume flush may require administrator maintenance outside the UI.","Mantenimiento local; sin login ni eliminación de credenciales. El broker rechazará identificadores registrados o revocados. El vaciado NTFS puede requerir mantenimiento administrativo fuera de la interfaz."));
+                }
+                if let Some(ReviewView::Recovery{store,..})=&s.review{
+                    rows.push(format!("{store:?}"));
+                    rows.push(tr("Restart recovery only: confirm the same installation and full restart in the local console. Never releases an uncertain live process.","Solo recuperación tras reinicio: confirma la misma instalación y el reinicio completo en la consola local. No libera un proceso vivo incierto."));
+                }
+            }else if matches!(s.activity,Activity::ReviewReady|Activity::RecoveryReady){rows.push(tr("Review expired or hidden; prepare again.","Revisión caducada u oculta; prepara otra."));}
             if let Some(report)=s.diagnostic.filter(|_|s.diagnostic_until.is_some_and(|t|Instant::now()<t)){
                 rows.push(format!("{}: {:?} · {:?} · identity_present={} · expiry_present={}",tr("CLI diagnostic (unverified)","Diagnóstico CLI (sin verificar)"),report.login,report.plan,report.identity_present,report.expiry_present));
             }
