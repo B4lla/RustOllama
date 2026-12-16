@@ -1,8 +1,8 @@
 //! Trusted local Windows host for the existing F18 credential service.
-//! Deliberately suspended: no provider dispatch, canonical account writes,
+//! Deliberately suspended: canonical identity metadata only, no provider dispatch,
 //! OS credential extraction, IPC authority or new keyring implementation.
 use ai_domain::OwnerId;
-use ai_persistence::{Instance,StoreError};
+use ai_persistence::{Instance,StoreError,ProviderAccountKey,ProviderAccountPage,ProviderAccountSummary};
 use ai_provider_gateway::{
     AccountKey,Scope,
     claude::manual::{authorization::Authority,native::catalog::{self,windows::{
@@ -14,22 +14,36 @@ use ai_provider_gateway::{
 use std::{path::Path,sync::Arc};
 
 #[derive(Debug)]
-pub enum Error { Store(StoreError),Startup(startup::Error),Recovery(recovery::Error),Host(host::Error),Catalog(catalog::Error),Denied }
+pub enum Error { Store(StoreError),Startup(startup::Error),Recovery(recovery::Error),Host(host::Error),Catalog(catalog::Error),Denied,ReconciliationRequired }
 impl From<catalog::Error> for Error{fn from(e:catalog::Error)->Self{Self::Catalog(e)}}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ProfileView{
     pub account:String,
     pub paths_available:bool,
     pub broker_revoked:Option<bool>,
+    /// Metadata-only; this is not current login or authorization.
     pub canonical_registration_available:bool,
+    pub canonical_epoch:Option<u64>,
+    pub canonical_revoked:Option<bool>,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Inventory{
     pub profiles:Vec<ProfileView>,
     pub fixed_fence_ready:bool,
     pub catalog_stamp:Option<[u8;32]>,
+    pub canonical_owner_bound:bool,
     pub recovery_required:bool,
     pub dispatch_held:Option<bool>,
+}
+enum NativeOperation<'a>{
+    Review,
+    Register{expected_epoch:u64},
+    Match(&'a ProviderAccountKey),
+}
+enum NativeResult{
+    Proof([u8;32]),
+    Registered(ProviderAccountKey),
+    Matched(ProviderAccountSummary),
 }
 pub struct WindowsProductCredentials{
     state:Started<WindowsStore>,
@@ -86,17 +100,63 @@ impl WindowsProductCredentials{
         result.check()?;
         Ok(result)
     }
+    /// One-time explicit local binding under the retained suspended broker.
+    /// No implicit owner creation during normal startup or recovery.
+    pub async fn bind_canonical_owner(&mut self,confirmed:bool)->Result<(),Error>{
+        self.check()?;
+        if !confirmed{return Err(Error::Denied);}
+        let Started::Suspended(broker)=&mut self.state else{return Err(Error::Denied);};
+        if broker.available()||broker.dispatch_held(){return Err(Error::Denied);}
+        broker.maintain_once(&SystemClock,0).await.map_err(Error::Host)?;
+        if broker.available()||broker.dispatch_held(){return Err(Error::Denied);}
+        let owner=self.instance.bind_windows_owner(true).await.map_err(Error::Store)?;
+        if &owner!=self.principal.owner(){return Err(Error::ReconciliationRequired);}
+        broker.maintain_once(&SystemClock,0).await.map_err(|_|Error::ReconciliationRequired)?;
+        if broker.available()||broker.dispatch_held(){return Err(Error::ReconciliationRequired);}
+        self.check().map_err(|_|Error::ReconciliationRequired)
+    }
+    /// Historical metadata for the latest epoch, including retired native
+    /// profiles; a page is never a grant and works during F18 recovery.
+    pub async fn canonical_accounts(&self,after:Option<&str>,limit:u32)->Result<ProviderAccountPage,Error>{
+        self.check()?;
+        if self.instance.windows_owner_id().await.map_err(Error::Store)?.as_ref()!=Some(self.principal.owner()){
+            return Err(Error::Denied);
+        }
+        let page=self.instance.list_windows_native_accounts(after,limit).await.map_err(Error::Store)?;
+        self.check()?;
+        Ok(page)
+    }
     /// Merge exact native profiles and anchored F18 deny-list. During
     /// recovery expose unknown broker state, never infer an active account.
     pub async fn inventory(&mut self)->Result<Inventory,Error>{
         self.check()?;
         let root=self.instance.instance_directory();
         let (rows,fixed,stamp)=foreground::inventory(root)?;
+        let owner_bound=self.instance.windows_owner_id().await.map_err(Error::Store)?.as_ref()==Some(self.principal.owner());
+        // Read exact current epochs independently of F18 availability. Keep
+        // the cursor bounded; never mistake truncated inventory for absence.
+        let mut canonical=std::collections::BTreeMap::new();
+        if owner_bound{
+            let mut cursor:Option<String>=None;
+            loop{
+                let page=self.instance.list_windows_native_accounts(cursor.as_deref(),64).await.map_err(Error::Store)?;
+                for record in page.records{
+                    if canonical.insert(record.key.id.clone(),record).is_some()||canonical.len()>4096{return Err(Error::Denied);}
+                }
+                match page.next{
+                    Some(next) if cursor.as_deref().is_none_or(|old|old<next.id.as_str())=>cursor=Some(next.id),
+                    Some(_)=>return Err(Error::Denied),
+                    None=>break,
+                }
+            }
+        }
         let mut profiles=Vec::with_capacity(rows.len());
         let dispatch_held=match &mut self.state{
             Started::Recovery(_)=>{
                 for row in &rows{profiles.push(ProfileView{account:row.account.account.as_str().into(),
-                    paths_available:row.paths_available,broker_revoked:None,canonical_registration_available:false});}
+                    paths_available:row.paths_available,broker_revoked:None,canonical_registration_available:false,
+                    canonical_epoch:canonical.get(row.account.account.as_str()).map(|r|r.key.epoch),
+                    canonical_revoked:canonical.get(row.account.account.as_str()).map(|r|r.revoked_ms.is_some())});}
                 None
             }
             Started::Suspended(broker)=>{
@@ -109,7 +169,10 @@ impl WindowsProductCredentials{
                     let view=broker.account_inventory(now,&row.account,0).await.map_err(Error::Host)?;
                     if view.account!=row.account||view.available||broker.revisions()!=revisions{return Err(Error::Denied);}
                     profiles.push(ProfileView{account:row.account.account.as_str().into(),paths_available:row.paths_available,
-                        broker_revoked:Some(view.revoked),canonical_registration_available:false});
+                        broker_revoked:Some(view.revoked),
+                        canonical_registration_available:owner_bound&&fixed&&row.paths_available&&!view.revoked&&!broker.dispatch_held(),
+                        canonical_epoch:canonical.get(row.account.account.as_str()).map(|r|r.key.epoch),
+                        canonical_revoked:canonical.get(row.account.account.as_str()).map(|r|r.revoked_ms.is_some())});
                 }
                 Some(broker.dispatch_held())
             }
@@ -120,7 +183,7 @@ impl WindowsProductCredentials{
             return Err(Error::Denied);
         }
         self.check()?;
-        Ok(Inventory{profiles,fixed_fence_ready:fixed,catalog_stamp:stamp,recovery_required:self.recovery_required(),dispatch_held})
+        Ok(Inventory{profiles,fixed_fence_ready:fixed,catalog_stamp:stamp,canonical_owner_bound:owner_bound,recovery_required:self.recovery_required(),dispatch_held})
     }
     /// Shared F01/F14 identity proof preflight with F18 checks before and
     /// after. The independent authority must verify official isolated
@@ -128,9 +191,44 @@ impl WindowsProductCredentials{
     /// No SQL write, no canonical epoch, no session authorization.
     pub async fn review_native<A:Authority>(
         &mut self,key:&AccountKey,scope:&Scope,authority:A,
-        mut native_clock:impl FnMut()->Result<u64,catalog::Error>,
+        native_clock:impl FnMut()->Result<u64,catalog::Error>,
     )->Result<[u8;32],Error>{
+        match self.native_operation(key,scope,authority,native_clock,NativeOperation::Review).await?{
+            NativeResult::Proof(proof)=>Ok(proof),_=>Err(Error::Denied),
+        }
+    }
+    /// Publish only the independently reviewed account identity using the
+    /// existing canonical epoch transaction. No authorization to dispatch.
+    /// The caller must be trusted and explicitly confirm this exact account.
+    pub async fn register_native<A:Authority>(
+        &mut self,key:&AccountKey,scope:&Scope,authority:A,expected_epoch:u64,
+        native_clock:impl FnMut()->Result<u64,catalog::Error>,confirmed:bool,
+    )->Result<ProviderAccountKey,Error>{
+        if !confirmed{return Err(Error::Denied);}
+        match self.native_operation(key,scope,authority,native_clock,NativeOperation::Register{expected_epoch}).await?{
+            NativeResult::Registered(epoch)=>Ok(epoch),_=>Err(Error::Denied),
+        }
+    }
+    /// Reconcile exact persisted identity against fresh native and broker
+    /// observations; no capability, session lease or login grant is returned.
+    pub async fn review_registered<A:Authority>(
+        &mut self,key:&AccountKey,scope:&Scope,epoch:&ProviderAccountKey,authority:A,
+        native_clock:impl FnMut()->Result<u64,catalog::Error>,
+    )->Result<ProviderAccountSummary,Error>{
+        if epoch.id!=key.account.as_str(){return Err(Error::Denied);}
+        match self.native_operation(key,scope,authority,native_clock,NativeOperation::Match(epoch)).await?{
+            NativeResult::Matched(row)=>Ok(row),_=>Err(Error::Denied),
+        }
+    }
+    async fn native_operation<A:Authority>(
+        &mut self,key:&AccountKey,scope:&Scope,authority:A,
+        mut native_clock:impl FnMut()->Result<u64,catalog::Error>,operation:NativeOperation<'_>,
+    )->Result<NativeResult,Error>{
         self.check()?;
+        if !matches!(&operation,NativeOperation::Review) &&
+            self.instance.windows_owner_id().await.map_err(Error::Store)?.as_ref()!=Some(self.principal.owner()){
+            return Err(Error::Denied);
+        }
         if &key.owner!=self.principal.owner()||scope.owner!=key.owner||key.provider.as_str()!="claude"{return Err(Error::Denied);}
         let Started::Suspended(broker)=&mut self.state else{return Err(Error::Denied);};
         if broker.available()||broker.dispatch_held(){return Err(Error::Denied);}
@@ -146,7 +244,40 @@ impl WindowsProductCredentials{
         let proof=reviewed.revalidate(&mut native_clock)?;
         let after=SystemClock.now_ms().map_err(Error::Host)?;
         if after<now||after.saturating_sub(before)>=30_000{return Err(Error::Denied);}
-        self.check()?;
-        Ok(proof)
+        // Keep the exact native journal/Authority and exclusive F01 lease
+        // alive across the canonical transaction and its readback.
+        let mut persisted=false;
+        let result=match operation{
+            NativeOperation::Review=>NativeResult::Proof(proof),
+            NativeOperation::Register{expected_epoch}=>{
+                let epoch=self.instance.record_windows_native_account(key.account.as_str(),expected_epoch,proof,after)
+                    .await.map_err(|_|Error::ReconciliationRequired)?;
+                persisted=true;
+                let row=self.instance.match_windows_native_account(&epoch,proof).await
+                    .map_err(|_|Error::ReconciliationRequired)?.ok_or(Error::ReconciliationRequired)?;
+                if row.revoked_ms.is_some()||row.bound_ms>after||epoch.id!=key.account.as_str()||
+                    expected_epoch.checked_add(1)!=Some(epoch.epoch){return Err(Error::ReconciliationRequired);}
+                NativeResult::Registered(epoch)
+            }
+            NativeOperation::Match(epoch)=>{
+                let row=self.instance.match_windows_native_account(epoch,proof).await.map_err(Error::Store)?
+                    .ok_or(Error::Denied)?;
+                // The canonical uniqueness and successor constraints make
+                // an unrevoked epoch the only possible current epoch.
+                if row.revoked_ms.is_some()||row.bound_ms>after{return Err(Error::Denied);}
+                NativeResult::Matched(row)
+            }
+        };
+        let recheck=async{
+            let final_now=SystemClock.now_ms().map_err(Error::Host)?;
+            if final_now<after||final_now.saturating_sub(before)>=30_000{return Err(Error::Denied);}
+            let view=broker.account_inventory(final_now,key,0).await.map_err(Error::Host)?;
+            if &view.account!=key||view.revoked||view.available||broker.dispatch_held()||broker.revisions()!=revisions{return Err(Error::Denied);}
+            if reviewed.revalidate(&mut native_clock)?!=proof{return Err(Error::Denied);}
+            Ok::<(),Error>(())
+        }.await;
+        if let Err(e)=recheck{return Err(if persisted{Error::ReconciliationRequired}else{e});}
+        self.check().map_err(|e|if persisted{Error::ReconciliationRequired}else{e})?;
+        Ok(result)
     }
 }
