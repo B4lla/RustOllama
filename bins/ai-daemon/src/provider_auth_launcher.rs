@@ -551,6 +551,22 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
         let physical_ok = cleanup || check_local();
         approved &= physical_ok;
         let mut confirmation = Approved(approved.then_some(intent.clone()));
+        if intent.step() == Step::PublishAccount {
+            let result = self.endpoint.execute_publication(
+                &intent, &mut confirmation, broker, IO_MS, &mut clock,
+                selection.as_ref(), &check_local,
+            ).await;
+            // Do not admit dispatch after an uncertain SQL result or lost
+            // physical authority. Keep the existing registered stop mechanism.
+            if !physical_ok || (approved && result.is_err()) {
+                let _ = broker.suspend_registered(&SystemClock).await;
+            }
+            return match result {
+                Ok(()) => Ok(Tick::EffectCompleted),
+                Err(crate::provider_auth_intents::Error::Rejected) if !approved && physical_ok => Ok(Tick::Denied),
+                Err(e) => Err(e.into()),
+            };
+        }
         // One clock, sequential samples; no RefCell borrow across await.
         let clock = std::cell::RefCell::new(clock);
         let shared = &clock;

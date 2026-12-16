@@ -474,8 +474,23 @@ impl<'a> Registry<'a> {
         {
             return Err(process::Error::Review);
         }
-        self.recover_ready(journal, store, broker, &review, now)
-            .await
+        let key = self.recover_ready(journal, store, broker, &review, now).await?;
+        let after = clock();
+        if after < now || after >= review.expires_ms || after >= review.snapshot.valid_until_ms {
+            return Err(process::Error::Review);
+        }
+        self.review_existing(journal, store, &review, &key, after).await?;
+        let checked = clock();
+        if checked < after || checked >= review.expires_ms || checked >= review.snapshot.valid_until_ms {
+            return Err(process::Error::Review);
+        }
+        crate::canonical_auth::check_native_broker(broker, &review.snapshot.key, checked)
+            .await.map_err(|_| process::Error::Review)?;
+        let final_now = clock();
+        if final_now < checked || final_now >= review.expires_ms || final_now >= review.snapshot.valid_until_ms {
+            return Err(process::Error::Review);
+        }
+        Ok(key)
     }
     /// Crash after Ready and before F01 publication: no new OAuth launch.
     /// Requires fresh independent review and exact anchored stage readback.
@@ -494,17 +509,29 @@ impl<'a> Registry<'a> {
             .published_registration_receipt(store, &review.snapshot.key)
             .map_err(|_| process::Error::Review)?
             .ok_or(process::Error::Review)?;
-        self.validate_selection(review, &staged)?;
         let view = journal
             .view(&review.snapshot.key)
             .map_err(|_| process::Error::Review)?
             .ok_or(process::Error::Review)?;
-        if view.schema != self.read(&review.snapshot.key)?.schema {
-            return Err(process::Error::Review);
-        }
-        crate::canonical_auth::register_codex(self._db, journal, store, review, 0, now)
-            .await
-            .map_err(|_| process::Error::Review)
+        self.verify_activated_selection(review, &staged, &view)?;
+        let uid = crate::canonical_auth::scope(self._db, &review.snapshot.key, &review.scope)
+            .await.map_err(|_| process::Error::Review)?;
+        let first = ProviderAccountKey { id: review.snapshot.key.account.as_str().into(), epoch: 1 };
+        // A previous publication may have committed before the response was
+        // lost. Read back the exact live epoch rather than issuing it again.
+        let key = if self._db.provider_account(uid, &first).await
+            .map_err(|_| process::Error::Review)?.is_some()
+        {
+            first
+        } else {
+            crate::canonical_auth::register_codex(self._db, journal, store, review, 0, now)
+                .await.map_err(|_| process::Error::Review)?
+        };
+        crate::canonical_auth::review_codex_epoch(self._db, journal, store, review, &key, now)
+            .await.map_err(|_| process::Error::Review)?;
+        crate::canonical_auth::check_native_broker(broker, &review.snapshot.key, now)
+            .await.map_err(|_| process::Error::Review)?;
+        Ok(key)
     }
 }
 /// Independent physical identity and entitlement observation remains mandatory.

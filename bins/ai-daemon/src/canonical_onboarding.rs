@@ -284,32 +284,65 @@ impl<'a, H: Host, S: AnchorStore> Login<'a, H, S> {
     }
     /// Product publication independently matches the anchored registry
     /// receipt and activated profile, including schema. The lab API remains.
-    pub(crate) async fn publish_reviewed(
+    pub(crate) async fn publish_reviewed<B: ai_provider_gateway::credential_vault::OsStore>(
         &mut self,
         review: &SelectionReview,
+        broker: &mut ai_provider_gateway::credential_broker::host::Service<B>,
+        intent_deadline: u64,
         mut clock: impl FnMut() -> u64,
+        check_local: impl Fn() -> bool,
     ) -> Result<ProviderAccountKey> {
         self.require(Step::PublishAccount)?;
         if review.snapshot.key != self.account || review.scope != self.scope {
             return Err(Error::State);
         }
+        let deadline = intent_deadline.min(review.expires_ms).min(review.snapshot.valid_until_ms);
         let before = clock();
+        if !publication_window(before, before, deadline) || !check_local() {
+            return Err(Error::State);
+        }
         let registry = crate::native_registration::Registry::open(self.db).await?;
         let now = clock();
-        if now < before || now >= review.expires_ms {
+        if !publication_window(before, now, deadline) {
             return Err(Error::State);
         }
         let receipt = self.native.activated_receipt(now)?;
         let view = self.native.activated_view(now)?;
         registry.verify_activated_selection(review, &receipt, &view)?;
-        drop(registry);
+        canonical_auth::check_native_broker(broker, &self.account, now).await?;
         let at = clock();
-        if at < now || at >= review.expires_ms
+        if !publication_window(now, at, deadline) || !check_local()
             || self.native.activated_receipt(at)? != receipt
         {
             return Err(Error::State);
         }
-        self.publish(review, at).await
+        // SQL may commit even if the caller loses its result. Do not mark
+        // Published until both stores and the original broker are read back.
+        self.state = State::Reconcile;
+        let key = canonical_auth::register_codex_view(self.db, &view, review, 0, at).await?;
+        let after = clock();
+        if !publication_window(at, after, deadline) || !check_local()
+            || self.native.activated_receipt(after)? != receipt
+        {
+            return Err(Error::State);
+        }
+        let current = self.native.activated_view(after)?;
+        registry.verify_activated_selection(review, &receipt, &current)?;
+        canonical_auth::review_codex_view_epoch(self.db, &current, review, &key, after).await?;
+        let checked = clock();
+        if !publication_window(after, checked, deadline) {
+            return Err(Error::State);
+        }
+        canonical_auth::check_native_broker(broker, &self.account, checked).await?;
+        let final_now = clock();
+        if !publication_window(checked, final_now, deadline) || !check_local()
+            || self.native.activated_receipt(final_now)? != receipt
+        {
+            return Err(Error::State);
+        }
+        self.epoch = Some(key.clone());
+        self.state = State::Published;
+        Ok(key)
     }
     /// Abort is not logout or proof that the reservation was released.
     pub async fn abort(&mut self, timeout: u64) -> Result<onboarding::Exit> {
@@ -320,9 +353,20 @@ impl<'a, H: Host, S: AnchorStore> Login<'a, H, S> {
         Ok(exit)
     }
 }
+fn publication_window(previous: u64, now: u64, deadline: u64) -> bool {
+    previous <= now && now < deadline
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn publication_window_rejects_regression_and_expiry() {
+        assert!(publication_window(10, 10, 11));
+        assert!(publication_window(10, 11, 12));
+        assert!(!publication_window(10, 9, 12));
+        assert!(!publication_window(10, 12, 12));
+        assert!(!publication_window(10, 13, 12));
+    }
     #[test]
     fn no_login_without_exact_phase_or_publication() {
         assert!(!allows(

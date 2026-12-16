@@ -81,4 +81,12 @@ Actualizar este inventario al terminar cada bloque y enlazar los detalles existe
 - Detectado hash previo desactualizado en provider_auth_launcher.rs; contenido confirmado con lectura directa del blob. Recalcular exclusivamente entradas de archivos modificados; no certificar el manifiesto completo.
 - Pendiente R1.3: revisar gates F18/identidad alrededor de publicación F01 (post-write y recuperación), contrastar catálogo/revocación/logout de codex_accounts con canonical_auth y conectar consumidores exclusivos sin duplicar; reconciliar restantes divergencias #11/#32. Build, pruebas y aceptación no ejecutados.
 
-Siguiente incremento: R1.3, publicación y reconciliación de cuentas, inventario/selección y recuperación. R1 sigue abierto.
+## R1.3 — publicación y recuperación canónica de cuentas
+
+- Se reutiliza review_codex_view_epoch, extraído de review_codex_epoch, para comprobar el epoch vigente, proof nativo, suscripción y revocación tras la escritura F01. Sin nuevo registro.
+- El endpoint consume la misma intención autenticada; la publicación productiva exige el broker original, vista/recibo durable, plazo de la intención y de la selección y revisión física antes y después de SQL. El estado permanece Reconcile hasta completar el readback; si falla una publicación aprobada, el launcher solicita suspensión registrada. La API lab se conserva separada.
+- Recuperación Ready distingue cuenta ausente de epoch 1 ya publicado: el segundo caso solo verifica el registro existente, sin volver a crear una cuenta. El recorrido recover_account vuelve a comprobar reloj, selección, journal y broker con muestras frescas. El helper histórico recover_ready recibe una muestra fija: no sustituye al recorrido completo con reloj.
+- Regresión escrita del límite temporal; no ejecutada. La incertidumbre de cancelación física, suspensiones que fallen, autoridad de despliegue y recuperación de extremo a extremo siguen pendientes. No se afirma que la publicación esté atómica entre F01 y F18.
+- Pendiente R1.4: reconciliar catálogo y selección de cuentas; comparar revocación/logout con #32/#11, evitando duplicar canonical_auth y el supervisor. Revisar también consumidores de Windows y bloqueo de admisión tras publicación incierta.
+
+Siguiente incremento: R1.4. R1 sigue abierto; ninguna PR original cerrada ni rama fusionada.

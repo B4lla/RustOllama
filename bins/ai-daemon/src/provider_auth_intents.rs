@@ -309,17 +309,7 @@ impl<'a, H: Host, S: AnchorStore> Endpoint<'a, H, S> {
         review: Option<&SelectionReview>,
         require_registry: bool,
     ) -> Result<(), Error> {
-        let allowed = self.allowed();
-        let now = clock();
-        self.queue.consume(intent, now, &allowed, authority)?;
-        let after = clock();
-        if after < now || after >= intent.expires_ms {
-            return Err(Error::Rejected);
-        }
-        let timeout = timeout.min(intent.expires_ms - after);
-        if timeout == 0 {
-            return Err(Error::Rejected);
-        }
+        let timeout = self.consume_reviewed(intent, authority, timeout, &mut clock)?;
         let result = match intent.step {
             wire::Step::Initialize => self.login.initialize(timeout, &mut clock).await,
             wire::Step::CheckAccount => self.login.read_account(timeout, &mut clock).await,
@@ -335,15 +325,55 @@ impl<'a, H: Host, S: AnchorStore> Endpoint<'a, H, S> {
             wire::Step::PublishAccount => {
                 let review = review.ok_or(Error::Rejected)?;
                 if require_registry {
-                    self.login.publish_reviewed(review, &mut clock).await.map(|_| ())
-                } else {
-                    self.login.publish(review, clock()).await.map(|_| ())
+                    // Product publication must use the broker-aware entry.
+                    return Err(Error::Rejected);
                 }
+                self.login.publish(review, clock()).await.map(|_| ())
             }
             wire::Step::Abort => self.login.abort(timeout).await.map(|_| ()),
             wire::Step::Unknown => return Err(Error::Rejected),
         };
         result.map_err(Error::Controller)
+    }
+
+    fn consume_reviewed(
+        &mut self,
+        intent: &Intent,
+        authority: &mut impl Confirmation,
+        timeout: u64,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<u64, Error> {
+        let allowed = self.allowed();
+        let now = clock();
+        self.queue.consume(intent, now, &allowed, authority)?;
+        let after = clock();
+        if after < now || after >= intent.expires_ms {
+            return Err(Error::Rejected);
+        }
+        let remaining = timeout.min(intent.expires_ms - after);
+        if remaining == 0 { return Err(Error::Rejected); }
+        Ok(remaining)
+    }
+
+    /// The product launcher retains the original broker; the wire can only
+    /// propose the single-use publication intent.
+    pub(crate) async fn execute_publication<B: ai_provider_gateway::credential_vault::OsStore>(
+        &mut self,
+        intent: &Intent,
+        authority: &mut impl Confirmation,
+        broker: &mut ai_provider_gateway::credential_broker::host::Service<B>,
+        timeout: u64,
+        mut clock: impl FnMut() -> u64,
+        review: Option<&SelectionReview>,
+        check_local: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        if intent.step != wire::Step::PublishAccount {
+            return Err(Error::Rejected);
+        }
+        self.consume_reviewed(intent, authority, timeout, &mut clock)?;
+        self.login.publish_reviewed(
+            review.ok_or(Error::Rejected)?, broker, intent.expires_ms, &mut clock, check_local,
+        ).await.map(|_| ()).map_err(Error::Controller)
     }
 }
 type ResultEvidence = Result<EvidenceId, process::Error>;

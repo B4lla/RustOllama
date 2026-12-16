@@ -225,9 +225,22 @@ pub async fn review_codex_epoch(
     now: u64,
 ) -> Result<()> {
     let v = codex_review(journal, store, selection, now)?;
+    review_codex_view_epoch(db, &v, selection, epoch, now).await
+}
+
+/// Shared F01 readback for an already reviewed anchored native view.
+/// Never inserts, renews or changes an account.
+pub(super) async fn review_codex_view_epoch(
+    db: &Instance,
+    v: &View,
+    selection: &SelectionReview,
+    epoch: &ProviderAccountKey,
+    now: u64,
+) -> Result<()> {
+    validate_codex_view(v, selection, now)?;
     let key = &selection.snapshot.key;
     let uid = scope(db, key, &selection.scope).await?;
-    let record = match_codex(db, uid, key, epoch, &v, v.generation).await?;
+    let record = match_codex(db, uid, key, epoch, v, v.generation).await?;
     if record.revoked_ms.is_some()
         || record.bound_ms > now
         || record.billing != ai_persistence::BillingKind::Subscription
