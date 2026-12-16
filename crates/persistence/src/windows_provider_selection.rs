@@ -14,7 +14,11 @@ pub struct ProviderSelection{
     pub state:SelectionState,
 }
 const READ:&str="SELECT r.revision,r.account_id,r.account_epoch,r.recorded_ms,
- CASE WHEN NOT EXISTS(SELECT 1 FROM owner_preference_scope s JOIN conversation_project b ON b.owner_id=s.owner_id AND b.project_id=s.project_id JOIN conversation_session cs ON cs.owner_id=b.owner_id AND cs.conversation_id=b.conversation_id AND cs.session_id=s.id WHERE s.owner_id=r.owner_id AND s.kind=3 AND s.id=r.session_id AND s.live=1) THEN 'closed'
+ CASE WHEN NOT EXISTS(SELECT 1 FROM conversation_session s JOIN conversation c USING(owner_id,conversation_id)
+ JOIN conversation_project b USING(owner_id,conversation_id)
+ JOIN owner_project p USING(owner_id,project_id)
+ JOIN owner_workspace w USING(owner_id,workspace_id)
+ WHERE s.owner_id=r.owner_id AND s.session_id=r.session_id AND s.closed_ms IS NULL AND c.deleted_ms IS NULL AND p.retired=0 AND w.retired=0) THEN 'closed'
  WHEN r.recorded_ms>?3 THEN 'future'
  WHEN EXISTS(SELECT 1 FROM provider_session_binding b WHERE b.owner_id=r.owner_id AND b.session_id=r.session_id) THEN 'bound'
  WHEN r.account_id IS NULL THEN 'cleared'

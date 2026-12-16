@@ -588,7 +588,24 @@ impl View{
                 "Solo metadatos locales; cero herramientas efectivas, sin endpoints, ejecución, conexión ni persistencia.").into());
         }
         #[cfg(all(windows,feature="windows-product-ipc"))]
-        if p==Panel::Providers{if let Some(v)=&self.native_auth{rows.extend(v.lines(l));}}
+        if p==Panel::Providers{if let Some(v)=&self.native_auth{
+            rows.extend(v.lines(l));
+            // Join only display metadata from the captured canonical page.
+            // A missing row on a page is not evidence of no registration.
+            if let Some(id)=v.selected_profile(){
+                if let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result{
+                    let matches:Vec<_>=page.accounts.iter().filter(|a|a.id==id&&a.provider=="claude").collect();
+                    if matches.is_empty(){
+                        rows.push(tr(l,"Selected native profile: no matching canonical account on this page.","Perfil nativo seleccionado: sin cuenta canónica coincidente en esta página.").into());
+                    }else{
+                        for a in matches{
+                            let state=if a.revoked_ms.is_some(){tr(l,"revoked","revocada")}else{tr(l,"recorded","registrada")};
+                            rows.push(format!("{}: {} / {} · {state}",tr(l,"Matching canonical identifier (not login proof)","Identificador canónico coincidente (no prueba de login)"),a.id,a.epoch));
+                        }
+                    }
+                }
+            }
+        }}
         if self.auth_panel(p){rows.push(tr(l,"Cancelling a local read does not withdraw a submitted intent. Refresh status to withdraw explicitly.","Cancelar una lectura local no retira una solicitud enviada. Actualiza el estado para retirarla explícitamente.").into());}
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}

@@ -21,8 +21,8 @@ pub struct ProfileView{
     pub account:String,
     pub paths_available:bool,
     pub broker_revoked:Option<bool>,
-    /// Metadata-only; this is not current login or authorization.
-    pub canonical_registration_available:bool,
+    /// Structural prerequisites only, never independent identity proof.
+    pub canonical_preflight_ready:bool,
     pub canonical_epoch:Option<u64>,
     pub canonical_revoked:Option<bool>,
 }
@@ -67,7 +67,7 @@ impl WindowsProductCredentials{
         verify_product_store(&principal,&root)?;
         // Require existing product lock; no implicit new installation.
         if !std::fs::symlink_metadata(root.join("instance.lock")).map_err(|_|Error::Denied)?.is_file(){return Err(Error::Denied);}
-        let db=Instance::open(&root).await.map_err(Error::Store)?;
+        let db=Instance::open_existing(&root).await.map_err(Error::Store)?;
         verify_product_store(&principal,&root)?;
         let (instance,configuration)=db.attach_windows_credential_host(installation,boundary_confirmed).await.map_err(Error::Store)?;
         verify_product_store(&principal,&root)?;
@@ -253,7 +253,7 @@ impl WindowsProductCredentials{
         let dispatch_held=match &mut self.state{
             Started::Recovery(_)=>{
                 for row in &rows{profiles.push(ProfileView{account:row.account.account.as_str().into(),
-                    paths_available:row.paths_available,broker_revoked:None,canonical_registration_available:false,
+                    paths_available:row.paths_available,broker_revoked:None,canonical_preflight_ready:false,
                     canonical_epoch:canonical.get(row.account.account.as_str()).map(|r|r.key.epoch),
                     canonical_revoked:canonical.get(row.account.account.as_str()).map(|r|r.revoked_ms.is_some())});}
                 None
@@ -269,7 +269,7 @@ impl WindowsProductCredentials{
                     if view.account!=row.account||view.available||broker.revisions()!=revisions{return Err(Error::Denied);}
                     profiles.push(ProfileView{account:row.account.account.as_str().into(),paths_available:row.paths_available,
                         broker_revoked:Some(view.revoked),
-                        canonical_registration_available:owner_bound&&fixed&&row.paths_available&&!view.revoked&&!broker.dispatch_held(),
+                        canonical_preflight_ready:owner_bound&&fixed&&row.paths_available&&!view.revoked&&!broker.dispatch_held(),
                         canonical_epoch:canonical.get(row.account.account.as_str()).map(|r|r.key.epoch),
                         canonical_revoked:canonical.get(row.account.account.as_str()).map(|r|r.revoked_ms.is_some())});
                 }
@@ -283,6 +283,63 @@ impl WindowsProductCredentials{
         }
         self.check()?;
         Ok(Inventory{profiles,fixed_fence_ready:fixed,catalog_stamp:stamp,canonical_owner_bound:owner_bound,recovery_required:self.recovery_required(),dispatch_held})
+    }
+    /// Resolve an exact current selection candidate. This is a read-only
+    /// preview, never a proof, automatic account fallback or dispatch grant.
+    pub async fn selection_candidate(&mut self,session:&SessionId,epoch:&ProviderAccountKey,expected_revision:u64)
+        ->Result<Scope,Error>{
+        self.metadata_ready().await?;
+        let scope=self.session_scope(session).await?;
+        let row=self.instance.windows_provider_account(epoch).await.map_err(Error::Store)?.ok_or(Error::Denied)?;
+        let now=SystemClock.now_ms().map_err(Error::Host)?;
+        if row.provider!=ai_persistence::ProviderKind::Claude||row.billing!=ai_persistence::BillingKind::Subscription||
+            row.revoked_ms.is_some()||row.bound_ms>now{return Err(Error::Denied);}
+        let current=self.instance.list_windows_native_accounts(None,64).await.map_err(Error::Store)?;
+        // The exact epoch lookup is not enough: prove this is the latest
+        // epoch via bounded keyset pagination, without choosing alternatives.
+        let mut page=current;
+        let mut pages=0;
+        loop{
+            if let Some(record)=page.records.iter().find(|r|r.key.id==epoch.id){
+                if record.key!=*epoch||record.revoked_ms.is_some(){return Err(Error::Denied);}
+                break;
+            }
+            if page.records.last().is_some_and(|r|r.key.id.as_str()>epoch.id.as_str()){return Err(Error::Denied);}
+            let next=page.next.ok_or(Error::Denied)?;
+            pages+=1;if pages>=64{return Err(Error::Denied);}
+            page=self.instance.list_windows_native_accounts(Some(&next.id),64).await.map_err(Error::Store)?;
+            if page.records.first().is_none_or(|r|r.key.id.as_str()<=next.id.as_str()){return Err(Error::Denied);}
+        }
+        let selection=self.instance.windows_provider_selection(session,now).await.map_err(Error::Store)?;
+        if selection.as_ref().map_or(0,|s|s.revision)!=expected_revision||
+            selection.as_ref().is_some_and(|s|matches!(s.state,SelectionState::SessionUnavailable|SelectionState::ProviderBound|SelectionState::NotYetObserved)||s.account.as_ref()==Some(epoch)){
+            return Err(Error::Denied);
+        }
+        let inventory=self.inventory().await?;
+        if inventory.recovery_required||inventory.dispatch_held!=Some(false)||!inventory.fixed_fence_ready||
+            !inventory.profiles.iter().any(|r|r.account==epoch.id&&r.canonical_epoch==Some(epoch.epoch)&&
+                r.canonical_revoked==Some(false)&&r.canonical_preflight_ready){return Err(Error::Denied);}
+        self.session_folder(session).await?;
+        if self.session_scope(session).await?!=scope{return Err(Error::Denied);}
+        self.check()?;
+        Ok(scope)
+    }
+    /// Forget a never-registered native profile only. Retain its home,
+    /// credentials and retired path; no deletion, logout or canonical
+    /// revocation is inferred. Registered history requires a separate
+    /// reconciliation flow, not this maintenance operation.
+    pub async fn forget_unregistered_profile(&mut self,id:ai_provider_gateway::AccountId,confirmed:bool)->Result<(),Error>{
+        if !confirmed{return Err(Error::Denied);}
+        self.mutation_ready().await?;
+        let inventory=self.inventory().await?;
+        if !inventory.fixed_fence_ready||inventory.dispatch_held!=Some(false)||
+            !inventory.profiles.iter().any(|r|r.account==id.as_str()&&r.canonical_epoch.is_none()&&r.broker_revoked==Some(false)){
+            return Err(Error::Denied);
+        }
+        // The exclusive F01 lease remains held across the local
+        // confirmation and catalogue commit. No alternate canonical writer.
+        ai_provider_gateway::claude::manual::native::catalog::windows::maintenance::forget_private_profile(self.instance.instance_directory(),id)?;
+        self.check().map_err(|_|Error::ReconciliationRequired)
     }
     /// Shared F01/F14 identity proof preflight with F18 checks before and
     /// after. The independent authority must verify official isolated
@@ -324,8 +381,8 @@ impl WindowsProductCredentials{
     /// Persist an explicitly selected registered account, under the same
     /// native and physical project leases as the exact proof review.
     pub async fn select_account<A:Authority>(&mut self,key:&AccountKey,session:&SessionId,epoch:&ProviderAccountKey,expected_revision:u64,authority:A,native_clock:impl FnMut()->Result<u64,catalog::Error>,confirmed:bool)->Result<ProviderSelection,Error>{
-        if !confirmed||epoch.id!=key.account.as_str(){return Err(Error::Denied);}
-        let scope=self.session_scope(session).await?;
+        if !confirmed||epoch.id!=key.account.as_str()||&key.owner!=self.principal.owner()||key.provider.as_str()!="claude"{return Err(Error::Denied);}
+        let scope=self.selection_candidate(session,epoch,expected_revision).await?;
         match self.native_operation(key,&scope,authority,native_clock,NativeOperation::Select{epoch,session,expected_revision}).await?{
             NativeResult::Selected(selection)=>Ok(selection),_=>Err(Error::Denied),
         }

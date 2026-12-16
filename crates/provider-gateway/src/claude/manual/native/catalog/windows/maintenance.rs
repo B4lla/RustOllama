@@ -172,7 +172,7 @@ fn profile_directory_name(account:&crate::AccountId,nonce:[u8;32])->Result<Strin
 pub fn create_private_profile(root: &Path, id: crate::AccountId) -> Result<(),Error> {
     use catalog::{Catalog, Profile, MAX_PROFILES, within, overlap};
     let (root,principal,mut journal)=open(root)?;
-    fixed_fence::check_idle(&root)?;
+    let stamp=fixed_fence::idle_stamp(&root)?.ok_or(Error::Missing)?;
     let owner=principal.owner().clone();
     let key=crate::AccountKey{owner:owner.clone(),provider:crate::ProviderId::parse("claude").map_err(|_|Error::Identity)?,account:id};
     let committed=catalog::read_catalog(&root)?;
@@ -190,16 +190,15 @@ pub fn create_private_profile(root: &Path, id: crate::AccountId) -> Result<(),Er
         decoded.retired_homes.iter().any(|home|overlap(&proposed,home)) { return Err(Error::Path); }
     let mut hash=Sha256::new();
     hash.update(b"rustollama-windows-create-profile-v1");
-    hash.update(token(&root,&principal,committed.as_deref(),fixed_fence::idle_stamp(&root)?)?.as_bytes());
+    hash.update(token(&root,&principal,committed.as_deref(),Some(stamp))?.as_bytes());
     hash.update((key.account.as_str().len() as u64).to_le_bytes());
     hash.update(key.account.as_str().as_bytes());
     hash.update(nonce);
     let confirmation=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
-    let stamp=fixed_fence::idle_stamp(&root)?;
     println!("Create new private Claude profile {} at {:?}. No login.",key.account.as_str(),proposed);
     prompt_exact("Confirm exact profile creation",&format!("CREATE PROFILE {confirmation}"))?;
     check(&root,&principal,&journal)?;
-    if catalog::read_catalog(&root)?!=committed || fixed_fence::idle_stamp(&root)?!=stamp { return Err(Error::Uncertain); }
+    if catalog::read_catalog(&root)?!=committed || fixed_fence::idle_stamp(&root)?!=Some(stamp) { return Err(Error::Uncertain); }
     let barrier=VolumeBarrier::open(&root)?;
     let callback_owner=owner.clone();
     journal.require_windows_flush(move|root|{
@@ -236,4 +235,43 @@ pub fn create_private_profile(root: &Path, id: crate::AccountId) -> Result<(),Er
     acl::check_store(&principal,&root)?;
     c.ready()?;
     Ok(())
+}
+
+/// Local maintenance for an unregistered profile. The trusted product
+/// host must independently prove absence of canonical registration and
+/// retain its exclusive lease. The native home is never deleted.
+pub fn forget_private_profile(root:&Path,id:crate::AccountId)->Result<(),Error>{
+    let (root,principal,mut journal)=open(root)?;
+    let stamp=fixed_fence::idle_stamp(&root)?.ok_or(Error::Missing)?;
+    let owner=principal.owner().clone();
+    let key=crate::AccountKey{owner:owner.clone(),provider:crate::ProviderId::parse("claude").map_err(|_|Error::Identity)?,account:id};
+    let committed=catalog::read_catalog(&root)?;
+    let decoded=catalog::decode_catalog(&root,&owner,committed.as_deref())?;
+    if !decoded.profiles.values.iter().any(|p|p.account==key){return Err(Error::Missing);}
+    let mut hash=Sha256::new();
+    hash.update(b"rustollama-windows-forget-profile-v1");
+    hash.update(token(&root,&principal,committed.as_deref(),Some(stamp))?.as_bytes());
+    hash.update((key.account.as_str().len() as u64).to_le_bytes());
+    hash.update(key.account.as_str().as_bytes());
+    let confirmation=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    println!("Forget native profile {}. Files, credentials, provider login and retired home are retained.",key.account.as_str());
+    prompt_exact("Confirm exact profile removal",&format!("FORGET PROFILE {confirmation}"))?;
+    check(&root,&principal,&journal)?;
+    if catalog::read_catalog(&root)?!=committed||fixed_fence::idle_stamp(&root)?!=Some(stamp){return Err(Error::Uncertain);}
+    let barrier=VolumeBarrier::open(&root)?;
+    let callback_owner=owner.clone();
+    journal.require_windows_flush(move|root|{
+        let p=Principal::current().map_err(|_|catalog::journal::Error::Io)?;
+        if p.owner()!=&callback_owner{return Err(catalog::journal::Error::Path);}
+        acl::check_store(&p,root).map_err(|_|catalog::journal::Error::Io)?;
+        barrier.flush(root).map_err(|_|catalog::journal::Error::Io)?;
+        acl::check_store(&p,root).map_err(|_|catalog::journal::Error::Io)
+    }).map_err(|_|Error::Uncertain)?;
+    let mut c=catalog::Catalog::open(journal,owner.clone())?;
+    c.windows_private=true;
+    c.profiles.require_windows_private(owner);
+    c.remove(&key)?;
+    acl::check_store(&principal,&root)?;
+    principal.recheck()?;
+    c.ready()
 }

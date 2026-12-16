@@ -134,6 +134,7 @@ impl View{
         self.worker.as_ref().ok_or(Failure::Io)?.try_send(Work{generation,op,reply}).map_err(|_|{self.lost=true;Failure::Io})?;
         self.pending=Some(Pending{rx,requested:Instant::now(),prepared,visible:true});Ok(())
     }
+    pub(crate) fn selected_profile(&self)->Option<&str>{self.snapshot.as_ref()?.selection.as_ref().map(|s|s.account().as_str())}
     pub(crate) fn lines(&self,l:Locale)->Vec<String>{
         let tr=|en:&str,es:&str|if l==Locale::En{en.to_owned()}else{es.to_owned()};
         let mut rows=vec![tr("Native Claude profiles · local console only","Perfiles nativos de Claude · solo consola local")];

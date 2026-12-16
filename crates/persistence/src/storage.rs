@@ -920,7 +920,15 @@ impl Instance {
     }
     /// Open an existing database; refuse unknown schema instead of migrating blindly.
     pub async fn open(dir: &Path) -> Result<Self> {
-        let lease = lease(dir)?;
+        Self::open_with_lease(dir,lease(dir)?).await
+    }
+    /// Existing instance only: do not recreate a removed lock during
+    /// trusted product credential startup.
+    #[cfg(windows)]
+    pub async fn open_existing(dir:&Path)->Result<Self>{
+        Self::open_with_lease(dir,lease_with_create(dir,false)?).await
+    }
+    async fn open_with_lease(dir:&Path,lease:Lease)->Result<Self>{
         if !validate_db_files(dir)? {
             return Err(StoreError::MissingDatabase);
         }

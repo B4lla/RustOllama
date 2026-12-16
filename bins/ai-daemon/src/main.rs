@@ -14,6 +14,8 @@ mod claude_profiles;
 mod claude_windows_profiles;
 #[cfg(all(windows, feature = "windows-product-ipc"))]
 mod windows_catalogue_child;
+#[cfg(all(windows,feature="windows-product-credentials"))]
+mod windows_product_setup;
 #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
 mod claude_read;
 #[cfg(target_os = "linux")]
@@ -240,6 +242,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             print!("{}", claude_profiles::HELP);
             #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
             print!("{}", claude_windows_profiles::HELP);
+            #[cfg(all(windows,feature="windows-product-credentials"))]
+            print!("{}",windows_product_setup::HELP);
             #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
             println!("  ai-daemon lab-claude-recover-socket <dir> --confirm (offline only)");
             #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
@@ -871,6 +875,11 @@ async fn main() -> ExitCode {
     #[cfg(all(windows,feature="windows-product-ipc"))]
     if args.first().is_some_and(|s|s=="lab-win-product-catalogue-child"){
         return if windows_catalogue_child::run(&args).await.is_ok(){ExitCode::SUCCESS}else{ExitCode::FAILURE};
+    }
+    #[cfg(all(windows,feature="windows-product-credentials"))]
+    match windows_product_setup::run(&args).await {
+        Ok(true)=>return ExitCode::SUCCESS,Ok(false)=>{},
+        Err(error)=>{eprintln!("ai-daemon: {error}");return ExitCode::FAILURE;}
     }
     #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
     match claude_windows_profiles::run(&args).await {
