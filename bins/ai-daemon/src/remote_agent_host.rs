@@ -8,11 +8,15 @@ use ai_persistence::{AgentStop, CasPhysicalLimits, DelegatedResultDraft, Delegat
     SnapshotDraft, StoreError, TransferDraft};
 use sha2::{Digest, Sha256};
 
+mod custody;
+pub use custody::{CustodySlot, RecoveryObservation};
+
 #[derive(Debug)]
 pub enum Error {
     Binding,
     Store(StoreError),
     Runner(ai_node_agent::remote_runner::Error),
+    Custody(crate::agent_catalog::Error),
     /// The caller must reconcile the original runner and durable attempt.
     Uncertain,
 }
@@ -21,6 +25,13 @@ impl From<StoreError> for Error {
 }
 impl From<ai_node_agent::remote_runner::Error> for Error {
     fn from(e: ai_node_agent::remote_runner::Error) -> Self { Self::Runner(e) }
+}
+
+impl From<crate::agent_catalog::Error> for Error {
+    fn from(e: crate::agent_catalog::Error) -> Self { Self::Custody(e) }
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self { Self::Custody(crate::agent_catalog::Error::Io(e)) }
 }
 
 /// The trusted host supplies the exact reviewed job and mapping evidence
@@ -99,6 +110,8 @@ pub struct BoundAttempt {
     fence: DelegationFence,
     binding: RemoteAgentBinding,
     start: Start,
+    custody: CustodySlot,
+    checkpoint: custody::Record,
 }
 impl BoundAttempt {
     /// Called only after logical Runner::start_prepared, before dispatch.
@@ -109,14 +122,14 @@ impl BoundAttempt {
         db: &mut Instance, runner: &mut Runner, uid: u32, session: &SessionId,
         parent: &RunId, key: &DelegationAttemptKey, fence: &DelegationFence,
         start: &Start, snapshot: SnapshotDraft, transfer: TransferDraft,
-        review: Reviewed<'_>, f01_clock: impl Fn() -> u64,
+        review: Reviewed<'_>, custody: CustodySlot, f01_clock: impl Fn() -> u64,
     ) -> Result<Self, Error> {
         let result = async {
             let status = runner.status().ok_or(Error::Binding)?;
             if status.start != *start || status.phase != Phase::Starting {
                 return Err(Error::Binding);
             }
-            let _ = runner.active_snapshot_path(start)?;
+            let path = runner.active_snapshot_path(start)?;
             let j = &start.job;
             // Host-reviewed mapping still has to agree with the canonical
             // session, parent, attempt, policy, task and model selection.
@@ -126,17 +139,23 @@ impl BoundAttempt {
             {
                 return Err(Error::Binding);
             }
+            // Create the recoverable path reference before the F01 intent.
+            // If either write is uncertain, keep both holds and the marker.
+            let checkpoint = custody.prepare(db, uid, session, parent, key, &snapshot,
+                review.authenticated_spki, protocol_binding(start, &review)?, path)?;
+            let locator = checkpoint.locator()?;
             let binding = RemoteAgentBinding {
                 snapshot, transfer, authenticated_spki: review.authenticated_spki,
-                protocol_binding: protocol_binding(start, &review)?,
+                protocol_binding: locator.protocol_binding,
             };
             db.record_remote_agent_started(uid, session, parent, key, fence, &binding, f01_clock()).await?;
             // No replay or launch on uncertain commit/readback.
             check_scope(db, uid, session, j).await?;
             db.running_remote_agent_lease(uid, session, parent, key, fence, &binding, f01_clock()).await?;
+            custody.require_present(db, uid, &checkpoint)?;
             Ok(Self {
                 uid, session: session.clone(), parent: parent.clone(), key: key.clone(),
-                fence: fence.clone(), binding, start: start.clone(),
+                fence: fence.clone(), binding, start: start.clone(), custody, checkpoint,
             })
         }.await;
         if result.is_err() && runner.status().is_some_and(|s| s.start == *start) {
@@ -156,6 +175,7 @@ impl BoundAttempt {
             return Err(Error::Binding);
         }
         let result = async {
+            self.custody.require_present(db, self.uid, &self.checkpoint)?;
             check_scope(db, self.uid, &self.session, &self.start.job).await?;
             Ok::<_, Error>(db.running_remote_agent_lease(self.uid, &self.session, &self.parent,
                 &self.key, &self.fence, &self.binding, f01_clock()).await?)
@@ -184,6 +204,7 @@ impl BoundAttempt {
             || report.cleanup_evidence == [0; 32] {
             return Err(Error::Binding);
         }
+        self.custody.require_absent(db, self.uid, &self.checkpoint)?;
         match report.final_state {
             RunState::Completed => {
                 check_scope(db, self.uid, &self.session, &self.start.job).await?;
@@ -199,8 +220,11 @@ impl BoundAttempt {
                     artifact_id: artifact_id.into(), tokens: report.confirmed_tokens,
                     release_evidence: report.cleanup_evidence,
                 };
-                Ok(Some(db.record_remote_agent_result(self.uid, &self.session, &self.parent,
-                    &self.key, &self.fence, &self.binding, &d, text, now, limits).await?))
+                let result = db.record_remote_agent_result(self.uid, &self.session, &self.parent,
+                    &self.key, &self.fence, &self.binding, &d, text, now, limits).await?;
+                self.custody.clear_bound(db, self.uid, &self.checkpoint, report.cleanup_evidence,
+                    Some(result), None, now).await?;
+                Ok(Some(result))
             }
             RunState::Failed | RunState::Cancelled | RunState::Interrupted => {
                 if report.text.is_some() || report.result_sha256.is_some() || report.completion.is_some() {
@@ -212,6 +236,8 @@ impl BoundAttempt {
                     else { AgentStop::Failed };
                 db.reconcile_remote_agent_stop(self.uid, &self.session, &self.parent, &self.key,
                     &self.binding, stop, report.cleanup_evidence, now).await?;
+                self.custody.clear_bound(db, self.uid, &self.checkpoint, report.cleanup_evidence,
+                    None, Some(stop), now).await?;
                 Ok(None)
             }
             _ => Err(Error::Binding),

@@ -15,6 +15,8 @@ use ai_domain::{RunId, SessionId};
 use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, Transaction};
 
+mod recovery;
+
 const MAX_RESULT: u64 = 65536;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentStop {
@@ -65,6 +67,26 @@ impl RemoteAgentBinding {
         }
         Ok(h.finalize().into())
     }
+}
+/// Nonsecret locator retained by the local custody checkpoint. F01
+/// reconstructs every immutable reservation/snapshot field; no caller can
+/// substitute a placement, policy, transfer or terminal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAgentRecoveryRef {
+    pub task: String,
+    pub attempt: String,
+    pub lease_id: String,
+    pub snapshot_id: String,
+    pub authenticated_spki: [u8; 32],
+    pub protocol_binding: [u8; 32],
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteAgentRecoveryStatus {
+    /// Holds remain. bound=false means no running event was ever committed,
+    /// not physical absence or proof that an external host did nothing.
+    Held { bound: bool },
+    Stopped { bound: bool, stop: AgentStop, evidence: [u8; 32], recorded_ms: u64 },
+    ResultRecorded { result_hash: [u8; 32], evidence: [u8; 32], recorded_ms: u64 },
 }
 pub struct DelegatedResultContent {
     pub task: String,

@@ -500,6 +500,13 @@ fn remote_binding(
         protocol_binding: [5; 32],
     })
 }
+fn recovery_ref(k: &DelegationAttemptKey, b: &RemoteAgentBinding) -> RemoteAgentRecoveryRef {
+    RemoteAgentRecoveryRef {
+        task: k.task.clone(), attempt: k.attempt.clone(), lease_id: k.lease.id.clone(),
+        snapshot_id: b.snapshot.id.clone(), authenticated_spki: b.authenticated_spki,
+        protocol_binding: b.protocol_binding,
+    }
+}
 #[tokio::test]
 async fn remote_first_atomic_reservation_result_review_and_fan_in() -> TestResult {
     let (dir, mut db) = fixture().await?;
@@ -691,6 +698,10 @@ async fn remote_first_atomic_reservation_result_review_and_fan_in() -> TestResul
             physical_limits(),
         )
         .await?;
+    let locator = recovery_ref(&a, &binding);
+    assert_eq!(db.inspect_remote_agent_recovery(UID, &s, &r, &locator, 114).await?,
+        RemoteAgentRecoveryStatus::ResultRecorded { result_hash: hash, evidence: H, recorded_ms: 114 });
+    assert!(db.reconcile_remote_agent_recovery_stop(UID, &s, &r, &locator, AgentStop::Failed, H, 114).await.is_err());
     assert_eq!(db.list_snapshot_leases(UID, &binding.snapshot.workspace, None, 10).await?.records[0].released_ms, Some(114));
     assert_eq!(db.list_resource_reservations(UID, "remote", None, 10).await?.records[0].released_ms, Some(114));
     assert!(
@@ -721,6 +732,8 @@ async fn remote_first_atomic_reservation_result_review_and_fan_in() -> TestResul
     );
     db.close().await;
     let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.inspect_remote_agent_recovery(UID, &s, &r, &locator, 116).await?,
+        RemoteAgentRecoveryStatus::ResultRecorded { result_hash: hash, evidence: H, recorded_ms: 114 });
     assert_eq!(
         db.read_agent_result(UID, &s, &r, "a", hash, true, 100)
             .await?
@@ -2500,6 +2513,7 @@ async fn bound_remote_stop_releases_both_holds_only_for_original_job_after_revoc
     assert!(db.running_remote_agent_lease(UID, &s, &r, &k, &f, &alternate, 112).await.is_err());
     db.request_agent_cancel(UID, &s, &r, &k, 113).await?;
     db.revoke_node_epoch(UID, &node, 114).await?;
+    db.close_session(UID, &s, 115).await?;
     db.close().await;
     let mut db = Instance::open(dir.path()).await?;
     assert!(db.running_remote_agent_lease(UID, &s, &r, &k, &f, &binding, 140).await.is_err());
@@ -2509,13 +2523,60 @@ async fn bound_remote_stop_releases_both_holds_only_for_original_job_after_revoc
     let leases = db.list_snapshot_leases(UID, &binding.snapshot.workspace, None, 10).await?;
     assert!(leases.records.iter().all(|l| l.released_ms.is_none()));
     assert_eq!(db.list_resource_reservations(UID, "node", None, 10).await?.records[0].released_ms, None);
-    db.reconcile_remote_agent_stop(UID, &s, &r, &k, &binding, AgentStop::Cancelled, H, 142).await?;
+    let locator = recovery_ref(&k, &binding);
+    assert_eq!(db.inspect_remote_agent_recovery(UID, &s, &r, &locator, 141).await?,
+        RemoteAgentRecoveryStatus::Held { bound: true });
+    assert!(db.inspect_remote_agent_recovery(UID + 1, &s, &r, &locator, 141).await.is_err());
+    assert!(db.inspect_remote_agent_recovery(UID, &s, &r, &recovery_ref(&k, &alternate), 141).await.is_err());
+    let mut wrong = locator.clone();
+    wrong.protocol_binding = [3; 32];
+    assert!(db.inspect_remote_agent_recovery(UID, &s, &r, &wrong, 141).await.is_err());
+    let settled = db.reconcile_remote_agent_recovery_stop(UID, &s, &r, &locator, AgentStop::Cancelled, H, 142).await?;
+    assert_eq!(settled, RemoteAgentRecoveryStatus::Stopped { bound: true, stop: AgentStop::Cancelled, evidence: H, recorded_ms: 142 });
+    assert_eq!(db.reconcile_remote_agent_recovery_stop(UID, &s, &r, &locator, AgentStop::Cancelled, H, 143).await?, settled);
+    assert!(db.reconcile_remote_agent_recovery_stop(UID, &s, &r, &locator, AgentStop::Cancelled, [4;32], 143).await.is_err());
     let leases = db.list_snapshot_leases(UID, &binding.snapshot.workspace, None, 10).await?;
     assert_eq!(leases.records[0].released_ms, Some(142));
     assert_eq!(leases.records[1].released_ms, None);
     assert_eq!(db.list_resource_reservations(UID, "node", None, 10).await?.records[0].released_ms, Some(142));
     assert!(db.reconcile_remote_agent_stop(UID, &s, &r, &k, &binding, AgentStop::Cancelled, H, 143).await.is_err());
     db.record_snapshot_release(UID, &alternate.snapshot, H, 143).await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_of_reserved_remote_attempt_without_start_is_explicit_and_never_replayed() -> TestResult {
+    let (dir, mut db) = fixture().await?;
+    let s = SessionId::parse("s")?;
+    let r = RunId::parse("run")?;
+    budget(&mut db, &s, &r).await?;
+    db.append_delegated_tasks(UID, &s, &r, 0, &[task("a", 30, vec![])], 107).await?;
+    let node = db.record_node_epoch(UID, "node", 0, H, "review", 108, 300).await?;
+    db.append_node_inventory(UID, &node, 0, &inventory(), 109).await?;
+    let f = fence(&db, &s).await?;
+    let k = db.reserve_agent_attempt(UID, &s, &r, "a", &f, &placement(&node, true),
+        "attempt-a", "lease-a", 110, 140, 30).await?;
+    let binding = remote_binding(&k, &f, "snapshot-a", "transfer-a", H, 110, 135)?;
+    db.record_snapshot_lease(UID, &binding.snapshot).await?;
+    db.record_transfer_receipt(UID, &binding.snapshot, &binding.transfer, 111).await?;
+    let locator = recovery_ref(&k, &binding);
+    assert_eq!(db.inspect_remote_agent_recovery(UID, &s, &r, &locator, 112).await?,
+        RemoteAgentRecoveryStatus::Held { bound: false });
+    assert!(db.running_remote_agent_lease(UID, &s, &r, &k, &f, &binding, 112).await.is_err());
+    db.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    assert_eq!(db.recover_delegation(UID, &s, &r, 141, 2).await?.unknown, 1);
+    assert!(db.reconcile_remote_agent_recovery_stop(UID, &s, &r, &locator, AgentStop::Failed, [0;32], 142).await.is_err());
+    assert_eq!(db.list_snapshot_leases(UID, &binding.snapshot.workspace, None, 10).await?.records[0].released_ms, None);
+    let status = db.reconcile_remote_agent_recovery_stop(UID, &s, &r, &locator, AgentStop::Failed, H, 142).await?;
+    assert!(matches!(&status, RemoteAgentRecoveryStatus::Stopped { bound: false, stop: AgentStop::Failed, recorded_ms: 142, .. }));
+    let mut wrong = locator.clone();
+    wrong.protocol_binding = [3;32];
+    assert!(db.reconcile_remote_agent_recovery_stop(UID, &s, &r, &wrong, AgentStop::Failed, H, 143).await.is_err());
+    assert_eq!(db.reconcile_remote_agent_recovery_stop(UID, &s, &r, &locator, AgentStop::Failed, H, 143).await?, status);
+    assert_eq!(db.list_resource_reservations(UID, "node", None, 10).await?.records[0].released_ms, Some(142));
+    assert_eq!(db.list_snapshot_leases(UID, &binding.snapshot.workspace, None, 10).await?.records[0].released_ms, Some(142));
     db.close().await;
     Ok(())
 }

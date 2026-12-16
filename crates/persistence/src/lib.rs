@@ -150,7 +150,7 @@ pub use delegation_admission::{
     PlacementMode,
 };
 pub use delegation_fan_in::{DependencyBundle, FanInLimits};
-pub use delegation_lifecycle::{AgentStop, DelegatedResultContent, DelegatedResultDraft, RemoteAgentBinding};
+pub use delegation_lifecycle::{AgentStop, DelegatedResultContent, DelegatedResultDraft, RemoteAgentBinding, RemoteAgentRecoveryRef, RemoteAgentRecoveryStatus};
 pub use delegation_metadata::{
     DelegatedAccess, DelegatedState, DelegatedTaskDraft, DelegatedTaskRecord,
     DelegationBudgetDraft, DelegationPage, DelegationRecovery,
