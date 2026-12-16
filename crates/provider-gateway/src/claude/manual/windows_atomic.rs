@@ -11,6 +11,8 @@ use super::{ProcessRef, Review};
 #[cfg(test)]
 use ai_domain::EvidenceId;
 use windows_spawn::{Child, Job, SuspendedChild};
+use std::os::windows::io::{AsHandle,AsRawHandle};
+use win32job::{Job as ObservationJob,ExtendedLimitInfo};
 #[cfg(test)]
 use windows_spawn::{Command, CreationFlags, SpawnOptions, Stdio};
 
@@ -23,6 +25,7 @@ pub enum Error {
     Stop,
     Query,
     State,
+    Membership,
     Journal(journal::Error),
 }
 impl From<journal::Error> for Error {
@@ -45,12 +48,72 @@ pub enum Direct {
     Unknown,
 }
 
+/// The outer Job is passed at CreateProcess time. The private nested Job
+/// is assigned to the still-suspended child by its original process handle,
+/// before any resume. Both kill on close; neither permits breakaway.
+/// The inner Job supplies bounded OS membership samples unavailable in the
+/// windows-spawn 0.1.0 Job API. No handle or arbitrary PID is exported.
+pub(super) struct TrackedJob{
+    outer:Job,inner:ObservationJob,root:Option<u32>,
+}
+impl TrackedJob{
+    pub(super) fn create()->Result<Self,Error>{
+        let outer=Job::create().map_err(|_|Error::Create)?;
+        outer.set_kill_on_close(true).map_err(|_|Error::Create)?;
+        let mut info=ExtendedLimitInfo::new();info.limit_kill_on_job_close();
+        let inner=ObservationJob::create_with_limit_info(&info).map_err(|_|Error::Create)?;
+        let this=Self{outer,inner,root:None};
+        if !this.members()?.is_empty(){return Err(Error::Membership);}
+        Ok(this)
+    }
+    pub(super) fn outer(&self)->&Job{&self.outer}
+    pub(super) fn attach(&mut self,child:&SuspendedChild)->Result<(),Error>{
+        if self.root.is_some()||child.id()==0||!self.members()?.is_empty(){return Err(Error::State);}
+        // This is the original creation handle, not a process reopened by PID.
+        // On any failure the caller drops the still-suspended child and
+        // both jobs, never falling back to an uncontained resume.
+        self.inner.assign_process(child.as_handle().as_raw_handle() as isize)
+            .map_err(|_|Error::Membership)?;
+        self.root=Some(child.id());
+        self.require_single_root(child.id())
+    }
+    fn members(&self)->Result<Vec<usize>,Error>{
+        let mut members=self.inner.query_process_id_list().map_err(|_|Error::Query)?;
+        if members.len()>1024||members.iter().any(|id|*id==0){return Err(Error::Membership);}
+        members.sort_unstable();
+        if members.windows(2).any(|p|p[0]==p[1]){return Err(Error::Membership);}
+        Ok(members)
+    }
+    pub(super) fn require_single_root(&self,pid:u32)->Result<(),Error>{
+        if self.root!=Some(pid)||self.members()?.as_slice()!=[pid as usize]||
+            self.members()?.as_slice()!=[pid as usize]{return Err(Error::Membership);}
+        Ok(())
+    }
+    pub(super) fn terminate(&self)->Result<(),Error>{
+        self.outer.terminate(1).map_err(|_|Error::Stop)
+    }
+    pub(super) fn member_count(&self)->Result<usize,Error>{Ok(self.members()?.len())}
+    /// Two independent empty samples while both handles remain owned.
+    /// This is live Job membership only, not a terminal or crash-release proof.
+    pub(super) fn wait_empty(&self,limit:std::time::Duration)->Result<(),Error>{
+        let start=std::time::Instant::now();
+        let mut empty=false;
+        while start.elapsed()<limit{
+            let now_empty=self.member_count()?==0;
+            if empty&&now_empty{return Ok(());}
+            empty=now_empty;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(Error::Membership)
+    }
+}
+
 /// Job remains owned after TerminateJobObject, so cancellation is separate
 /// from dropping the containment handle. No public raw handle or PID attach.
-/// The present dependency does not expose a membership/accounting query;
-/// neither direct child exit nor termination ACK proves whole-tree release.
+/// The nested Job provides membership samples; neither direct child exit
+/// nor termination ACK alone proves whole-tree release.
 pub struct AtomicCustody {
-    job: Job,
+    job: TrackedJob,
     suspended: Option<SuspendedChild>,
     running: Option<Child>,
     review: Review,
@@ -88,8 +151,7 @@ impl AtomicCustody {
         if exe != review.verified.target.executable() {
             return Err(Error::Correlation);
         }
-        let job = Job::create().map_err(|_| Error::Create)?;
-        job.set_kill_on_close(true).map_err(|_| Error::Create)?;
+        let mut job = TrackedJob::create()?;
         let mut command = Command::new(&exe);
         command
             .args([
@@ -106,10 +168,11 @@ impl AtomicCustody {
         let child = command
             .spawn_suspended_with(
                 SpawnOptions::new()
-                    .job(&job)
+                    .job(job.outer())
                     .creation_flags(CreationFlags::NO_WINDOW),
             )
             .map_err(|_| Error::Create)?;
+        job.attach(&child)?;
         let sample =
             os_identity::sample_executable(child.id(), &exe).map_err(|_| Error::Identity)?;
         if sample.state == ProcessState::ZombieOrDead {
@@ -135,6 +198,7 @@ impl AtomicCustody {
             evidence,
         }
     }
+    pub fn member_count(&self) -> Result<usize, Error> { self.job.member_count() }
     pub fn phase(&self) -> Phase {
         self.phase
     }
@@ -187,6 +251,7 @@ impl AtomicCustody {
         if sample.process != self.process || sample.state == ProcessState::ZombieOrDead {
             return Err(Error::Identity);
         }
+        self.job.require_single_root(self.process.pid)?;
         let child = self.suspended.take().ok_or(Error::State)?;
         self.running = Some(child.resume().map_err(|_| Error::Resume)?);
         self.phase = Phase::Running;
@@ -255,7 +320,7 @@ impl AtomicCustody {
         }
         self.stop_attempted = true;
         self.phase = Phase::StopRequested;
-        if self.job.terminate(1).is_err() {
+        if self.job.terminate().is_err() {
             self.phase = Phase::Uncertain;
             return Err(Error::Stop);
         }

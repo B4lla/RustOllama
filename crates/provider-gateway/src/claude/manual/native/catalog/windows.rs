@@ -58,3 +58,6 @@ pub fn review_fixed_recovery(root: &std::path::Path) -> Result<super::ExternalRe
     }
     Ok(review)
 }
+
+#[cfg(feature = "claude-windows-installation-lab")]
+pub mod installation;

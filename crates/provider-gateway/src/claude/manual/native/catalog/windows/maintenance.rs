@@ -154,3 +154,86 @@ pub fn resume_provisioning(root: &Path) -> Result<(),Error> {
     if !fixed_fence::provisioned_idle(&root)? { return Err(Error::Uncertain); }
     Ok(())
 }
+
+fn profile_directory_name(account:&AccountId,nonce:[u8;32])->Result<String,Error>{
+    if nonce==[0;32]{return Err(Error::Uncertain);}
+    let mut digest=Sha256::new();
+    digest.update(b"rustollama-claude-windows-profile-v2\0");
+    digest.update((account.as_str().len() as u64).to_le_bytes());
+    digest.update(account.as_str().as_bytes());
+    digest.update(nonce);
+    Ok(format!("profile-{}",digest.finalize().iter().map(|b|format!("{b:02x}"))
+        .collect::<Vec<_>>().join("")))
+}
+
+/// Explicit offline creation of a new private native profile. The caller
+/// retains the product instance lease. Never adopts an existing home,
+/// copies credentials, logs in, or registers a canonical provider account.
+pub fn create_private_profile(root: &Path, id: crate::AccountId) -> Result<(),Error> {
+    use catalog::{Catalog, Profile, MAX_PROFILES, within, overlap};
+    let (root,principal,mut journal)=open(root)?;
+    fixed_fence::check_idle(&root)?;
+    let owner=principal.owner().clone();
+    let key=crate::AccountKey{owner:owner.clone(),provider:crate::ProviderId::parse("claude").map_err(|_|Error::Identity)?,account:id};
+    let committed=catalog::read_catalog(&root)?;
+    let decoded=catalog::decode_catalog(&root,&owner,committed.as_deref())?;
+    if decoded.profiles.values.iter().any(|p|p.account==key) { return Err(Error::Identity); }
+    if decoded.profiles.values.len()>=MAX_PROFILES { return Err(Error::Native(catalog::NativeError::Limit)); }
+    let parent=root.join("claude-profile-homes");
+    if decoded.profiles.values.iter().any(|p|within(&parent,&p.home)) ||
+        decoded.retired_homes.iter().any(|home|within(&parent,home)) { return Err(Error::Path); }
+    let mut nonce=[0u8;32];
+    getrandom::fill(&mut nonce).map_err(|_|Error::Io)?;
+    let name=profile_directory_name(&key.account,nonce)?;
+    let proposed=parent.join(&name);
+    if decoded.profiles.values.iter().any(|p|overlap(&proposed,&p.home)) ||
+        decoded.retired_homes.iter().any(|home|overlap(&proposed,home)) { return Err(Error::Path); }
+    let mut hash=Sha256::new();
+    hash.update(b"rustollama-windows-create-profile-v1");
+    hash.update(token(&root,&principal,committed.as_deref(),fixed_fence::idle_stamp(&root)?)?.as_bytes());
+    hash.update((key.account.as_str().len() as u64).to_le_bytes());
+    hash.update(key.account.as_str().as_bytes());
+    hash.update(nonce);
+    let confirmation=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    let stamp=fixed_fence::idle_stamp(&root)?;
+    println!("Create new private Claude profile {} at {:?}. No login.",key.account.as_str(),proposed);
+    prompt_exact("Confirm exact profile creation",&format!("CREATE PROFILE {confirmation}"))?;
+    check(&root,&principal,&journal)?;
+    if catalog::read_catalog(&root)?!=committed || fixed_fence::idle_stamp(&root)?!=stamp { return Err(Error::Uncertain); }
+    let barrier=VolumeBarrier::open(&root)?;
+    let callback_owner=owner.clone();
+    journal.require_windows_flush(move|root|{
+        let p=Principal::current().map_err(|_|catalog::journal::Error::Io)?;
+        if p.owner()!=&callback_owner { return Err(catalog::journal::Error::Path); }
+        acl::check_store(&p,root).map_err(|_|catalog::journal::Error::Io)?;
+        barrier.flush(root).map_err(|_|catalog::journal::Error::Io)?;
+        acl::check_store(&p,root).map_err(|_|catalog::journal::Error::Io)
+    }).map_err(|_|Error::Uncertain)?;
+    let mut c=Catalog::open(journal,owner.clone())?;
+    c.windows_private=true;
+    c.profiles.require_windows_private(owner.clone());
+    let parent=match std::fs::symlink_metadata(&parent){
+        Ok(_)=>{acl::check_private_directory(&owner,&parent)?;parent},
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>acl::create_private_directory(&principal,&root,"claude-profile-homes")?,
+        Err(_)=>return Err(Error::Io),
+    };
+    let home=acl::create_private_directory(&principal,&parent,&name)?;
+    let config=acl::create_private_directory(&principal,&home,"config")?;
+    let temp=acl::create_private_directory(&principal,&home,"temp")?;
+    let appdata=acl::create_private_directory(&principal,&home,"AppData")?;
+    let roaming=acl::create_private_directory(&principal,&appdata,"Roaming")?;
+    let local=acl::create_private_directory(&principal,&appdata,"Local")?;
+    for path in [&parent,&home,&config,&temp,&appdata,&roaming,&local] {
+        acl::check_private_directory(&owner,path)?;
+    }
+    principal.recheck()?;
+    c.ready()?;
+    // Make the new directory entries durable before publishing metadata.
+    c.journal.sync_parent().map_err(|_|Error::Uncertain)?;
+    let profile=Profile::new(key.clone(),&home,&config,&temp)?;
+    c.register(profile)?;
+    c.profiles.select(&key)?;
+    acl::check_store(&principal,&root)?;
+    c.ready()?;
+    Ok(())
+}
