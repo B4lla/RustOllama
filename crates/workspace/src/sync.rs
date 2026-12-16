@@ -758,6 +758,20 @@ impl Mirror {
         }
         Ok(())
     }
+    /// Bind an immutable revision to an exact live lease, including an
+    /// older revision retained while the current head advances.
+    pub fn check_revision_lease(&self, lease: &Lease, revision: &Revision) -> Result<(), Error> {
+        self.check_lease(lease)?;
+        if revision.scope() != &lease.scope
+            || revision.hash() != lease.revision
+            || revision.sequence() != lease.sequence
+            || revision.manifest().total_bytes() != lease.logical_bytes
+        {
+            return Err(Error::Scope);
+        }
+        Ok(())
+    }
+
     /// Revocation/expiry does not unpin or claim remote deletion.
     pub fn held(&self) -> Vec<Lease> {
         self.active.values().map(|a| a.lease.clone()).collect()

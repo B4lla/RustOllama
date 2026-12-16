@@ -397,3 +397,52 @@ pub fn recover(
     let recovered = journal.recover_head(mirror, now, expected, true, true)?;
     Ok(recovered.revision().hash())
 }
+
+/// Prepare a clean pre-dispatch copy from the exact published journal head
+/// and scoped store. A successful copy does not itself authorize a pin,
+/// process launch or reservation. The caller rechecks live authority and
+/// time before admitting a job and owns cleanup of the scratch directory.
+pub fn prepare_job_overlay(
+    mirror: &mut Mirror,
+    store: &Store,
+    journal: &Journal,
+    now: u64,
+    expected: Hash,
+    staging_root: &Path,
+    authorized: bool,
+) -> Result<snapshot::Snapshot> {
+    if !authorized {
+        return Err(Error::Scope.into());
+    }
+    mirror.advance(now)?;
+    journal.check_binding(mirror)?;
+    store.check_binding(mirror)?;
+    let head = mirror.head().ok_or(Error::State)?;
+    let observed = journal.read()?.ok_or(Error::State)?;
+    if head.hash() != expected || observed.revision() != head {
+        return Err(Error::Stale.into());
+    }
+    let mut source = store.head_source(mirror, now, expected)?;
+    Ok(snapshot::prepare_overlay(mirror, now, expected, staging_root, &mut source)?)
+}
+
+/// Explicitly prepare a separate clean copy of an already pinned revision
+/// (for example for review). A historical revision needs the exact live
+/// lease and retained bytes; a current head alone is not sufficient. Never
+/// replays a job or restores a modified overlay. Host owns authorization,
+/// fresh clock checks, resource accounting and cleanup of the extra copy.
+pub fn prepare_leased_snapshot(
+    mirror: &mut Mirror,
+    store: &Store,
+    now: u64,
+    lease: &Lease,
+    revision: &Revision,
+    staging_root: &Path,
+    authorized: bool,
+) -> Result<snapshot::Snapshot> {
+    if !authorized {
+        return Err(Error::Scope.into());
+    }
+    let mut source = store.lease_source(mirror, now, lease, revision)?;
+    Ok(snapshot::prepare_leased(mirror, now, lease, revision, staging_root, &mut source)?)
+}

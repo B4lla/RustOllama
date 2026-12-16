@@ -4,7 +4,7 @@
 pub mod apply;
 pub mod overlay;
 pub mod source;
-use super::{Encoding, Error, Hash, LineEndings, Mirror, Revision, Scope, Stage};
+use super::{Encoding, Error, Hash, Lease, LineEndings, Mirror, Revision, Scope, Stage};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -302,4 +302,20 @@ pub fn prepare_overlay(
         return Err(Error::Stale.into());
     }
     materialize(parent, head, source)
+}
+
+/// Materialize a clean copy of a live pinned revision, not a reconstruction
+/// of previously modified job files. The caller must authorize the new copy,
+/// coordinate cleanup and recheck time, isolation and physical authority.
+pub(super) fn prepare_leased(
+    mirror: &mut Mirror,
+    now: u64,
+    lease: &Lease,
+    revision: &Revision,
+    parent: &Path,
+    source: &mut impl BlobSource,
+) -> Result<Snapshot> {
+    mirror.advance(now)?;
+    mirror.check_revision_lease(lease, revision)?;
+    materialize(parent, revision, source)
 }

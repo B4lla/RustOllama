@@ -1429,16 +1429,9 @@ fn pipeline_reviewed_bundle_publishes_disjoint_changes_without_touching_source()
         [21; 32],
         true,
     ));
-    let overlay = {
-        let mut reader = ok(store.head_source(&mut m, 2, base.hash()));
-        ok(snapshot::prepare_overlay(
-            &mut m,
-            2,
-            base.hash(),
-            staging.path(),
-            &mut reader,
-        ))
-    };
+    let overlay = ok(pipeline::prepare_job_overlay(
+        &mut m, &store, &journal, 2, base.hash(), staging.path(), true,
+    ));
     let lease = ok(m.pin(
         3,
         Pin {
@@ -1468,6 +1461,20 @@ fn pipeline_reviewed_bundle_publishes_disjoint_changes_without_touching_source()
         true,
     ));
     let expected = current.revision().hash();
+    assert!(matches!(
+        pipeline::prepare_job_overlay(&mut m, &store, &journal, 5, base.hash(), staging.path(), true),
+        Err(pipeline::PipelineError::Protocol(Error::Stale))
+    ));
+    assert!(matches!(
+        pipeline::prepare_leased_snapshot(&mut m, &store, 5, &lease, current.revision(), staging.path(), true),
+        Err(pipeline::PipelineError::Store(ai_workspace::sync::blob_store::StoreError::Protocol(Error::Scope)))
+    ));
+    let retained = ok(pipeline::prepare_leased_snapshot(
+        &mut m, &store, 5, &lease, base, staging.path(), true,
+    ));
+    assert_eq!(ok(fs::read(retained.path().join("code/a"))), b"base");
+    assert_eq!(ok(fs::read(retained.path().join("code/b"))), b"base");
+    ok(retained.close());
     assert!(matches!(
         pipeline::publish_bundle(
             &mut m,
@@ -1520,13 +1527,17 @@ fn pipeline_reviewed_bundle_publishes_disjoint_changes_without_touching_source()
         true,
     ));
     assert_eq!(report.transferred_bytes, 6);
-    let mut reader = ok(store.head_source(&mut m, 8, report.revision));
-    let merged = ok(snapshot::prepare_overlay(
-        &mut m,
-        8,
-        report.revision,
-        staging.path(),
-        &mut reader,
+    let merged = ok(pipeline::prepare_job_overlay(
+        &mut m, &store, &journal, 8, report.revision, staging.path(), true,
+    ));
+    ok(m.release(9, ai_workspace::sync::Release {
+        lease: lease.clone(),
+        evidence: [29; 32],
+        resources_released: true,
+    }));
+    assert!(matches!(
+        pipeline::prepare_leased_snapshot(&mut m, &store, 9, &lease, base, staging.path(), true),
+        Err(pipeline::PipelineError::Store(ai_workspace::sync::blob_store::StoreError::Protocol(Error::Stale)))
     ));
     assert_eq!(ok(fs::read(merged.path().join("code/a"))), b"local");
     assert_eq!(ok(fs::read(merged.path().join("code/b"))), b"remote");

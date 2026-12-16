@@ -4,7 +4,7 @@
 //! claiming product CAS, remote authorization, eviction or a lease journal.
 use super::snapshot::{BlobSource, SnapshotError};
 use super::transfer::ingress::{BlobSink, Stored};
-use super::{Error, Hash, Mirror, Node, Revision, Scope, Stage, valid};
+use super::{Error, Hash, Lease, Mirror, Node, Revision, Scope, Stage, valid};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -329,6 +329,21 @@ impl Store {
         }
         self.source(head)
     }
+    /// Read allowlist for an exact live lease; retained historical blobs
+    /// alone never authorize access. No lease renewal or replay is inferred.
+    pub(super) fn lease_source<'a>(
+        &'a self,
+        mirror: &mut Mirror,
+        now: u64,
+        lease: &Lease,
+        revision: &Revision,
+    ) -> Result<Source<'a>> {
+        mirror.advance(now)?;
+        self.check_binding(mirror)?;
+        mirror.check_revision_lease(lease, revision)?;
+        self.source(revision)
+    }
+
     /// Verify every retained object of an authenticated revision before head recovery.
     pub fn verify_revision(&self, revision: &Revision, node: &Node) -> Result<()> {
         if revision.scope() != &self.scope || node != &self.node {

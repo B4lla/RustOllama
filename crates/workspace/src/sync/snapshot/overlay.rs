@@ -302,14 +302,9 @@ pub fn capture(
     writers_stopped: bool,
 ) -> Result<Bundle> {
     mirror.advance(now)?;
-    mirror.check_lease(lease)?;
     let base = overlay.revision();
-    if !writers_stopped
-        || rules.base != base.hash()
-        || lease.revision != base.hash()
-        || &lease.scope != base.scope()
-        || lease.sequence != base.sequence()
-    {
+    mirror.check_revision_lease(lease, base)?;
+    if !writers_stopped || rules.base != base.hash() {
         return Err(Error::Scope.into());
     }
     let (manifest, blobs) = scan(overlay, rules, true)?;

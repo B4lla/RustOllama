@@ -6,6 +6,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0
 
 ## Desarrollo
 
+- [x] R6.2c/R6.3b.1: enlace de materialización de snapshots a journal/head exactos y lease vivo mediante el CAS scoped existente, con comprobación común usada por captura de overlay; regresiones escritas sin ejecución. [Reconciliación global](docs/integration/reconciliacion-global.md).
+
 - [x] R6.2b/R6.3a: revisión de interfaces de snapshots y runner de #14, conservación de identidad de proceso observado al rechazar backend y certificación de resultados condicionada a coincidencia de mirror y autoridad. Regresiones escritas, no ejecutadas. [Reconciliación global](docs/integration/reconciliacion-global.md).
 
 - [x] R6.1/R6.2a: inventario de #14 contra #30, recuperación de cuatro ADR/evidencias históricas y enlace del binding exacto de Journal/Store al pipeline existente. Regresión escrita, no ejecutada. [Reconciliación global](docs/integration/reconciliacion-global.md).
