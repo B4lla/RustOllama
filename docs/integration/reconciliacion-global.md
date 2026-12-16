@@ -1,0 +1,75 @@
+# Reconciliación global de RustOllama
+
+Fecha de inicio: 2026-12-16. Objetivo explícito del propietario: **fusionar todas las ramas de desarrollo útiles en develop, interconectar todo el código ya desarrollado y dejar un inventario único de funcionalidades pendientes**. No equivale a declarar el producto terminado. PLAN.md conserva autoridad sobre alcance y requisitos.
+
+## Reglas y criterio de cierre
+
+- Reutilizar servicios y contratos existentes; no crear otro launcher, broker, registro de cuentas, esquema o backend para resolver un conflicto.
+- PR #30 es el núcleo de integración; #31 es consumidor UI compartido GPUI/Floem; #32 integra proveedores/adjuntos, no debe convertirse en un segundo workbench.
+- Comparar ancestro, destino y origen por blob y modo; conservar cambios exclusivos, revisar divergencias semánticas, eliminaciones y renombres, registrar origen y decisión. No usar ours/theirs de forma masiva ni marcar una rama integrada por incorporar algunos archivos.
+- Mantener F01 como persistencia y autoridad lógica, F18 como credenciales/revocación; identidad, aprobación y autorización independientes. No habilitar rutas no conectadas ni fallback de cuenta. Windows y Linux deben quedar explícitamente diferenciados.
+- No ejecutar builds, pruebas, validadores ni CI manual en esta etapa de desarrollo, por instrucción del propietario. Mantener validación y aceptación separadas; no afirmar que una revisión compila o funciona físicamente. No saltarse gates de merge protegidos. No modificar main.
+- Antes del merge final: reconciliar Cargo.lock, features, exports, migraciones y SHA256SUMS; evitar números SQL reutilizados o reescritura de migraciones ya aplicadas sin procedimiento compatible. Conservar un único esquema y registrar adaptación de bases existentes. Si se consolida baseline preproducción, hacerlo en incremento específico con actualización de BD existente y revisión de seguridad.
+- Fusionar ramas de integración y áreas originales únicamente después de verificar cobertura del código útil y registrar exclusiones justificadas. Conservar ramas con trabajo exclusivo; no eliminar ramas ni worktrees con cambios no publicados. Revisar ramas remotas/locales y worktrees .tmp al cierre; limpieza solo tras integración o conservación explícita. No cerrar PR por mera coincidencia de títulos.
+
+## Fase R0 — inventario y base fijada
+
+Revisiones observadas:
+- #30 integration/product-f24-f20: 732de9bd0ade5ca86e0eee704d9df941a84cfbfd
+- #31 integration/native-ui-product: c778120bf8160467f759f39ef50890174c5f2654; ancestro común f97f288e90da89128129fed7e5fde8c3098c6782.
+- #32 integration/provider-attachment-dispatch: 8f168d4210a62170f110b472af288e9565eb54ab; ancestro común cd1d12a9be81b969448b278a72f2d1f691463958.
+
+Árboles completos recursivos, no truncados, comparados por blob/modo incluyendo altas y bajas. Los conteos de cambios son relativos al ancestro de cada par, no cantidad de conflictos textuales:
+
+| Origen hacia #30 | Cambios iguales | Solo origen | Solo núcleo | Divergentes |
+|---|---:|---:|---:|---:|
+| #31 | 3 | 47 | 574 | 31 |
+| #32 | 46 | 70 | 177 | 42 |
+
+Las estadísticas de comparación REST limitadas a 300 archivos no son suficientes para justificar un merge. Repetir inventario con los heads vigentes antes de cada bloque.
+
+## Secuencia de reconciliación
+
+| Bloque | PR | Entregable / gate de integración | Estado |
+|---|---|---|---|
+| R0 | Todas | Inventario, autoridad, registro de decisiones y pendientes | Iniciado |
+| R1 | #30/#32/#11/#1/#18 | Registro de cuentas Codex: importar finalización asíncrona compatible, conectar revisión del registro y broker, confirmación y reconciliación sin replay | En curso |
+| R2 | #30/#24/#32/#31 | Claude: conservar controlador Windows compartido de #30, comparar servicio #24, ACL/fence/journal, identidad, selección, autenticación sin workspace y ejecución con workspace | Pendiente |
+| R3 | #30/#31/#32 | Reconciliar contratos IPC y UI, catálogos, historial/preferencias, terminal nativa y acciones revisadas. Un solo consumidor por capacidad, conservar avances Windows | Pendiente |
+| R4 | #11/#24/#18/#1/#32 | Cerrar launcher/supervisor, login/logout real, cambio de cuenta, expiración, modelo/razonamiento, uso y contexto, adjuntos, envío, streaming, persistencia, recuperación y cancelación | Pendiente |
+| R5 | #13/#23 | Herramientas, MCP físico, aprobación, catálogos, OAuth/conectores, descargas y marketplace conectados a broker y UI | Pendiente |
+| R6 | #5/#14/#29 | Scheduler/CAS, workspace y sincronización, transporte relay/mTLS, autoridad de nodos, recuperación y notificaciones | Pendiente |
+| R7 | #25/#27 | Optimización, KV/especulativa/MoE, Intel Arc/NPU, fallback autorizado, integración hardware y métricas | Pendiente |
+| R8 | #3/#1 y todas | Reconciliar remanentes originales y ramas cerradas/no fusionadas, persistencia y backups, interfaz, dependencias, esquema, documentación. Consolidar en develop sin perder cambios | Pendiente |
+| R9 | Todas | Inventario final de funcionalidades, validación separada, aceptación y limpieza segura | Pendiente |
+
+PR abiertas identificadas: #1, #3, #5, #11, #13, #14, #18, #23, #24, #25, #27, #29, #30, #31, #32. No asumir que una PR cerrada o una rama sin PR carece de código exclusivo: auditar también esas ramas antes de cierre.
+
+## R1.1 — recuperar el contrato asíncrono de onboarding Codex
+
+Archivo: `crates/provider-gateway/src/lifecycle/process/onboarding.rs`.
+- Origen #32 fijado: 8f168d4210a62170f110b472af288e9565eb54ab; blob c2be76899dba975afedc69e8853727d5df3e31b4.
+- Núcleo y ancestro comparten blob 983ec6b1c8c7aa4e7e4b757a1d78b95344730bd7; no existe divergencia en este archivo.
+- Se importa el blob exacto, sin reimplementar el flujo. Conserva finish síncrono como wrapper y añade finish_async para registro durable con I/O, timeout y revalidación de claim/autoridad/expiración antes de publicar; conserva reconciliación tras incertidumbre.
+- Rust 1.85.1, edición 2024 y Tokio time ya figuran en el núcleo. Sin dependencias nuevas. No se ha compilado ni ejecutado el proveedor.
+- **No cierra el login:** falta conectar canonical_onboarding, codex_accounts, native_registration, broker y consumidores, comparando especialmente canonical_auth y provider_auth_launcher divergentes. No sustituir interfaces de producto en bloque ni activar efectos.
+
+## Funcionalidades pendientes (inventario de trabajo, no lista exhaustiva de requisitos)
+
+Actualizar este inventario al terminar cada bloque y enlazar los detalles existentes en PENDIENTE.md, PLAN.md y DECISIONES_PENDIENTES.md; diferenciar código integrado, desarrollo residual, validación y hardware/servicios externos.
+- Persistencia/seguridad: backups y restore de producto, identidad local Windows, autoridad remota, custodia nativa, revocación física, recuperación y migraciones compatibles.
+- Proveedores: alta real independiente, login/logout, perfiles y cuentas múltiples, selección de cuenta/modelo/razonamiento, cuotas/tokens reales, contexto y compactación, adjuntos binarios, conversación/turno, streaming, persistencia, herramientas/archivos/subagentes y recuperación de ejecución.
+- UI: comandos de mutación autenticados, preferencias, historial y catálogo, terminal/editor/Git, chat, notificaciones, selección de toolkit y aceptación nativa.
+- Herramientas/marketplace: permisos persistentes, MCP real, cancelación física, resultados revisados, OAuth/credenciales, catálogos remotos, descarga/instalación.
+- Scheduler/CAS/sync: autoridad efectiva, transferencia, observación, recovery durable sin replay, trabajos automáticos, reservas, múltiples nodos, mTLS y PKI.
+- Inferencia y optimización: modelos reales, hardware Intel/NVIDIA/CPU, runtime, scheduler/subagentes, KV, MoE, especulativa, mediciones reproducibles.
+- Otros módulos: navegador, skills, contexto/memoria, testing y workspace; contrastar cada capacidad con PLAN.md y cada rama pendiente.
+- Validación separada: lockfiles, checksums, formato, Clippy, build, pruebas, CI y aceptación física; no hay evidencia de esta revisión.
+
+## Registro de cambios
+
+| Incremento | Alcance | Resultado |
+|---|---|---|
+| R0/R1.1 | Inventario completo de #30/#31/#32 y recuperación del contrato de onboarding | Preparado para integración en el núcleo; sin merge de ramas completas ni ejecución de validadores |
+
+Siguiente incremento: comparar registro F01/F18 de #32 con #30, recuperar las piezas que faltan conservando la autoridad y el launcher ya presentes; luego conectar llamadas al finish_async. No marcar R1 completo hasta tener consumidor y contrato reconciliados.

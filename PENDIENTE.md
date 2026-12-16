@@ -1,5 +1,7 @@
 # Estado de fases
 
+> Objetivo transversal: fusionar todas las ramas útiles en develop, conectar el código existente y mantener un inventario explícito de funcionalidades pendientes. Seguimiento por bloques: [Reconciliación global](docs/integration/reconciliacion-global.md). La integración de código no acredita validación ni cierre funcional.
+
 Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0.52: F01 recuperación y protección temporal + F06 harness (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
