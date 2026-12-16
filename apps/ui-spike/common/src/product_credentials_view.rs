@@ -3,6 +3,7 @@
 use crate::{Locale,catalog_capture::{self,Failure}};
 use ai_ipc::product_credentials::{self as wire,Request,Reply,Operation,State};
 use std::{ffi::OsString,io,path::{Path,PathBuf},sync::atomic::AtomicBool};
+#[cfg(target_os="linux")]
 pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<PathBuf>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--product-credentials-dir").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
@@ -49,6 +50,7 @@ pub(crate) fn exact_lines(page:&Reply,id:&str,epoch:u64,l:Locale)->Vec<String>{
         "Esta consulta no activa la cuenta. Actualizar vuelve al inventario.").into());
     rows
 }
+#[cfg(target_os="linux")]
 pub(crate) fn run(dir:&Path,request:Request,cancel:&AtomicBool)->Result<Reply,Failure>{
     catalog_capture::check(cancel)?;
     let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;

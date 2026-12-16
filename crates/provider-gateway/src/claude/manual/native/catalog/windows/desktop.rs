@@ -255,3 +255,40 @@ mod tests{
         assert_eq!(mode_name(Mode::AuthDiagnostic),"diagnostic");
     }
 }
+
+/// One-shot product catalogue child, not an interactive Claude console.
+/// Uses the same installed-daemon hash/file pin as the native wrapper.
+/// No provider command, shell, inherited credential environment or elevation.
+#[cfg(feature="windows-product-ipc")]
+impl InstalledDaemon{
+    pub fn path(&self)->&Path{&self.path}
+    pub fn recheck(&self)->Result<(),Error>{self.check()}
+    pub fn start_catalogue_child(&self,root:&Path,installation:[u8;32],boundary_confirmed:bool)
+        ->Result<tokio::process::Child,Error>{
+        use std::{process::{Command,Stdio},os::windows::process::CommandExt};
+        use crate::claude::manual::os_identity;
+        if installation==[0;32]||!boundary_confirmed{return Err(Error::Identity);}
+        require_non_elevated()?;
+        let principal=Principal::current()?;
+        let root=super::canonical_product_store(&principal,root)?;
+        let ui=canonical(&std::env::current_exe().map_err(|_|Error::Io)?,true)?;
+        if within(&self.path,&root)||within(&ui,&root){return Err(Error::Path);}
+        let expected=os_identity::sample_executable(std::process::id(),&ui).map_err(|_|Error::Identity)?.process;
+        principal.verify_process(&expected)?;
+        let installation=installation.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let system=system_root()?;
+        let path=std::env::join_paths([system.join("System32"),system.clone()]).map_err(|_|Error::Path)?;
+        let mut cmd=Command::new(&self.path);
+        cmd.arg("lab-win-product-catalogue-child").arg(&root).arg(installation)
+            .arg(expected.pid.to_string()).arg(expected.start_identity.to_string()).arg(&ui)
+            .arg("--confirm-independent-backup-boundary-v1")
+            .current_dir(self.path.parent().ok_or(Error::Path)?)
+            .env_clear().env("SystemRoot",&system).env("WINDIR",&system).env("PATH",path)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        principal.recheck()?;self.check()?;
+        // Never force-kill a child during credential anchor startup. The
+        // child consumes one request, with a bounded listener lifetime.
+        tokio::process::Command::from(cmd).kill_on_drop(false).spawn().map_err(|_|Error::Io)
+    }
+}

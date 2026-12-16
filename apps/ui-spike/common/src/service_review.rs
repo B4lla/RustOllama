@@ -207,9 +207,9 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
     Database(ai_persistence::OfflineSnapshot),
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     Auth(ai_ipc::provider_auth::Reply),
-    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
     Credentials(ai_ipc::product_credentials::Reply),
-    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
     CredentialAccount{reply:ai_ipc::product_credentials::Reply,id:String,epoch:u64},
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
@@ -226,6 +226,8 @@ pub(crate) struct View{
     auth:Option<PathBuf>,
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     credentials:Option<PathBuf>,
+    #[cfg(all(windows,feature="windows-product-ipc"))]
+    windows_catalogue:Option<crate::windows_provider_catalogue::Config>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,provider_selected:Option<usize>,
 }
@@ -242,29 +244,33 @@ impl View{
     pub(crate) fn configure_auth(&mut self,dir:PathBuf){self.auth=Some(dir);}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub(crate) fn configure_credentials(&mut self,dir:PathBuf){self.credentials=Some(dir);}
+    #[cfg(all(windows,feature="windows-product-ipc"))]
+    pub(crate) fn configure_windows_catalogue(&mut self,config:crate::windows_provider_catalogue::Config){self.windows_catalogue=Some(config);}
     fn credentials_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         {p==Panel::Providers&&self.credentials.is_some()}
-        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        #[cfg(all(windows,feature="windows-product-ipc"))]
+        {p==Panel::Providers&&self.windows_catalogue.is_some()}
+        #[cfg(not(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc"))))]
         {let _=p;false}
     }
     pub(crate) fn live_provider_panel(&self,p:Panel)->bool{self.auth_panel(p)||self.credentials_panel(p)}
     fn credentials_next(&self,p:Panel)->bool{
-        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
         {self.credentials_panel(p)&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Providers,Ok(Review::Credentials(r)))) if crate::product_credentials_view::next(r).is_some())}
-        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        #[cfg(not(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc"))))]
         {let _=p;false}
     }
-    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
     fn exact_request(&self,p:Panel)->Option<ai_ipc::product_credentials::Request>{
         if !self.credentials_panel(p)||self.pending.is_some(){return None;}
         let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result else{return None;};
         crate::product_credentials_view::exact(page,self.provider_selected?)
     }
     fn credentials_inspect(&self,p:Panel)->bool{
-        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
         {self.exact_request(p).is_some()}
-        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        #[cfg(not(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc"))))]
         {let _=p;false}
     }
     pub(crate) fn auth_panel(&self,p:Panel)->bool{
@@ -289,6 +295,8 @@ impl View{
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         Panel::Providers if self.credentials.is_some()=>self.credentials.as_ref(),
+        #[cfg(all(windows,feature="windows-product-ipc"))]
+        Panel::Providers if self.windows_catalogue.is_some()=>Some(&self.windows_catalogue.as_ref()?.root),
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         Panel::Providers if self.auth.is_some()=>self.auth.as_ref(),
         #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -308,7 +316,7 @@ impl View{
         self.result=None;self.provider_selected=None;let _=self.advance();
     }
     fn provider_count(&self)->usize{
-        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
         if let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result{return page.accounts.len();}
         #[cfg(all(any(target_os="linux",windows),feature="offline-db"))]
         if let Some((Panel::Providers,Ok(Review::Database(snapshot))))=&self.result{
@@ -376,7 +384,7 @@ impl View{
         controls.into_iter().map(|(id,label,c,selected)|ControlSpec{id,label,action:self.action(p,c),selected}).collect()
     }
     fn read(&mut self,p:Panel)->Option<Notice>{
-        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
         if self.credentials_panel(p){return self.credentials_send(crate::product_credentials_view::first());}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.auth_panel(p){return self.auth_send(crate::provider_auth_view::status());}
@@ -419,15 +427,23 @@ impl View{
         if worker.is_err(){self.result=Some((Panel::Providers,Err(Failure::Io)));return Some(Notice::Failed);}
         self.pending=Some(Pending{panel:Panel::Providers,cancel,rx});None
     }
-    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
     fn credentials_send(&mut self,request:ai_ipc::product_credentials::Request)->Option<Notice>{
-        let dir=self.credentials.clone()?;self.result=None;self.provider_selected=None;
+        #[cfg(target_os="linux")]
+        let dir=self.credentials.clone()?;
+        #[cfg(windows)]
+        let config=self.windows_catalogue.clone()?;
+        self.result=None;self.provider_selected=None;
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-credential-inventory".into()).spawn(move||{
             let exact=(request.operation==ai_ipc::product_credentials::Operation::Account as i32)
                 .then(||(request.after_id.clone(),request.after_epoch));
-            let result=crate::product_credentials_view::run(&dir,request,&flag).map(|reply|match exact{
+            #[cfg(target_os="linux")]
+            let response=crate::product_credentials_view::run(&dir,request,&flag);
+            #[cfg(windows)]
+            let response=config.run(request,&flag);
+            let result=response.map(|reply|match exact{
                 Some((id,epoch))=>Review::CredentialAccount{reply,id,epoch},
                 None=>Review::Credentials(reply),
             });
@@ -437,22 +453,22 @@ impl View{
         self.pending=Some(Pending{panel:Panel::Providers,cancel,rx});None
     }
     fn credentials_page(&mut self)->Option<Notice>{
-        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
         {
             let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result else{return Some(Notice::Failed);};
             let Some(request)=crate::product_credentials_view::next(page)else{return Some(Notice::Failed);};
             self.credentials_send(request)
         }
-        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        #[cfg(not(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc"))))]
         {Some(Notice::Failed)}
     }
     fn credentials_exact(&mut self,p:Panel)->Option<Notice>{
-        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
         {
             let Some(request)=self.exact_request(p)else{return Some(Notice::Failed);};
             self.credentials_send(request)
         }
-        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        #[cfg(not(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc"))))]
         {let _=p;Some(Notice::Failed)}
     }
     fn auth_action(&mut self,step:u8,withdraw:bool)->Option<Notice>{
@@ -516,7 +532,10 @@ impl View{
     pub(crate) fn lines(&self,p:Panel,l:Locale)->Vec<String>{
         if !self.visible(p){return Vec::new();}
         let mut rows=vec![if self.credentials_panel(p){
-            tr(l,"Live credential inventory · read-only","Inventario vivo de credenciales · solo lectura")
+            #[cfg(all(windows,feature="windows-product-ipc"))]
+            {tr(l,"Windows on-demand credential catalogue · read-only","Catálogo de credenciales Windows bajo demanda · solo lectura")}
+            #[cfg(not(all(windows,feature="windows-product-ipc")))]
+            {tr(l,"Live credential inventory · read-only","Inventario vivo de credenciales · solo lectura")}
         }else if self.auth_panel(p){
             tr(l,"Live local authentication requests · host confirmation required","Solicitudes locales de autenticación · requieren confirmación del host")
         }else if self.database_panel(p){
@@ -562,9 +581,9 @@ impl View{
             },
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
             Ok(Review::Auth(r))=>rows.extend(crate::provider_auth_view::lines(r,l)),
-            #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+            #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
             Ok(Review::Credentials(r))=>rows.extend(crate::product_credentials_view::lines(r,self.provider_selected,l)),
-            #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+            #[cfg(any(all(target_os="linux",feature="diagnostic-ipc"),all(windows,feature="windows-product-ipc")))]
             Ok(Review::CredentialAccount{reply,id,epoch})=>rows.extend(crate::product_credentials_view::exact_lines(reply,id,*epoch,l)),
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),

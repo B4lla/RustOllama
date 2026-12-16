@@ -12,6 +12,8 @@ mod catalog;
 mod claude_profiles;
 #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
 mod claude_windows_profiles;
+#[cfg(all(windows, feature = "windows-product-ipc"))]
+mod windows_catalogue_child;
 #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
 mod claude_read;
 #[cfg(target_os = "linux")]
@@ -866,6 +868,10 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
+    #[cfg(all(windows,feature="windows-product-ipc"))]
+    if args.first().is_some_and(|s|s=="lab-win-product-catalogue-child"){
+        return if windows_catalogue_child::run(&args).await.is_ok(){ExitCode::SUCCESS}else{ExitCode::FAILURE};
+    }
     #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
     match claude_windows_profiles::run(&args).await {
         Ok(Some(code)) => return ExitCode::from(code),
