@@ -364,7 +364,18 @@ fn effective_backend_mismatch_quarantines_start() {
     assert_eq!(x.status().unwrap().phase, r::Phase::Unknown);
     let mut receipt = cleanup(&s);
     receipt.process = None;
-    let out = x.finish(5, &mut c, &mut m, receipt).unwrap();
+    assert!(matches!(
+        x.finish(5, &mut c, &mut m, receipt),
+        Err(r::Error::Stale)
+    ));
+    assert_eq!(m.held().len(), 1);
+    let mut wrong = cleanup(&s);
+    wrong.process = Some([99; 32]);
+    assert!(matches!(
+        x.finish(5, &mut c, &mut m, wrong),
+        Err(r::Error::Stale)
+    ));
+    let out = x.finish(5, &mut c, &mut m, cleanup(&s)).unwrap();
     assert_eq!(out.final_state, RunState::Interrupted);
     assert!(out.text.is_none());
 }

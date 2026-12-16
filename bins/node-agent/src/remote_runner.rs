@@ -513,8 +513,10 @@ impl Runner {
         if a.phase != Phase::Starting {
             return Err(Error::State);
         }
+        // A trusted observation of a concrete process survives a failed
+        // admission (for example a different effective backend). Cleanup
+        // must then identify that process, not merely the logical job.
         if !r.process_and_isolation_verified
-            || r.effective_model != r.start.job.model
             || !valid(r.process)
             || !valid(r.evidence)
             || !a.evidence.insert(r.evidence)
@@ -522,10 +524,20 @@ impl Runner {
             self.stop_active(true)?;
             return Err(Error::Evidence);
         }
-        self.supervisor.started(r.start.generation)?;
-        let elapsed = Self::elapsed(a, now)?;
-        a.harness.prepare(elapsed)?;
         a.process = Some(r.process);
+        if r.effective_model != r.start.job.model {
+            self.stop_active(true)?;
+            return Err(Error::Evidence);
+        }
+        if let Err(e) = self.supervisor.started(r.start.generation) {
+            self.stop_active(true)?;
+            return Err(e.into());
+        }
+        let elapsed = Self::elapsed(a, now)?;
+        if let Err(e) = a.harness.prepare(elapsed) {
+            self.stop_active(true)?;
+            return Err(e.into());
+        }
         a.phase = Phase::Running;
         Ok(())
     }

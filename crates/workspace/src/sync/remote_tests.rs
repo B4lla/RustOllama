@@ -417,8 +417,10 @@ impl Job {
             outcome: *outcome,
             stale,
             authoritative_head_known: current.is_some(),
+            // A conflicting local head cannot corroborate the claimed
+            // authoritative revision. Keep the report, but do not certify.
             certifies_current: current == Some(self.start.lease.revision)
-                && mirror_head.is_some()
+                && mirror_head == current
                 && *outcome == Outcome::Success,
             report: report.clone(),
         })

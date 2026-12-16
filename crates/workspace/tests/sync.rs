@@ -427,6 +427,11 @@ fn result_staleness_is_recomputed_after_completion() {
     let st = stage(&mut m, 6, b.clone(), Some(&d));
     publish(&mut m, 7, st, b.manifest().hash());
     assert!(j.view(&m, Some(&b)).unwrap().stale);
+    // A conflicting authority observation cannot certify the old revision.
+    let conflicting = j.view(&m, Some(&a)).unwrap();
+    assert_eq!(conflicting.mirror_head, Some(b.hash()));
+    assert_eq!(conflicting.current, Some(a.hash()));
+    assert!(!conflicting.certifies_current);
 }
 #[test]
 fn exit_zero_without_executed_tests_is_inconclusive() {
