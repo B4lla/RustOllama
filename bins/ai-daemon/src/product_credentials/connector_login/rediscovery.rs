@@ -1,14 +1,14 @@
 //! Product orchestration for recovered tools/list. Reuse F18's typed
 //! DiscoveryOperation, supervisor, vault-use journal and F01 catalog CAS.
 //! No raw token, second broker, automatic refresh or retry.
-use super::{ProductCredentials,RestoredConnector,Connected,Error,Result,now,fresh,account,canonical_entry};
+use super::{ProductCredentials,RestoredConnector,Connected,Error,Result,Login,now,fresh,account,canonical_entry,recovery_head};
 use ai_domain::RunId;
-use ai_persistence::{Instance,PolicyDecision,ToolAction,CasPhysicalLimits,CatalogKey};
+use ai_persistence::{Instance,PolicyDecision,ToolAction,CasPhysicalLimits,CatalogKey,ConnectorAccountKey};
 use ai_provider_gateway::credential_broker::{Access,CredentialRef,Node,Job,Limits,Grant,
     host::{Clock,Error as HostError,DiscoveryFlight,DiscoveryTerminal},
     mcp_adapter::{discovery::Operation,oauth::Observations}};
 use ai_provider_gateway::credential_vault::Purpose;
-use ai_tool_broker::{Action,Request,Policy,connector_session::{Host,brokered_discovery::{Plan,DiscoveryStage}},
+use ai_tool_broker::{Action,Approval,Request,Policy,connector_session::{Host,Error as ProtocolError,brokered_discovery::{Plan,DiscoveryStage}},
     connectors::{ConnectorManager,invocation::dispatcher::mcp::{ReviewedToolSpec,Session,discovery::Discovery}},
     mcp_discovery::{Snapshot,Target},web_policy::RemotePolicy};
 use sha2::{Digest,Sha256};
@@ -195,5 +195,137 @@ impl ProductCredentials{
                 Err(Error::Reconcile)
             }
         }
+    }
+}
+
+
+/// One authenticated foreground peer for the entire account recovery and
+/// discovery. Reuse the physical source's observations but never its
+/// approval method: every credential/network/publication review is issued
+/// by the same private consent channel. No browser path in recovery.
+struct ConsentedRediscovery<'a,H>{
+    source:&'a mut H,
+    consent:&'a mut super::super::connector_consent::ScopedConsent,
+    policy:&'a Policy,
+    floor:u64,
+    deadline:u64,
+    until:tokio::time::Instant,
+    active:Option<(Operation,Access)>,
+    closed:bool,
+}
+impl<H:RediscoverySource> ConsentedRediscovery<'_,H>{
+    fn gate(&mut self)->Option<u64>{
+        if self.closed||!self.consent.channel().available()
+            ||tokio::time::Instant::now()>=self.until{self.closed=true;return None;}
+        let observed=self.source.current();
+        let checked=self.now_ms().ok().filter(|at|*at>=self.floor
+            &&observed.is_some_and(|o|o<=*at&&*at-o<=1000));
+        match checked{
+            Some(at)=>{self.floor=at;Some(at)},
+            None=>{self.closed=true;None}
+        }
+    }
+}
+impl<H:RediscoverySource> Clock for ConsentedRediscovery<'_,H>{
+    fn now_ms(&self)->std::result::Result<u64,HostError>{
+        if self.closed||tokio::time::Instant::now()>=self.until{return Err(HostError::Recovery);}
+        let observed=self.source.now_ms()?;
+        let at=ai_provider_gateway::credential_broker::host::SystemClock.now_ms()?;
+        if at<observed||at-observed>1000||at<self.floor||at>=self.deadline{
+            return Err(HostError::Clock);
+        }
+        Ok(at)
+    }
+}
+impl<H:RediscoverySource> Host for ConsentedRediscovery<'_,H>{
+    fn current(&mut self)->Option<u64>{self.gate()}
+    fn approve(&mut self,r:&Request,description:&str,deadline:u64)->std::result::Result<Approval,ProtocolError>{
+        self.gate().ok_or(ProtocolError::Expired)?;
+        let deadline=deadline.min(self.deadline);
+        let result=self.consent.channel().approve(self.policy,r,description,deadline);
+        let Some(at)=self.gate() else{return Err(ProtocolError::Expired);};
+        let approval=result?;
+        if approval.expires_ms()<=at||approval.expires_ms()>deadline{return Err(ProtocolError::Denied);}
+        Ok(approval)
+    }
+    fn open_authorization(&mut self,_:&str)->std::result::Result<(),ProtocolError>{Err(ProtocolError::Denied)}
+}
+impl<H:RediscoverySource> Observations for ConsentedRediscovery<'_,H>{
+    fn live(&mut self,access:&Access,at:u64)->std::result::Result<ai_provider_gateway::credential_broker::Live,HostError>{
+        let before=self.gate().filter(|n|*n>=at).ok_or(HostError::Recovery)?;
+        let Some((op,expected))=&self.active else{return Err(HostError::Recovery);};
+        if expected!=access||before>=op.deadline_ms(){return Err(HostError::Recovery);}
+        let live=self.source.live(access,before)?;
+        let after=self.gate().ok_or(HostError::Recovery)?;
+        if !super::super::connector_execution_consent::live_exact(access,&live,after){
+            self.closed=true;return Err(HostError::Recovery);
+        }
+        Ok(live)
+    }
+}
+impl<H:RediscoverySource> RediscoverySource for ConsentedRediscovery<'_,H>{
+    fn execution(&mut self,op:&Operation,at:u64)->Result<(Node,Job,Limits)>{
+        let before=self.gate().filter(|n|*n>=at).ok_or(Error::Expired)?;
+        if op.deadline_ms()>self.deadline{return Err(Error::Denied);}
+        let (node,job,limits)=self.source.execution(op,before)?;
+        let after=self.gate().ok_or(Error::Expired)?;
+        let access=op.access(node,job.clone(),limits,after).map_err(|_|Error::Denied)?;
+        if self.active.as_ref().is_some_and(|(o,a)|o!=op||a!=&access){
+            self.closed=true;return Err(Error::Reconcile);
+        }
+        self.active=Some((op.clone(),access));
+        Ok((node,job,limits))
+    }
+    fn terminal(&mut self,flight:&DiscoveryFlight,at:u64)->Result<DiscoveryTerminal>{
+        let before=self.gate().filter(|n|*n>=at).ok_or(Error::Expired)?;
+        let Some((op,access))=&self.active else{return Err(Error::Denied);};
+        if op!=flight.operation()||flight.grant().audience!=access.node||!flight.current(before){
+            return Err(Error::Reconcile);
+        }
+        // Terminal remains an independent observation from the actual
+        // supervisor; the IPC review is not a substitute for these facts.
+        let terminal=self.source.terminal(flight,before)?;
+        let after=self.gate().ok_or(Error::Expired)?;
+        if terminal.grant!=flight.grant()||terminal.operation!=flight.operation().digest()
+            ||&terminal.receipt!=flight.receipt()||!terminal.effects_resolved
+            ||!terminal.zero_additional_cost||!terminal.redaction_verified||!flight.current(after){
+            self.closed=true;return Err(Error::Reconcile);
+        }
+        Ok(terminal)
+    }
+}
+impl ProductCredentials{
+    /// Recover and rediscover an existing account through one private
+    /// foreground channel and one wall/elapsed deadline. No repeated
+    /// browser exchange, no additional lease, and no retry on ambiguity.
+    pub async fn recover_and_rediscover_with_consent<H,C,F,R>(&mut self,l:Login<'_>,key:&ConnectorAccountKey,
+        run:RunId,manager:&mut ConnectorManager,remote:&RemotePolicy,policy:&Policy,source:&mut H,
+        mut cancel:F,review_tools:R,limits:CasPhysicalLimits)->Result<Connected>
+    where H:RediscoverySource,C:Future<Output=()>,F:FnMut()->C,
+        R:FnOnce(&Target,&Snapshot,u64)->Result<Vec<ReviewedToolSpec>>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
+        let first=now(1,l.deadline)?;
+        let deadline=l.deadline;
+        if deadline-first>60_000||manager.scope()!=&l.binding.scope||l.scopes.len()>64
+            ||l.scopes.iter().any(|s|s=="offline_access"){return Err(Error::Denied);}
+        let until=tokio::time::Instant::now()+std::time::Duration::from_millis(deadline-first);
+        let head={
+            let (db,broker)=self.ready_parts().map_err(Error::Product)?;
+            let rs=db.run_session(uid,&run).await.map_err(Error::Store)?.ok_or(Error::Denied)?;
+            let project=rs.project.ok_or(Error::Denied)?;
+            if &rs.session!=l.session||Some(&rs.conversation)!=l.binding.scope.conversation.as_ref()
+                ||project.workspace!=l.binding.scope.workspace||Some(&project.project)!=l.binding.scope.project.as_ref()
+                ||db.model_run_sequence(uid,l.session,&run).await.map_err(Error::Store)?.is_none(){
+                return Err(Error::Denied);
+            }
+            recovery_head(db.as_ref(),uid,broker,&l,key,first).await?
+        };
+        let mut consent=self.open_connector_consent(l.binding.scope.clone(),deadline).await.map_err(Error::Product)?;
+        if !consent.belongs_to(&self.instance,&l.binding.scope){return Err(Error::Denied);}
+        let mut host=ConsentedRediscovery{source,consent:&mut consent,policy,floor:first,deadline,until,
+            active:None,closed:false};
+        let restored=self.restore_connector_using_host(l,key,manager,remote,policy,&mut host,first,until,head,&mut cancel).await?;
+        host.gate().ok_or(Error::Expired)?;
+        self.rediscover_connector(restored,run,manager,remote,policy,&mut host,deadline,cancel,review_tools,limits).await
     }
 }

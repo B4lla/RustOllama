@@ -469,14 +469,24 @@ impl ProductCredentials{
             let (db,broker)=self.ready_parts().map_err(Error::Product)?;
             recovery_head(db.as_ref(),uid,broker,&l,key,first).await?
         };
+        let mut consent=self.open_connector_consent(l.binding.scope.clone(),l.deadline).await.map_err(Error::Product)?;
+        let mut base=super::connector_consent::ConsentHost{channel:consent.channel(),policy,current,
+            browser:|_:&str|->std::result::Result<(),connector_session::Error>{Err(connector_session::Error::Denied)}};
+        self.restore_connector_using_host(l,key,manager,remote,policy,&mut base,first,until,head,cancel).await
+    }
+
+    /// Shared recovery phase. The combined recovery/discovery path retains
+    /// the original foreground peer rather than opening a second listener.
+    async fn restore_connector_using_host<H,C,F>(&mut self,l:Login<'_>,key:&ConnectorAccountKey,
+        manager:&ConnectorManager,remote:&RemotePolicy,policy:&Policy,base:&mut H,
+        first:u64,until:tokio::time::Instant,head:RecoveryHead,cancel:F)->Result<RestoredConnector>
+    where H:Host,C:Future<Output=()>,F:FnMut()->C{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
         let request=recovery_request(&l,&head);
         let description=format!("Recover reviewed OAuth metadata for {} / {} at {}. Issuer: {}. OAuth client: {}. Requested scopes: {}. Existing catalog revision: {}. No login or credential export.",
             head.entry.key.id,l.binding.account,head.entry.endpoint.as_deref().ok_or(Error::Denied)?,
             l.issuer,l.client_id,l.scopes.join(", "),head.catalog);
-        let mut consent=self.open_connector_consent(l.binding.scope.clone(),l.deadline).await.map_err(Error::Product)?;
-        let mut base=super::connector_consent::ConsentHost{channel:consent.channel(),policy,current,
-            browser:|_:&str|->std::result::Result<(),connector_session::Error>{Err(connector_session::Error::Denied)}};
-        let mut host=Fenced{host:&mut base,last:first,deadline:l.deadline,until,blocked:false};
+        let mut host=Fenced{host:base,last:first,deadline:l.deadline,until,blocked:false};
         host.current().ok_or(Error::Expired)?;
         let approval=host.approve(&request,&description,l.deadline).map_err(Error::Protocol)?;
         let at=host.current().ok_or(Error::Expired)?;

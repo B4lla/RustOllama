@@ -39,7 +39,7 @@ fn fresh(floor:u64,deadline:u64)->Result<u64>{
     let now=SystemClock.now_ms().map_err(|_|JournalError)?;
     if now<floor||now>=deadline{return Err(JournalError);}Ok(now)
 }
-fn live_exact(access:&Access,live:&Live,now:u64)->bool{
+pub(super) fn live_exact(access:&Access,live:&Live,now:u64)->bool{
     &live.access==access&&live.observed_ms<=now&&now<live.valid_until_ms
         &&now<access.job.deadline_ms&&live.authenticated_peer&&live.node_online
         &&live.job_active&&live.credential_current&&live.principal_ready&&live.target_reviewed
